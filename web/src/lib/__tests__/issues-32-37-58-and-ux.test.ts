@@ -63,8 +63,12 @@ describe('Track A + B regressions (#32–#37, #58, catalog & UX)', () => {
       resolve(WEB_ROOT, 'src/lib/viewer/MolSuperposeViewer.svelte'),
       'utf8',
     );
-    expect(viewerSrc).toContain("'non-standard'");
-    expect(viewerSrc).toContain('non-polymer');
+    // Own polymer / ligand / metal partition replaces Mol*'s static 'ligand' / 'non-standard' / 'ion'
+    expect(viewerSrc).toContain('buildViewerComponentExpressions(MS)');
+    expect(viewerSrc).toContain("'pds-polymer'");
+    expect(viewerSrc).toContain("'pds-ligand'");
+    expect(viewerSrc).toContain("'pds-metal'");
+    expect(viewerSrc).not.toContain('tryCreateComponentStatic');
 
     const foldWorkerSrc = readFileSync(
       resolve(WEB_ROOT, 'src/lib/plugins/localfold-af2/localfold.worker.ts'),

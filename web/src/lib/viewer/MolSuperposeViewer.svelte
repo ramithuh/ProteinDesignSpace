@@ -13,6 +13,13 @@
     resolveUncertaintyColorArgFromValues,
     type UncertaintyColorArg,
   } from './bfactor-domain';
+  import {
+    buildViewerComponentExpressions,
+    classifyPickedResidue,
+    countPolymerResidues,
+    uniformCarbonColorParams,
+    type ViewerComponentExpressions,
+  } from './molstar-components';
   import { pruneFalseNucleicMonomers } from './molstar-sanitize';
   import { resolveViewerSpinState } from './viewer-spin';
 
@@ -190,21 +197,6 @@
   let initError = $state<string | null>(null);
   let webglFailed = false;
   let webglFailReason = '';
-
-  const NUCLEIC_COMP_IDS = new Set([
-    'DA',
-    'DT',
-    'DG',
-    'DC',
-    'DU',
-    'DI',
-    'A',
-    'U',
-    'G',
-    'C',
-    'I',
-    'T',
-  ]);
 
   let scrubPending = false;
   let queuedFrame: number | null = null;
@@ -608,7 +600,6 @@
           return null;
         }
         const DNA_COMP_IDS = new Set(['DA', 'DT', 'DG', 'DC', 'DI', 'T']);
-        const RNA_COMP_IDS = new Set(['A', 'U', 'G', 'C', 'I']);
         const WATER_COMP_IDS = new Set(['HOH', 'WAT', 'DOD', 'H2O']);
 
         ctx.behaviors.interaction.hover.subscribe((ev) => {
@@ -663,7 +654,7 @@
             seqId,
             insCode,
             atomName,
-            isNonPolymer: rawEntityType !== 'polymer',
+            isNonPolymer: classifyPickedResidue(rawEntityType, compId) === 'ligand',
             bFactor,
             modelId: typeof hoveredModelId === 'string' ? hoveredModelId : null,
           };
@@ -693,28 +684,15 @@
             entitySubtype = '';
           }
 
-          let clickedEntityType: 'protein' | 'dna' | 'rna' | 'ligand' = 'protein';
-          if (rawEntityType !== 'polymer') {
-            clickedEntityType = 'ligand';
-          } else if (
-            entitySubtype.includes('deoxyribonucleotide') ||
-            DNA_COMP_IDS.has(compUpper)
-          ) {
-            clickedEntityType = 'dna';
-          } else if (
-            entitySubtype.includes('ribonucleotide') ||
-            entitySubtype.includes('nucleic') ||
-            RNA_COMP_IDS.has(compUpper) ||
-            NUCLEIC_COMP_IDS.has(compUpper)
-          ) {
-            clickedEntityType = 'rna';
-          } else if (
-            entitySubtype &&
-            !entitySubtype.includes('polypeptide') &&
-            !entitySubtype.includes('peptide') &&
-            entitySubtype !== 'other'
-          ) {
-            clickedEntityType = 'ligand';
+          // Cofactors Mol* folds into a polymer entity (PDB-format FAD, U5P, ...) report as ligands
+          const pickedKind = classifyPickedResidue(rawEntityType, compUpper);
+          let clickedEntityType: 'protein' | 'dna' | 'rna' | 'ligand' =
+            pickedKind === 'ligand' ? 'ligand' : 'protein';
+          if (pickedKind === 'nucleic') {
+            clickedEntityType =
+              entitySubtype.includes('deoxyribonucleotide') || DNA_COMP_IDS.has(compUpper)
+                ? 'dna'
+                : 'rna';
           }
 
           const chain = StructureProperties.chain.auth_asym_id(loc) || 'A';
@@ -780,8 +758,9 @@
     rep: PolymerRepType,
     struct: any,
     alpha?: number,
+    illustrativeOn = false,
   ): Record<string, unknown> {
-    const params: Record<string, unknown> = {};
+    const params: Record<string, unknown> = { ...illustrativeShading(illustrativeOn) };
     if (alpha !== undefined) params.alpha = alpha;
     if (rep === 'cartoon') {
       const units = struct?.data?.units;
@@ -803,119 +782,115 @@
     return params;
   }
 
+  /** Ball-and-stick size shared by ligands, sparse-crop residues and all-atom sticks. */
+  const BS_SIZE = 0.15;
+  /** Ion spheres at 0.4 × vdW (Zn 0.84 Å, Mg 0.69 Å) so they no longer engulf coordinating atoms. */
+  const METAL_SIZE = 0.4;
+  /** Default polymer color, and the translucent designed ghost in the Designed + Refold overlay. */
+  const POLYMER_COLOR = 0x60a5fa;
+  const DESIGNED_GHOST_COLOR = 0x94a3b8;
+  /** Amber ligand carbons: no polymer color scheme here uses it, so ligands never blend in. */
+  const LIGAND_CARBON = 0xf59e0b;
+  /** Crops with at most this many polymer residues (theozymes, motifs) also get full-atom sticks. */
+  const SPARSE_POLYMER_MAX_RESIDUES = 24;
+
+  /** Flat illustrative shading (Mol*'s illustrative preset): unlit reps, paired with outlines. */
+  function illustrativeShading(on: boolean): { ignoreLight?: boolean } {
+    return on ? { ignoreLight: true } : {};
+  }
+
   /**
-   * Add ligand (ball-and-stick), ion (spacefill), and sparse theozyme (<= 15 polymer residues,
-   * ball-and-stick) representations to a Mol* structure and return their state refs for visibility toggling.
+   * Add the ligand (ball-and-stick) and ion (small spheres) components of `struct`, plus the
+   * sparse-crop sticks, all-atom sticks and translucent surface on the polymer component, and
+   * return their state refs for visibility toggling. `polyComp` is undefined for ligand-only or
+   * ion-only structures.
    */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   async function addAccessoryRepresentations(
     ctx: any,
     struct: any,
+    polyComp: any,
     opts: {
+      exprs: ViewerComponentExpressions;
       includeLigands: boolean;
       includeSidechains: boolean;
       includeSurfaceOverlay: boolean;
       primaryRep: PolymerRepType;
       colorArg: Record<string, unknown>;
+      /** Uniform carbon color of polymer sticks (the polymer color in use). */
+      polymerCarbon: number;
+      ligandCarbon: number;
+      illustrative: boolean;
       alpha?: number;
     },
   ): Promise<string[]> {
     const refs: string[] = [];
-    const sData = struct.data;
-    const polymerResidues = sData?.polymerResidueCount ?? 0;
-    const isSparseTheozyme = polymerResidues > 0 && polymerResidues <= 15;
+    const { Color } = await import('molstar/lib/mol-util/color');
+    const shading = illustrativeShading(opts.illustrative);
     if (opts.includeLigands) {
-      let renderedAnyLigand = false;
       try {
-        const ligComp = await ctx.builders.structure.tryCreateComponentStatic(struct, 'ligand');
+        const ligComp = await ctx.builders.structure.tryCreateComponentFromExpression(
+          struct,
+          opts.exprs.ligandExpr,
+          'pds-ligand',
+          { label: 'Ligands' },
+        );
         if (ligComp) {
-          const ligRepr = await ctx.builders.structure.representation.addRepresentation(ligComp, {
+          await ctx.builders.structure.representation.addRepresentation(ligComp, {
             type: 'ball-and-stick',
             color: 'element-symbol',
-            typeParams: { alpha: opts.alpha ?? 1.0 },
+            colorParams: uniformCarbonColorParams(Color(opts.ligandCarbon)),
+            typeParams: { sizeFactor: BS_SIZE, alpha: opts.alpha ?? 1.0, ...shading },
           });
-          if (ligRepr?.ref) refs.push(ligRepr.ref);
-          else if (ligComp.ref) refs.push(ligComp.ref);
-          renderedAnyLigand = true;
+          refs.push(ligComp.ref);
         }
       } catch {
-        /* ignore if no ligand component */
-      }
-      // Also render non-standard / branched / amino-acid-like non-polymer HETATM cofactors
-      // (e.g. SAM from RF3/Boltz-2/AF3) that Mol*'s static 'ligand' preset can omit.
-      try {
-        const nonStdComp = await ctx.builders.structure.tryCreateComponentStatic(struct, 'non-standard');
-        if (nonStdComp) {
-          const nonStdRepr = await ctx.builders.structure.representation.addRepresentation(nonStdComp, {
-            type: 'ball-and-stick',
-            color: 'element-symbol',
-            typeParams: { alpha: opts.alpha ?? 1.0 },
-          });
-          if (nonStdRepr?.ref) refs.push(nonStdRepr.ref);
-          else if (nonStdComp.ref) refs.push(nonStdComp.ref);
-          renderedAnyLigand = true;
-        }
-      } catch {
-        /* ignore if no non-standard component */
-      }
-      if (!renderedAnyLigand) {
-        try {
-          const { MolScriptBuilder: MS } = await import('molstar/lib/mol-script/language/builder');
-          const nonPolyExpr = MS.struct.generator.atomGroups({
-            'entity-test': MS.core.rel.eq([MS.ammp('entityType'), 'non-polymer']),
-          });
-          const nonPolyComp = await ctx.builders.structure.tryCreateComponentFromExpression(
-            struct,
-            nonPolyExpr,
-            'non-polymer-ligands',
-            { label: 'Non-Polymer Ligands' },
-          );
-          if (nonPolyComp) {
-            const npRepr = await ctx.builders.structure.representation.addRepresentation(nonPolyComp, {
-              type: 'ball-and-stick',
-              color: 'element-symbol',
-              typeParams: { alpha: opts.alpha ?? 1.0 },
-            });
-            if (npRepr?.ref) refs.push(npRepr.ref);
-            else if (nonPolyComp.ref) refs.push(nonPolyComp.ref);
-          }
-        } catch {
-          /* ignore if MolScript non-polymer query unavailable */
-        }
+        /* ignore if the ligand component cannot be built */
       }
       try {
-        const ionComp = await ctx.builders.structure.tryCreateComponentStatic(struct, 'ion');
-        if (ionComp) {
-          const ionRepr = await ctx.builders.structure.representation.addRepresentation(ionComp, {
+        const metalComp = await ctx.builders.structure.tryCreateComponentFromExpression(
+          struct,
+          opts.exprs.metalExpr,
+          'pds-metal',
+          { label: 'Ions' },
+        );
+        if (metalComp) {
+          await ctx.builders.structure.representation.addRepresentation(metalComp, {
             type: 'spacefill',
             color: 'element-symbol',
-            typeParams: { alpha: opts.alpha ?? 1.0 },
+            typeParams: { sizeFactor: METAL_SIZE, alpha: opts.alpha ?? 1.0, ...shading },
           });
-          if (ionRepr?.ref) refs.push(ionRepr.ref);
-          else if (ionComp.ref) refs.push(ionComp.ref);
+          refs.push(metalComp.ref);
         }
       } catch {
-        /* ignore if no ion component */
+        /* ignore if the ion component cannot be built */
       }
-      if (isSparseTheozyme && opts.primaryRep !== 'ball-and-stick') {
-        try {
-          const sparseRepr = await ctx.builders.structure.representation.addRepresentation(struct, {
-            type: 'ball-and-stick',
-            color: 'element-symbol',
-            typeParams: { alpha: opts.alpha ?? 1.0 },
-          });
-          if (sparseRepr?.ref) refs.push(sparseRepr.ref);
-        } catch {
-          /* ignore */
-        }
+    }
+    if (!polyComp) return refs;
+    const polymerResidues = countPolymerResidues(polyComp);
+    const isSparseTheozyme = polymerResidues > 0 && polymerResidues <= SPARSE_POLYMER_MAX_RESIDUES;
+    const polymerCarbonParams = uniformCarbonColorParams(Color(opts.polymerCarbon));
+    // Independent of "Ligands & ions": hiding ligands must not hide the catalytic residues
+    if (isSparseTheozyme && opts.primaryRep !== 'ball-and-stick') {
+      try {
+        const sparseRepr = await ctx.builders.structure.representation.addRepresentation(polyComp, {
+          type: 'ball-and-stick',
+          color: 'element-symbol',
+          colorParams: polymerCarbonParams,
+          typeParams: { sizeFactor: BS_SIZE, alpha: opts.alpha ?? 1.0, ...shading },
+        });
+        if (sparseRepr?.ref) refs.push(sparseRepr.ref);
+      } catch {
+        /* ignore */
       }
     }
     if (opts.includeSidechains && opts.primaryRep !== 'ball-and-stick' && !isSparseTheozyme) {
       try {
-        const scRepr = await ctx.builders.structure.representation.addRepresentation(struct, {
+        const scRepr = await ctx.builders.structure.representation.addRepresentation(polyComp, {
           type: 'ball-and-stick',
           color: 'element-symbol',
-          typeParams: { sizeFactor: 0.16, alpha: opts.alpha ?? 1.0 },
+          colorParams: polymerCarbonParams,
+          typeParams: { sizeFactor: BS_SIZE, alpha: opts.alpha ?? 1.0, ...shading },
         });
         if (scRepr?.ref) refs.push(scRepr.ref);
       } catch {
@@ -928,10 +903,10 @@
       opts.primaryRep !== 'gaussian-surface'
     ) {
       try {
-        const surfRepr = await ctx.builders.structure.representation.addRepresentation(struct, {
+        const surfRepr = await ctx.builders.structure.representation.addRepresentation(polyComp, {
           type: 'molecular-surface',
           ...opts.colorArg,
-          typeParams: { alpha: 0.24 },
+          typeParams: { alpha: 0.24, ...shading },
         });
         if (surfRepr?.ref) refs.push(surfRepr.ref);
       } catch {
@@ -1031,6 +1006,7 @@
       sidechains: boolean;
       surfaceOverlay: boolean;
       ligands: boolean;
+      illustrative: boolean;
       plddtAllowed: boolean;
       bfactorSemantics?: BfactorSemantics;
       preserveCamera: boolean;
@@ -1063,11 +1039,13 @@
         trajModelRef = null;
         if (destroyed || mySeq !== loadSeq) return;
 
-        const [{ Color }, { StructConn }] = await Promise.all([
+        const [{ Color }, { StructConn }, { MolScriptBuilder: MS }] = await Promise.all([
           import('molstar/lib/mol-util/color'),
           import('molstar/lib/mol-model-formats/structure/property/bonds/struct_conn'),
+          import('molstar/lib/mol-script/language/builder'),
         ]);
         if (destroyed || mySeq !== loadSeq) return;
+        const componentExprs = buildViewerComponentExpressions(MS);
         const hasOverlay = Boolean(sDesigned && dPdb && sRefold && rPdb && !useTraj);
         const useSemanticUncertainty = isTrackSemantics(styleOpts.bfactorSemantics);
         const nextSemantics = new Map<string, BfactorSemantics | undefined>();
@@ -1132,12 +1110,12 @@
               : effectiveDesignedColor !== 'auto'
                 ? { color: effectiveDesignedColor }
                 : hasOverlay
-                  ? { color: 'uniform', colorParams: { value: Color(0x94a3b8) } }
+                  ? { color: 'uniform', colorParams: { value: Color(DESIGNED_GHOST_COLOR) } }
                   : useSemanticUncertainty
                     ? resolveUncertaintyColorArg(struct, styleOpts.bfactorSemantics)
                     : isMultiChain
                       ? { color: 'chain-id' }
-                      : { color: 'uniform', colorParams: { value: Color(0x60a5fa) } };
+                      : { color: 'uniform', colorParams: { value: Color(POLYMER_COLOR) } };
           const designedAlpha = hasOverlay ? 0.45 : 1.0;
           recordDomain(designedColorArg);
           const designedModelId = model.data?.id;
@@ -1145,17 +1123,35 @@
             // Overlay ghost B-factors are not the refold's pLDDT: suppress the hover metric
             nextSemantics.set(designedModelId, hasOverlay ? 'none' : styleOpts.bfactorSemantics);
           }
-          await ctx.builders.structure.representation.addRepresentation(struct, {
-            type: styleOpts.rep,
-            ...designedColorArg,
-            typeParams: buildPrimaryTypeParams(styleOpts.rep, struct, designedAlpha),
-          });
-          await addAccessoryRepresentations(ctx, struct, {
+          const polyComp = await ctx.builders.structure.tryCreateComponentFromExpression(
+            struct,
+            componentExprs.polymerExpr,
+            'pds-polymer',
+            { label: 'Polymer' },
+          );
+          if (polyComp) {
+            await ctx.builders.structure.representation.addRepresentation(polyComp, {
+              type: styleOpts.rep,
+              ...designedColorArg,
+              typeParams: buildPrimaryTypeParams(
+                styleOpts.rep,
+                struct,
+                designedAlpha,
+                styleOpts.illustrative,
+              ),
+            });
+          }
+          await addAccessoryRepresentations(ctx, struct, polyComp, {
+            exprs: componentExprs,
             includeLigands: styleOpts.ligands,
             includeSidechains: styleOpts.sidechains && !hasOverlay,
             includeSurfaceOverlay: styleOpts.surfaceOverlay && !hasOverlay,
             primaryRep: styleOpts.rep,
             colorArg: designedColorArg,
+            polymerCarbon: hasOverlay ? DESIGNED_GHOST_COLOR : POLYMER_COLOR,
+            // The overlay ghost's ligands share its slate so designed vs co-folded poses stay distinct
+            ligandCarbon: hasOverlay ? DESIGNED_GHOST_COLOR : LIGAND_CARBON,
+            illustrative: styleOpts.illustrative,
             alpha: designedAlpha,
           });
         }
@@ -1188,23 +1184,40 @@
                   ? resolveUncertaintyColorArg(struct, styleOpts.bfactorSemantics)
                   : styleOpts.plddtAllowed
                     ? { color: 'plddt-confidence' }
-                    : { color: 'uniform', colorParams: { value: Color(0x60a5fa) } };
+                    : { color: 'uniform', colorParams: { value: Color(POLYMER_COLOR) } };
           recordDomain(refoldColorArg);
           const refoldModelId = model.data?.id;
           if (typeof refoldModelId === 'string') {
             nextSemantics.set(refoldModelId, styleOpts.bfactorSemantics);
           }
-          await ctx.builders.structure.representation.addRepresentation(struct, {
-            type: styleOpts.rep,
-            ...refoldColorArg,
-            typeParams: buildPrimaryTypeParams(styleOpts.rep, struct),
-          });
-          await addAccessoryRepresentations(ctx, struct, {
+          const polyComp = await ctx.builders.structure.tryCreateComponentFromExpression(
+            struct,
+            componentExprs.polymerExpr,
+            'pds-polymer',
+            { label: 'Polymer' },
+          );
+          if (polyComp) {
+            await ctx.builders.structure.representation.addRepresentation(polyComp, {
+              type: styleOpts.rep,
+              ...refoldColorArg,
+              typeParams: buildPrimaryTypeParams(
+                styleOpts.rep,
+                struct,
+                undefined,
+                styleOpts.illustrative,
+              ),
+            });
+          }
+          await addAccessoryRepresentations(ctx, struct, polyComp, {
+            exprs: componentExprs,
             includeLigands: styleOpts.ligands,
             includeSidechains: styleOpts.sidechains,
             includeSurfaceOverlay: styleOpts.surfaceOverlay,
             primaryRep: styleOpts.rep,
             colorArg: refoldColorArg,
+            polymerCarbon: POLYMER_COLOR,
+            ligandCarbon: LIGAND_CARBON,
+            illustrative: styleOpts.illustrative,
           });
         }
 
@@ -1271,6 +1284,8 @@
     }
   }
 
+  // Illustrative = these outlines plus `ignoreLight` on every representation (Mol* 5.13 has no
+  // `postprocessing.illustrative` pass); the shading half is a rep param, so it re-renders via styleKey.
   function buildPostprocessingProps(illustrativeOn: boolean, disableOcclusion: boolean) {
     return {
       bloom: { name: 'off' as const, params: {} },
@@ -1310,9 +1325,6 @@
               includeTransparent: true,
             },
           }
-        : { name: 'off' as const, params: {} },
-      illustrative: illustrativeOn
-        ? { name: 'on' as const, params: {} }
         : { name: 'off' as const, params: {} },
     };
   }
@@ -1437,6 +1449,7 @@
       sidechains: boolean;
       surfaceOverlay: boolean;
       ligands: boolean;
+      illustrative: boolean;
       plddtAllowed: boolean;
       bfactorSemantics?: BfactorSemantics;
       canonicalCamera: boolean;
@@ -1471,12 +1484,15 @@
         await ctx.clear();
         if (destroyed || mySeq !== loadSeq) return;
 
-        const [{ Color }, { setSubtreeVisibility }, { StructConn }] = await Promise.all([
-          import('molstar/lib/mol-util/color'),
-          import('molstar/lib/mol-plugin/behavior/static/state'),
-          import('molstar/lib/mol-model-formats/structure/property/bonds/struct_conn'),
-        ]);
+        const [{ Color }, { setSubtreeVisibility }, { StructConn }, { MolScriptBuilder: MS }] =
+          await Promise.all([
+            import('molstar/lib/mol-util/color'),
+            import('molstar/lib/mol-plugin/behavior/static/state'),
+            import('molstar/lib/mol-model-formats/structure/property/bonds/struct_conn'),
+            import('molstar/lib/mol-script/language/builder'),
+          ]);
         if (destroyed || mySeq !== loadSeq) return;
+        const componentExprs = buildViewerComponentExpressions(MS);
 
         const useSemanticUncertainty = isTrackSemantics(styleOpts.bfactorSemantics);
 
@@ -1552,22 +1568,37 @@
                     : m.colorByPlddt && styleOpts.plddtAllowed
                       ? { color: 'plddt-confidence' }
                       : { color: 'uniform', colorParams: { value: Color(m.colorHex) } };
-          const repr = await ctx.builders.structure.representation.addRepresentation(struct, {
-            type: styleOpts.rep,
-            ...modelColorArg,
-            typeParams: buildPrimaryTypeParams(styleOpts.rep, struct, m.alpha),
-          });
+          const polyComp = await ctx.builders.structure.tryCreateComponentFromExpression(
+            struct,
+            componentExprs.polymerExpr,
+            'pds-polymer',
+            { label: 'Polymer' },
+          );
+          if (polyComp) {
+            await ctx.builders.structure.representation.addRepresentation(polyComp, {
+              type: styleOpts.rep,
+              ...modelColorArg,
+              typeParams: buildPrimaryTypeParams(styleOpts.rep, struct, m.alpha, styleOpts.illustrative),
+            });
+          }
           if (destroyed || mySeq !== loadSeq) return;
-          const extraRefs = await addAccessoryRepresentations(ctx, struct, {
+          // Ligand carbons take the model color so each pose is attributable to its model
+          const extraRefs = await addAccessoryRepresentations(ctx, struct, polyComp, {
+            exprs: componentExprs,
             includeLigands: styleOpts.ligands,
             includeSidechains: styleOpts.sidechains,
             includeSurfaceOverlay: styleOpts.surfaceOverlay,
             primaryRep: styleOpts.rep,
             colorArg: modelColorArg,
+            polymerCarbon: m.colorHex,
+            ligandCarbon: m.colorHex,
+            illustrative: styleOpts.illustrative,
             alpha: m.alpha,
           });
           if (destroyed || mySeq !== loadSeq) return;
-          const refs = [repr?.ref ?? struct.ref, ...extraRefs];
+          // Hide / solo / visibility sync toggle polymer, ligands and ions together
+          const refs = [...(polyComp ? [polyComp.ref] : []), ...extraRefs];
+          if (refs.length === 0) refs.push(struct.ref);
           nextRefs.set(m.id, refs);
           if (!m.visible) {
             for (const ref of refs) {
@@ -1959,10 +1990,12 @@
       sidechains: showSidechains,
       surfaceOverlay: showSurfaceOverlay,
       ligands: showLigands,
+      // Rep-level `ignoreLight` shading: toggling re-renders with the camera preserved
+      illustrative,
       plddtAllowed,
       bfactorSemantics,
     };
-    const styleKey = `${styleOpts.rep}|${styleOpts.color}|${styleOpts.sidechains ? 1 : 0}|${styleOpts.surfaceOverlay ? 1 : 0}|${styleOpts.ligands ? 1 : 0}|${styleOpts.plddtAllowed ? 1 : 0}|${styleOpts.bfactorSemantics ?? ''}`;
+    const styleKey = `${styleOpts.rep}|${styleOpts.color}|${styleOpts.sidechains ? 1 : 0}|${styleOpts.surfaceOverlay ? 1 : 0}|${styleOpts.ligands ? 1 : 0}|${styleOpts.illustrative ? 1 : 0}|${styleOpts.plddtAllowed ? 1 : 0}|${styleOpts.bfactorSemantics ?? ''}`;
     if (multiRenderKey !== null) {
       const mKey = `multi:${canonical ? 1 : 0}:${multiRenderKey}`;
       const fullKey = `${mKey}##${styleKey}##${multiStyleKey}`;

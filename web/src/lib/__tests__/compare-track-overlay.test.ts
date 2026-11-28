@@ -866,9 +866,9 @@ describe('Compare track overlay — viewer / page / panel source wiring', () => 
     expect(viewerSrc).toContain("if (sem === 'plddt' || sem === 'plddt-0-100')");
   });
 
-  it('passes alpha to the sparse (<= 15 aa) motif ball-and-stick so muted companions stay translucent', () => {
+  it('passes alpha to the sparse (<= 24 aa) motif ball-and-stick so muted companions stay translucent', () => {
     expect(viewerSrc).toMatch(
-      /const sparseRepr = await ctx\.builders\.structure\.representation\.addRepresentation\(struct, \{[\s\S]*?typeParams: \{ alpha: opts\.alpha \?\? 1\.0 \}/,
+      /const sparseRepr = await ctx\.builders\.structure\.representation\.addRepresentation\(polyComp, \{[\s\S]*?typeParams: \{ sizeFactor: BS_SIZE, alpha: opts\.alpha \?\? 1\.0/,
     );
   });
 
