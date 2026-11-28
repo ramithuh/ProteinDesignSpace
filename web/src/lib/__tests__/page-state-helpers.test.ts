@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import {
   classifyParamUndoAction,
+  buildDesignPills,
+  buildPeekCandidateStepper,
+  peekDesignKeyForFold,
+  peekDesignKeyForRow,
+  resolveDesignPillCandidate,
+  stepPeekCandidate,
   computeBenchmarkAutoSeedPatches,
   computeChangedParamKeys,
   computePreviewChecks,
@@ -820,5 +826,108 @@ describe('page-state-helpers (R5, R3 auto-seed, QA #1/#2, QA #5)', () => {
     expect(classifyParamUndoAction('n1', 'temperature', 1500, paramMarker, null)).toBe('coalesce');
     expect(classifyParamUndoAction('n1', 'temperature', 1900, paramMarker, null)).toBe('push');
     expect(classifyParamUndoAction('n1', 'numSequences', 1200, paramMarker, null)).toBe('push');
+  });
+});
+
+describe('peek multi-design viewing: Design N pills and the viewer candidate stepper', () => {
+  // Outputs-table order: two designs x two candidates each, interleaved like a score-sorted table.
+  const entries = [
+    { designKey: 'design-1', designIndex: 0 },
+    { designKey: 'design-2', designIndex: 1 },
+    { designKey: 'design-1', designIndex: 0 },
+    { designKey: 'design-2', designIndex: 1 },
+  ];
+
+  it('derives design keys the same way for metric rows and folds', () => {
+    expect(peekDesignKeyForRow({ designKey: ' design-2 ', structureId: 's' })).toBe('design-2');
+    expect(peekDesignKeyForRow({ sourceStructureId: 'src', structureId: 's' })).toBe('src');
+    expect(peekDesignKeyForRow({ structureId: 's' })).toBe('s');
+    expect(peekDesignKeyForFold({ sourceStructureId: 'src' })).toBe('src');
+    expect(peekDesignKeyForFold({})).toBe('');
+  });
+
+  it('buildDesignPills groups candidates per design in canonical design order', () => {
+    const pills = buildDesignPills([...entries].reverse());
+    expect(pills.map((p) => [p.key, p.index, p.label, p.count])).toEqual([
+      ['design-1', 0, 'Design 1', 2],
+      ['design-2', 1, 'Design 2', 2],
+    ]);
+  });
+
+  it('clicking a Design N pill jumps to that design\'s top candidate', () => {
+    // Viewing the overall best (row 0, Design 1) -> Design 2 pill -> first Design 2 row.
+    expect(resolveDesignPillCandidate(entries, 'design-2', 0)).toBe(1);
+    expect(resolveDesignPillCandidate(entries, 'design-1', 3)).toBe(0);
+    // Already inside the clicked design: keep the candidate the user is looking at.
+    expect(resolveDesignPillCandidate(entries, 'design-2', 3)).toBe(3);
+    // Stale selection from a previous artifact.
+    expect(resolveDesignPillCandidate(entries, 'design-2', 99)).toBe(1);
+  });
+
+  it('All designs keeps the current candidate or restores the overall best', () => {
+    expect(resolveDesignPillCandidate(entries, 'all', 3, 0)).toBe(3);
+    expect(resolveDesignPillCandidate(entries, 'all', 99, 2)).toBe(2);
+    expect(resolveDesignPillCandidate(entries, 'all', -1)).toBe(0);
+    // Unknown design key: never move the viewer somewhere arbitrary.
+    expect(resolveDesignPillCandidate(entries, 'design-9', 2)).toBe(2);
+    expect(resolveDesignPillCandidate([], 'design-1', 0)).toBe(0);
+  });
+
+  it('builds no stepper for a single candidate and a plain n/N stepper for one design', () => {
+    expect(buildPeekCandidateStepper([], 0, 'all')).toBeNull();
+    expect(buildPeekCandidateStepper([entries[0]], 0, 'all')).toBeNull();
+    const single = buildPeekCandidateStepper(
+      [{ designKey: 'design-1' }, { designKey: 'design-1' }, { designKey: 'design-1' }],
+      1,
+      'all',
+    )!;
+    expect(single).toMatchObject({ scope: [0, 1, 2], position: 1, label: '2/3' });
+    // No design key at all (e.g. single-backbone folds).
+    expect(buildPeekCandidateStepper([{ designKey: '' }, { designKey: '' }], 0, 'all')!.label).toBe('1/2');
+  });
+
+  it('labels and scopes the stepper by the active Design N filter', () => {
+    const all = buildPeekCandidateStepper(entries, 2, 'all')!;
+    expect(all).toMatchObject({ scope: [0, 1, 2, 3], position: 2, label: 'D1 · 3/4' });
+
+    const d2 = buildPeekCandidateStepper(entries, 1, 'design-2')!;
+    expect(d2).toMatchObject({ scope: [1, 3], position: 0, label: 'D2/2 · 1/2' });
+    expect(d2.title).toContain('Design 2');
+
+    // Active row filtered out of the selected design: show a placeholder position.
+    const stale = buildPeekCandidateStepper(entries, 0, 'design-2')!;
+    expect(stale).toMatchObject({ scope: [1, 3], position: -1, label: 'D2/2 · –/2' });
+
+    // A filter that no longer matches any design falls back to all candidates.
+    expect(buildPeekCandidateStepper(entries, 0, 'design-9')!.scope).toEqual([0, 1, 2, 3]);
+  });
+
+  it('steps prev/next inside the filter scope with wrap-around', () => {
+    const d2 = buildPeekCandidateStepper(entries, 1, 'design-2')!;
+    expect(stepPeekCandidate(d2, 1)).toBe(3);
+    expect(stepPeekCandidate(d2, -1)).toBe(3);
+    const d2Last = buildPeekCandidateStepper(entries, 3, 'design-2')!;
+    expect(stepPeekCandidate(d2Last, 1)).toBe(1);
+
+    const all = buildPeekCandidateStepper(entries, 3, 'all')!;
+    expect(stepPeekCandidate(all, 1)).toBe(0);
+    expect(stepPeekCandidate(all, -1)).toBe(2);
+
+    // Filtered-out active row: next enters at the first candidate, prev at the last.
+    const stale = buildPeekCandidateStepper(entries, 0, 'design-2')!;
+    expect(stepPeekCandidate(stale, 1)).toBe(1);
+    expect(stepPeekCandidate(stale, -1)).toBe(3);
+  });
+
+  it('pill click then stepping stays inside the clicked design (pill -> viewer -> stepper round trip)', () => {
+    let idx = 0;
+    idx = resolveDesignPillCandidate(entries, 'design-2', idx);
+    const visited = [idx];
+    for (let i = 0; i < 3; i++) {
+      idx = stepPeekCandidate(buildPeekCandidateStepper(entries, idx, 'design-2')!, 1)!;
+      visited.push(idx);
+    }
+    expect(visited).toEqual([1, 3, 1, 3]);
+    expect(visited.every((i) => entries[i].designKey === 'design-2')).toBe(true);
   });
 });

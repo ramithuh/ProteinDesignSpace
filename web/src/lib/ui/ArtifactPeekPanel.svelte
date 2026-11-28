@@ -54,6 +54,12 @@
   import PaePlot from '$lib/viewer/PaePlot.svelte';
   import ResidueTrackPlot from '$lib/viewer/ResidueTrackPlot.svelte';
   import { deriveResidueTrackFromStructure } from '$lib/engine/compare-identity';
+  import {
+    buildDesignPills,
+    peekDesignKeyForFold,
+    peekDesignKeyForRow,
+    type DesignGroupPill,
+  } from './page-state-helpers';
 
   interface Props {
     node: WorkflowNode | null;
@@ -277,28 +283,13 @@
     rawPreviewOpen = false;
   });
 
-  interface DesignGroupPill {
-    key: string;
-    index: number;
-    label: string;
-    count: number;
-    passedCount?: number;
-  }
-
   function fmtPct(v: number | null | undefined): string {
     if (!isFiniteNum(v)) return '—';
     return `${Math.round(v * 100)}%`;
   }
 
-  function getDesignKeyFromRow(row: DesignabilityRow): string {
-    const ext = row as DesignabilityRow & { designKey?: string };
-    return (ext.designKey ?? row.sourceStructureId ?? row.structureId ?? '').trim();
-  }
-
-  function getDesignKeyFromFold(fold: FoldedCandidate): string {
-    const ext = fold as FoldedCandidate & { designKey?: string };
-    return (ext.designKey ?? fold.sourceStructureId ?? '').trim();
-  }
+  const getDesignKeyFromRow = peekDesignKeyForRow;
+  const getDesignKeyFromFold = peekDesignKeyForFold;
 
   function getDesignKeyFromSeq(cand: SequenceCandidate): string {
     const ext = cand as SequenceCandidate & { designKey?: string };
@@ -333,78 +324,6 @@
       }
     }
     return out;
-  }
-
-  function inferCanonicalDesignIndex(designKey: string, explicitIndex?: number): number | null {
-    if (typeof explicitIndex === 'number' && Number.isInteger(explicitIndex) && explicitIndex >= 0) {
-      return explicitIndex;
-    }
-    const trimmed = designKey.trim();
-    // 1-based suffixes: `design-3`, `d3`, `..._d3`, `...:d3`
-    const oneBased = trimmed.match(/(?:^|[:_/-])d(?:esign)?[-_]?(\d+)(?:$|[/-])/i);
-    if (oneBased) {
-      const n = Number(oneBased[1]);
-      if (Number.isInteger(n) && n >= 1) return n - 1;
-    }
-    // 0-based canonical member key suffix: `genie3:abc123:2`
-    const zeroBased = trimmed.match(/:(\d+)$/);
-    if (zeroBased) {
-      const n = Number(zeroBased[1]);
-      if (Number.isInteger(n) && n >= 0) return n;
-    }
-    return null;
-  }
-
-  function buildDesignPills(
-    entries: readonly { designKey: string; designIndex?: number; passed?: boolean }[],
-  ): DesignGroupPill[] {
-    const order: string[] = [];
-    const counts = new Map<
-      string,
-      { count: number; passed: number; hasPassTrack: boolean; firstSeen: number; canonicalIdx: number | null }
-    >();
-    for (const entry of entries) {
-      const k = entry.designKey.trim();
-      if (!k) continue;
-      let rec = counts.get(k);
-      const inferred = inferCanonicalDesignIndex(k, entry.designIndex);
-      if (!rec) {
-        rec = {
-          count: 0,
-          passed: 0,
-          hasPassTrack: entry.passed !== undefined,
-          firstSeen: order.length,
-          canonicalIdx: inferred,
-        };
-        counts.set(k, rec);
-        order.push(k);
-      } else if (rec.canonicalIdx === null && inferred !== null) {
-        rec.canonicalIdx = inferred;
-      }
-      rec.count++;
-      if (entry.passed === true) rec.passed++;
-    }
-    const sortedKeys = [...order].sort((a, b) => {
-      const ra = counts.get(a)!;
-      const rb = counts.get(b)!;
-      if (ra.canonicalIdx !== null && rb.canonicalIdx !== null && ra.canonicalIdx !== rb.canonicalIdx) {
-        return ra.canonicalIdx - rb.canonicalIdx;
-      }
-      if (ra.canonicalIdx !== null && rb.canonicalIdx === null) return -1;
-      if (ra.canonicalIdx === null && rb.canonicalIdx !== null) return 1;
-      return ra.firstSeen - rb.firstSeen;
-    });
-    return sortedKeys.map((key, idx) => {
-      const rec = counts.get(key)!;
-      const displayIdx = rec.canonicalIdx ?? idx;
-      return {
-        key,
-        index: displayIdx,
-        label: `Design ${displayIdx + 1}`,
-        count: rec.count,
-        ...(rec.hasPassTrack ? { passedCount: rec.passed } : {}),
-      };
-    });
   }
 
   let metricsDesignPills = $derived.by((): DesignGroupPill[] => {

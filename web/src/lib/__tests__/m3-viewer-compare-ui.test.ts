@@ -13,11 +13,13 @@ import {
 } from '$lib/protein-ops/pdb';
 import { buildComparisonState, joinKeyedCollections } from '$lib/engine/compare';
 import { isTrackSemantics } from '$lib/engine/compare-identity';
+import { makeTwoDesignLineageFixture } from './fixtures/compare-lineage-fixture';
 import { filterCatalog, filterCatalogCategories } from '$lib/engine/catalog';
 import { ADAPTER_REGISTRY } from '$lib/engine/registry';
 import { defaultParamsForAdapter } from '$lib/engine/graph-utils';
 import {
   isCompareDisplayOnlyParamChange,
+  applyBranchCandidatePick,
   resolveResidueFocusToken,
 } from '$lib/ui/page-state-helpers';
 import {
@@ -1356,5 +1358,45 @@ describe('M3 Iteration 3 regressions: altloc-only HETATM ligand detection & PDB 
     expect(exported).toContain(' DHZ A 502');
     expect(exported).not.toContain(' IGN ');
     expect(exported).not.toContain(' OTH ');
+  });
+});
+
+describe('Compare lineage UI helpers', () => {
+  it('applyBranchCandidatePick: the newest pick wins inside a lineage family, unrelated picks survive', () => {
+    const prev = { gen: 0, fold: 3, other: 2 };
+    const next = applyBranchCandidatePick(prev, 'fold', 1, ['gen', 'fold']);
+    expect(next).toEqual({ fold: 1, other: 2 });
+    expect(prev).toEqual({ gen: 0, fold: 3, other: 2 });
+    // Unlinked (no family): plain per-branch assignment.
+    expect(applyBranchCandidatePick(prev, 'fold', 1, [])).toEqual({ gen: 0, fold: 1, other: 2 });
+  });
+
+  it('labels fold candidates with their parent design and prefixes viewer summaries with the design tag', () => {
+    const { graph, outputs } = makeTwoDesignLineageFixture();
+    const cmp = buildComparisonState(graph, ['gen', 'fold'], outputs, {
+      layout: 'overlay',
+      colorMode: 'by-model',
+      alignKabsch: true,
+    });
+    expect(cmp.candidateLabels.gen).toEqual(['Design 1', 'Design 2']);
+    expect(cmp.candidateLabels.fold).toEqual([
+      '#1 · Design 1',
+      '#2 · Design 1',
+      '#3 · Design 2',
+      '#4 · Design 2',
+    ]);
+    const summaries = cmp.models.filter((m) => m.nodeId).map((m) => m.metricSummary ?? '');
+    expect(summaries).toHaveLength(2);
+    expect(summaries.every((s) => s.startsWith('Design 2 · '))).toBe(true);
+  });
+
+  it('ComparePeekPanel exposes the Link lineage toggle, design tags, lineage chip and RMSD warning', () => {
+    const panel = readWebFile('src/lib/ui/ComparePeekPanel.svelte');
+    expect(panel).toContain('Link lineage');
+    expect(panel).toContain('onToggleFollowLineage');
+    expect(panel).toContain('comparison.lineageWarning');
+    expect(panel).toContain('comparison.candidateLabels');
+    expect(panel).toContain('b.designTag');
+    expect(panel).toContain('↳ lineage');
   });
 });

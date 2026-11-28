@@ -9,6 +9,7 @@ import {
 } from '$lib/engine/compare';
 import { generateSampleHelixBundlePdb, parsePdbBackbone } from '$lib/protein-ops/pdb';
 import { applyTransformToPdb, computeGeometryStats } from '$lib/protein-ops/kabsch';
+import { makeTwoDesignLineageFixture } from './fixtures/compare-lineage-fixture';
 import type {
   CanonicalArtifact,
   DesignabilityMetrics,
@@ -1484,5 +1485,106 @@ describe('multi-select 3D comparison state', () => {
     expect(cmp.pairingMode).toBe('branch-best');
     expect(cmp.models).toHaveLength(4);
     expect(cmp.branches.every((b) => !b.missingSelectedCandidate)).toBe(true);
+  });
+});
+
+describe('lineage-aware Compare pairing (generator collection + refolds)', () => {
+  const base = { layout: 'overlay' as const, colorMode: 'by-model' as const, alignKabsch: true };
+
+  it('shows the generator design that the best fold was refolded from, so RMSD is self-consistency', () => {
+    const { graph, outputs } = makeTwoDesignLineageFixture();
+    const cmp = buildComparisonState(graph, ['gen', 'fold'], outputs, base);
+    expect(cmp.pairingMode).toBe('branch-best');
+    expect(cmp.followLineage).toBe(true);
+    expect(cmp.branches[0].selectedIndex).toBe(1);
+    expect(cmp.branches[0].designTag).toBe('Design 2');
+    expect(cmp.branches[0].lineage).toMatchObject({ via: 'lineage', anchorNodeId: 'fold', mismatch: false });
+    expect(cmp.branches[0].rankingPolicy).toBe('lineage-match');
+    expect(cmp.branches[1].selectedIndex).toBe(2);
+    expect(cmp.branches[1].designTag).toBe('Design 2');
+    expect(cmp.pairwise).not.toBeNull();
+    expect(cmp.pairwise!.rmsd).toBeLessThan(0.01);
+    expect(cmp.lineageWarning).toBeNull();
+    expect(cmp.lineageNote).toBe("Lineage-linked: A shows Design 2, the parent of B's top fold.");
+  });
+
+  it('followLineage: false keeps independent picks and warns that the RMSD crosses designs', () => {
+    const { graph, outputs } = makeTwoDesignLineageFixture();
+    const cmp = buildComparisonState(graph, ['gen', 'fold'], outputs, { ...base, followLineage: false });
+    expect(cmp.followLineage).toBe(false);
+    expect(cmp.branches[0].selectedIndex).toBe(0);
+    expect(cmp.branches[1].selectedIndex).toBe(2);
+    expect(cmp.pairwise!.rmsd).toBeGreaterThan(2);
+    expect(cmp.lineageWarning).toBe(
+      'A (Design 1) and B (Design 2) are different designs; this RMSD is not self-consistency.',
+    );
+    expect(cmp.lineageNote).toBeNull();
+  });
+
+  it('an explicit generator pick moves the fold branch to the best refold of that design', () => {
+    const { graph, outputs } = makeTwoDesignLineageFixture();
+    const cmp = buildComparisonState(graph, ['gen', 'fold'], outputs, {
+      ...base,
+      branchCandidateIdx: { gen: 0 },
+    });
+    expect(cmp.branches[0].selectedIndex).toBe(0);
+    expect(cmp.branches[0].lineage?.via).toBe('explicit');
+    // Folds 0/1 refold Design 1; fold 1 has the higher pLDDT.
+    expect(cmp.branches[1].selectedIndex).toBe(1);
+    expect(cmp.branches[1].designTag).toBe('Design 1');
+    expect(cmp.branches[1].lineage?.via).toBe('lineage');
+    expect(cmp.pairwise!.rmsd).toBeLessThan(0.01);
+    expect(cmp.lineageWarning).toBeNull();
+  });
+
+  it('conflicting explicit picks on both branches are kept and warned about', () => {
+    const { graph, outputs } = makeTwoDesignLineageFixture();
+    const cmp = buildComparisonState(graph, ['gen', 'fold'], outputs, {
+      ...base,
+      branchCandidateIdx: { gen: 0, fold: 3 },
+    });
+    expect(cmp.branches.map((b) => b.selectedIndex)).toEqual([0, 3]);
+    expect(cmp.branches.every((b) => b.lineage?.mismatch)).toBe(true);
+    expect(cmp.lineageWarning).toContain('different designs');
+  });
+
+  it('by-candidate: a branch lacking the selected key is filled from its direct lineage line instead of MISSING', () => {
+    const { graph, outputs } = makeTwoDesignLineageFixture();
+    const byFoldKey = buildComparisonState(graph, ['gen', 'fold'], outputs, {
+      ...base,
+      pairingMode: 'by-candidate',
+      selectedCandidateKey: 'seq-3',
+    });
+    expect(byFoldKey.pairingMode).toBe('by-candidate');
+    expect(byFoldKey.branches[0].missingSelectedCandidate).toBeFalsy();
+    expect(byFoldKey.branches[0].selectedIndex).toBe(1);
+    expect(byFoldKey.branches[0].designTag).toBe('Design 2');
+    expect(byFoldKey.branches[1].selectedIndex).toBe(2);
+    expect(byFoldKey.lineageWarning).toBeNull();
+
+    // Selecting the generator's own key fills the fold branch, including when the fill
+    // coincides with that branch's default member (fold 2 for Design 2).
+    for (const [key, genIdx, foldIdx] of [
+      ['design-1', 0, 1],
+      ['design-2', 1, 2],
+    ] as const) {
+      const byDesignKey = buildComparisonState(graph, ['gen', 'fold'], outputs, {
+        ...base,
+        pairingMode: 'by-candidate',
+        selectedCandidateKey: key,
+      });
+      expect(byDesignKey.branches[0].selectedIndex).toBe(genIdx);
+      expect(byDesignKey.branches[1].missingSelectedCandidate).toBeFalsy();
+      expect(byDesignKey.branches[1].selectedIndex).toBe(foldIdx);
+      expect(byDesignKey.branches[1].lineage?.via).toBe('lineage');
+    }
+
+    const unlinked = buildComparisonState(graph, ['gen', 'fold'], outputs, {
+      ...base,
+      pairingMode: 'by-candidate',
+      selectedCandidateKey: 'seq-3',
+      followLineage: false,
+    });
+    expect(unlinked.branches[0].missingSelectedCandidate).toBe(true);
   });
 });

@@ -271,6 +271,202 @@ export function isCompareDisplayOnlyParamChange(
 }
 
 /**
+ * Record a Compare candidate pick. With lineage linking on, the newest pick wins inside its
+ * family: older picks of related blocks are dropped so they follow the new one. Pass an empty
+ * family (Link lineage off) to let picks accumulate independently.
+ */
+export function applyBranchCandidatePick(
+  prev: Record<string, number>,
+  nodeId: string,
+  idx: number,
+  familyNodeIds: readonly string[],
+): Record<string, number> {
+  const next = { ...prev };
+  for (const id of familyNodeIds) delete next[id];
+  next[nodeId] = idx;
+  return next;
+}
+
+export interface DesignGroupPill {
+  key: string;
+  index: number;
+  label: string;
+  count: number;
+  passedCount?: number;
+}
+
+export function inferCanonicalDesignIndex(designKey: string, explicitIndex?: number): number | null {
+  if (typeof explicitIndex === 'number' && Number.isInteger(explicitIndex) && explicitIndex >= 0) {
+    return explicitIndex;
+  }
+  const trimmed = designKey.trim();
+  // 1-based suffixes: `design-3`, `d3`, `..._d3`, `...:d3`
+  const oneBased = trimmed.match(/(?:^|[:_/-])d(?:esign)?[-_]?(\d+)(?:$|[/-])/i);
+  if (oneBased) {
+    const n = Number(oneBased[1]);
+    if (Number.isInteger(n) && n >= 1) return n - 1;
+  }
+  // 0-based canonical member key suffix: `genie3:abc123:2`
+  const zeroBased = trimmed.match(/:(\d+)$/);
+  if (zeroBased) {
+    const n = Number(zeroBased[1]);
+    if (Number.isInteger(n) && n >= 0) return n;
+  }
+  return null;
+}
+
+/** Group candidates by parent design into the `Design N` pills shown above the Outputs table. */
+export function buildDesignPills(
+  entries: readonly { designKey: string; designIndex?: number; passed?: boolean }[],
+): DesignGroupPill[] {
+  const order: string[] = [];
+  const counts = new Map<
+    string,
+    { count: number; passed: number; hasPassTrack: boolean; firstSeen: number; canonicalIdx: number | null }
+  >();
+  for (const entry of entries) {
+    const k = entry.designKey.trim();
+    if (!k) continue;
+    let rec = counts.get(k);
+    const inferred = inferCanonicalDesignIndex(k, entry.designIndex);
+    if (!rec) {
+      rec = {
+        count: 0,
+        passed: 0,
+        hasPassTrack: entry.passed !== undefined,
+        firstSeen: order.length,
+        canonicalIdx: inferred,
+      };
+      counts.set(k, rec);
+      order.push(k);
+    } else if (rec.canonicalIdx === null && inferred !== null) {
+      rec.canonicalIdx = inferred;
+    }
+    rec.count++;
+    if (entry.passed === true) rec.passed++;
+  }
+  const sortedKeys = [...order].sort((a, b) => {
+    const ra = counts.get(a)!;
+    const rb = counts.get(b)!;
+    if (ra.canonicalIdx !== null && rb.canonicalIdx !== null && ra.canonicalIdx !== rb.canonicalIdx) {
+      return ra.canonicalIdx - rb.canonicalIdx;
+    }
+    if (ra.canonicalIdx !== null && rb.canonicalIdx === null) return -1;
+    if (ra.canonicalIdx === null && rb.canonicalIdx !== null) return 1;
+    return ra.firstSeen - rb.firstSeen;
+  });
+  return sortedKeys.map((key, idx) => {
+    const rec = counts.get(key)!;
+    const displayIdx = rec.canonicalIdx ?? idx;
+    return {
+      key,
+      index: displayIdx,
+      label: `Design ${displayIdx + 1}`,
+      count: rec.count,
+      ...(rec.hasPassTrack ? { passedCount: rec.passed } : {}),
+    };
+  });
+}
+
+/** Parent-design key of a scorer row / fold, as used by the `Design N` pills. */
+export function peekDesignKeyForRow(row: {
+  designKey?: string;
+  sourceStructureId?: string;
+  structureId?: string;
+}): string {
+  return (row.designKey ?? row.sourceStructureId ?? row.structureId ?? '').trim();
+}
+
+export function peekDesignKeyForFold(fold: { designKey?: string; sourceStructureId?: string }): string {
+  return (fold.designKey ?? fold.sourceStructureId ?? '').trim();
+}
+
+export interface PeekCandidateEntry {
+  designKey: string;
+  designIndex?: number;
+}
+
+/**
+ * Candidate the 3D viewer should jump to when a `Design N` pill is clicked: the current
+ * candidate when it already belongs to that design, else the design's first (top) row.
+ * `'all'` keeps the current candidate, or restores `fallbackIdx` (the overall best) when
+ * the current index is out of range.
+ */
+export function resolveDesignPillCandidate(
+  entries: readonly PeekCandidateEntry[],
+  designKey: string,
+  currentIdx: number,
+  fallbackIdx = 0,
+): number {
+  const inRange = (i: number) => Number.isInteger(i) && i >= 0 && i < entries.length;
+  const fallback = inRange(fallbackIdx) ? fallbackIdx : 0;
+  if (designKey === 'all') return inRange(currentIdx) ? currentIdx : fallback;
+  if (inRange(currentIdx) && entries[currentIdx].designKey.trim() === designKey) return currentIdx;
+  const first = entries.findIndex((e) => e.designKey.trim() === designKey);
+  if (first >= 0) return first;
+  return inRange(currentIdx) ? currentIdx : fallback;
+}
+
+export interface PeekCandidateStepper {
+  /** Candidate indices the stepper walks, in table order (honors the active `Design N` filter). */
+  scope: number[];
+  /** 0-based position of the current candidate in `scope` (`-1` when it is filtered out). */
+  position: number;
+  /** Compact text between the arrows, e.g. `2/4`, `D2 · 3/4` or `D2/2 · 1/2`. */
+  label: string;
+  title: string;
+}
+
+/**
+ * Compact prev/next stepper state for a peeked multi-candidate artifact, kept in sync with the
+ * Outputs table's active row and `Design N` filter. `null` when there is nothing to step.
+ */
+export function buildPeekCandidateStepper(
+  entries: readonly PeekCandidateEntry[],
+  currentIdx: number,
+  designFilter: string,
+): PeekCandidateStepper | null {
+  if (entries.length < 2) return null;
+  const pills = buildDesignPills(entries);
+  const multiDesign = pills.length > 1;
+  const activePill =
+    multiDesign && designFilter !== 'all' ? pills.find((p) => p.key === designFilter) : undefined;
+  const scope: number[] = [];
+  entries.forEach((e, i) => {
+    if (!activePill || e.designKey.trim() === activePill.key) scope.push(i);
+  });
+  const position = scope.indexOf(currentIdx);
+  const posTxt = `${position >= 0 ? position + 1 : '–'}/${scope.length}`;
+  if (activePill) {
+    return {
+      scope,
+      position,
+      label: `D${activePill.index + 1}/${pills.length} · ${posTxt}`,
+      title: `${activePill.label} of ${pills.length} · candidate ${posTxt} in this design`,
+    };
+  }
+  const curPill = multiDesign
+    ? pills.find((p) => p.key === entries[currentIdx]?.designKey.trim())
+    : undefined;
+  return {
+    scope,
+    position,
+    label: curPill ? `D${curPill.index + 1} · ${posTxt}` : posTxt,
+    title: curPill
+      ? `Candidate ${posTxt} across all designs (${curPill.label})`
+      : `Candidate ${posTxt}`,
+  };
+}
+
+/** Next candidate index when stepping by `delta` (wraps; enters the scope when filtered out). */
+export function stepPeekCandidate(stepper: PeekCandidateStepper, delta: number): number | null {
+  const n = stepper.scope.length;
+  if (n === 0) return null;
+  if (stepper.position < 0) return stepper.scope[delta > 0 ? 0 : n - 1];
+  return stepper.scope[(((stepper.position + delta) % n) + n) % n];
+}
+
+/**
  * Map a clicked per-residue position/ID from a `MutationMatrix` or `ResidueTrack`
  * to a Mol*-resolvable residue focus token (handling non-1-based PDBs, multi-chain complexes,
  * insertion codes, and multi-char / lowercase mmCIF chain IDs).

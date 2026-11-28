@@ -92,14 +92,20 @@
   import WorkflowCanvas from '$lib/ui/WorkflowCanvas.svelte';
   import RecipeDrawer from '$lib/ui/RecipeDrawer.svelte';
   import {
+    applyBranchCandidatePick,
+    buildPeekCandidateStepper,
     classifyParamUndoAction,
     computeChangedParamKeys,
     computePreviewChecks,
     isCompareDisplayOnlyParamChange,
     isSharedWorkflowHash,
     parseLengthFromContig,
+    peekDesignKeyForFold,
+    peekDesignKeyForRow,
     reconcileBenchmarkSeeding,
+    resolveDesignPillCandidate,
     resolveResidueFocusToken,
+    stepPeekCandidate,
     shouldAllowNativeTextUndo,
     shouldSuppressOnboardingForHash,
     type LabelUndoMarker,
@@ -509,6 +515,8 @@
   let compareActiveTrackByGroup = $state<Record<string, string>>({});
   let comparePairingMode = $state<ComparisonPairingMode | undefined>(undefined);
   let compareSelectedCandidateKey = $state<string | null>(null);
+  // Link lineage: related blocks (a fold and the backbone it came from) stay on one design
+  let compareFollowLineage = $state(true);
   let hiddenCompareModelIds = $state<string[]>([]);
   let branchCandidateIdx = $state<Record<string, number>>({});
   let localRunning = $state(false);
@@ -532,6 +540,7 @@
     comparePairingMode = undefined;
     compareSelectedCandidateKey = null;
     branchCandidateIdx = {};
+    compareFollowLineage = true;
     compareMergeIdentical = true;
     compareActiveTrackByGroup = {};
     viewerFocusToken = null;
@@ -545,6 +554,7 @@
     comparePairingMode = undefined;
     compareSelectedCandidateKey = null;
     branchCandidateIdx = {};
+    compareFollowLineage = true;
     compareMergeIdentical = true;
     compareActiveTrackByGroup = {};
     selectedPeekSlotId = null;
@@ -3431,6 +3441,8 @@
 
   $effect(() => {
     void peekStructure?.id;
+    void peekMetrics?.id;
+    void peekFoldSet?.id;
     selectedDesignKey = 'all';
     multiDesignHiddenIds = [];
   });
@@ -3538,6 +3550,59 @@
   let activeFold = $derived(
     peekFoldSet?.folds[selectedFoldIdx] ?? peekFoldSet?.folds[0] ?? null,
   );
+
+  // Design N pills + compact viewer stepper for multi-candidate scorer rows / folds. Both drive
+  // `selectedRowIdx` / `selectedFoldIdx`, so the table's active row and the 3D view never drift.
+  let peekCandidateEntries = $derived.by(() => {
+    if (peekMetrics) {
+      return peekMetrics.rows.map((r) => ({
+        designKey: peekDesignKeyForRow(r),
+        designIndex: r.designIndex,
+      }));
+    }
+    if (peekFoldSet) {
+      return peekFoldSet.folds.map((f) => ({
+        designKey: peekDesignKeyForFold(f),
+        designIndex: f.designIndex,
+      }));
+    }
+    return [];
+  });
+  let peekCandidateIdx = $derived(peekMetrics ? selectedRowIdx : selectedFoldIdx);
+  let peekCandidateStepper = $derived(
+    buildPeekCandidateStepper(peekCandidateEntries, peekCandidateIdx, selectedDesignKey),
+  );
+
+  function setPeekCandidateIdx(idx: number) {
+    if (peekMetrics) selectedRowIdx = idx;
+    else if (peekFoldSet) selectedFoldIdx = idx;
+  }
+
+  function stepPeekCandidateBy(delta: number) {
+    if (!peekCandidateStepper) return;
+    const next = stepPeekCandidate(peekCandidateStepper, delta);
+    if (next !== null) setPeekCandidateIdx(next);
+  }
+
+  function handleSelectPeekDesignKey(key: string) {
+    selectedDesignKey = key;
+    if (key === 'all' && multiDesignViewMode === 'single') {
+      multiDesignViewMode = 'grid';
+    }
+    // Scorer rows / folds: jump the 3D viewer to the picked design's top candidate.
+    if (peekCandidateEntries.length > 0) {
+      const bestIdx = peekMetrics?.best ? peekMetrics.rows.indexOf(peekMetrics.best) : 0;
+      setPeekCandidateIdx(
+        resolveDesignPillCandidate(peekCandidateEntries, key, peekCandidateIdx, bestIdx),
+      );
+    }
+  }
+
+  function handlePeekStepperKeydown(ev: KeyboardEvent, step: (delta: number) => void) {
+    if (ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight') return;
+    ev.preventDefault();
+    step(ev.key === 'ArrowRight' ? 1 : -1);
+  }
 
   let isPeekingSequenceSlot = $derived(Boolean(peekSequences && rightPanelTab === 'peek'));
 
@@ -3873,6 +3938,7 @@
       referenceNodeId: activeCompareRefNodeId ?? undefined,
       mergeIdentical: effectiveCompareMergeIdentical,
       activeTrackNodeIds: compareActiveTrackByGroup,
+      followLineage: compareFollowLineage,
     });
   });
 
@@ -5069,17 +5135,18 @@
                   Single
                 </button>
               </div>
-              <div class="seg-group" role="group" aria-label="Step between generated designs">
+              <div class="seg-group peek-stepper" role="group" aria-label="Step between generated designs">
                 <button
                   type="button"
                   class="seg-btn"
                   onclick={() => stepMultiDesign(-1)}
-                  title="Previous design"
+                  onkeydown={(e) => handlePeekStepperKeydown(e, stepMultiDesign)}
+                  title="Previous design (←)"
                   aria-label="Previous design"
                 >
                   ◀
                 </button>
-                <span class="seg-btn" style="cursor: default; pointer-events: none;">
+                <span class="seg-btn peek-stepper-label" aria-live="polite">
                   {selectedDesignKey === 'all'
                     ? `All ${peekStructureItems.length}`
                     : `D${activePeekStructureIdx + 1}/${peekStructureItems.length}`}
@@ -5088,8 +5155,35 @@
                   type="button"
                   class="seg-btn"
                   onclick={() => stepMultiDesign(1)}
-                  title="Next design"
+                  onkeydown={(e) => handlePeekStepperKeydown(e, stepMultiDesign)}
+                  title="Next design (→)"
                   aria-label="Next design"
+                >
+                  ▶
+                </button>
+              </div>
+            {:else if peekCandidateStepper && !studioInputViewerActive}
+              <div class="seg-group peek-stepper" role="group" aria-label="Step between candidates">
+                <button
+                  type="button"
+                  class="seg-btn"
+                  onclick={() => stepPeekCandidateBy(-1)}
+                  onkeydown={(e) => handlePeekStepperKeydown(e, stepPeekCandidateBy)}
+                  title="Previous candidate (←)"
+                  aria-label="Previous candidate"
+                >
+                  ◀
+                </button>
+                <span class="seg-btn peek-stepper-label" title={peekCandidateStepper.title} aria-live="polite">
+                  {peekCandidateStepper.label}
+                </span>
+                <button
+                  type="button"
+                  class="seg-btn"
+                  onclick={() => stepPeekCandidateBy(1)}
+                  onkeydown={(e) => handlePeekStepperKeydown(e, stepPeekCandidateBy)}
+                  title="Next candidate (→)"
+                  aria-label="Next candidate"
                 >
                   ▶
                 </button>
@@ -5378,12 +5472,7 @@
                 onSelectSlot={handleSelectPeekSlot}
                 onSelectRow={(idx) => (selectedRowIdx = idx)}
                 onSelectFold={(idx) => (selectedFoldIdx = idx)}
-                onSelectDesignKey={(key) => {
-                  selectedDesignKey = key;
-                  if (key === 'all' && multiDesignViewMode === 'single') {
-                    multiDesignViewMode = 'grid';
-                  }
-                }}
+                onSelectDesignKey={handleSelectPeekDesignKey}
                 onRunUpToNode={(id) => runWorkflow(false, id)}
                 onJumpToScorer={() => {
                   if (latestScorerHit) {
@@ -5521,7 +5610,15 @@
               branchMetaByNodeId={compareBranchMetaByNodeId}
               {isRunning}
               onSelectBranchCandidate={(nodeId, idx) => {
-                branchCandidateIdx = { ...branchCandidateIdx, [nodeId]: idx };
+                // Newest pick wins inside a lineage family; the rest of the family follows it.
+                const family = compareFollowLineage
+                  ? (comparisonState?.branches.find((b) => b.nodeId === nodeId)?.lineage
+                      ?.familyNodeIds ?? [])
+                  : [];
+                branchCandidateIdx = applyBranchCandidatePick(branchCandidateIdx, nodeId, idx, family);
+              }}
+              onToggleFollowLineage={(follow) => {
+                compareFollowLineage = follow;
               }}
               onChangePairingMode={(mode) => {
                 comparePairingMode = mode;
@@ -5559,12 +5656,7 @@
               onSelectSlot={handleSelectPeekSlot}
               onSelectRow={(idx) => (selectedRowIdx = idx)}
               onSelectFold={(idx) => (selectedFoldIdx = idx)}
-              onSelectDesignKey={(key) => {
-                selectedDesignKey = key;
-                if (key === 'all' && multiDesignViewMode === 'single') {
-                  multiDesignViewMode = 'grid';
-                }
-              }}
+              onSelectDesignKey={handleSelectPeekDesignKey}
               onRunUpToNode={(id) => runWorkflow(false, id)}
               onJumpToScorer={() => {
                 if (latestScorerHit) {
@@ -7060,6 +7152,18 @@
   .seg-btn:disabled {
     opacity: 0.45;
     cursor: not-allowed;
+  }
+  .peek-stepper {
+    flex-shrink: 0;
+  }
+  .peek-stepper .seg-btn {
+    padding: 3px 6px;
+  }
+  .peek-stepper-label {
+    cursor: default;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-secondary);
   }
   .cmp-exit-mini {
     margin-left: auto;

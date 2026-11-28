@@ -27,6 +27,14 @@ import { ADAPTER_REGISTRY } from './registry';
 import { resolveFoldConfidence, selectFoldRepresentative } from './bio-capabilities';
 import { analyzeSequence, type SequenceAnalysis } from './peek';
 import {
+  buildStructureParentIndex,
+  findLineageMismatches,
+  lineageMemberRoots,
+  resolveLineageSelections,
+  type LineageBranchInput,
+  type LineageResolution,
+} from './compare-lineage';
+import {
   TRACK_NOUN,
   branchRepresentsStructure,
   deriveResidueTrackFromStructure,
@@ -68,6 +76,12 @@ export interface BranchCandidateRef {
   sequence: string;
   /** Optional human-readable label (e.g. `Design 1`) for multi-design structure collections. */
   displayLabel?: string;
+  /** Artifact id of this member's own structure (lineage join key; never `designKey`). */
+  selfStructureId?: string;
+  /** Artifact id of the structure this member was derived from. */
+  parentStructureId?: string;
+  /** 0-based parent design ordinal, when the producer recorded one. */
+  designIndex?: number;
 }
 
 export interface CompareColorSlot {
@@ -181,6 +195,15 @@ export interface CompareBranchSummary {
   branchRank?: number | null;
   confidenceAvailable?: boolean;
   collectionKind?: CollectionKind;
+  /** Root design this branch currently shows (e.g. `Design 2`) when it belongs to a lineage family. */
+  designTag?: string | null;
+  /** How lineage linking settled this branch's candidate (`null` when it has no compared relatives). */
+  lineage?: {
+    via: LineageResolution['via'];
+    anchorNodeId: string | null;
+    familyNodeIds: string[];
+    mismatch: boolean;
+  } | null;
   candidateCount: number;
   selectedIndex: number;
   scRmsd: number | null;
@@ -260,6 +283,14 @@ export interface ComparisonState {
   mergedModelCount: number;
   /** Number of models that WOULD merge in Overlay (non-zero while split, to offer re-merging). */
   mergeableModelCount: number;
+  /** Whether lineage linking was applied (`followLineage` option, default `true`). */
+  followLineage: boolean;
+  /** Explains a lineage-linked selection (e.g. `A shows Design 2, the parent of B's top fold`). */
+  lineageNote: string | null;
+  /** Set when two compared branches of one lineage family show different designs. */
+  lineageWarning: string | null;
+  /** Per-branch dropdown labels by candidate index (e.g. `#3 · Design 2`). */
+  candidateLabels: Record<string, string[]>;
 }
 
 export interface CompareMergeGroup extends TrackMergeGroup {
@@ -673,6 +704,8 @@ function extractBranchCandidateItems(
             key,
             sequenceId: row.sequenceId,
             sequence: row.sequence,
+            parentStructureId: row.sourceStructureId ?? row.structureId,
+            ...(row.designIndex !== undefined ? { designIndex: row.designIndex } : {}),
           },
         };
       }),
@@ -681,6 +714,11 @@ function extractBranchCandidateItems(
 
   const folds = values.find((a): a is FoldedStructure => a.kind === 'FoldedStructure');
   if (folds && folds.folds.length > 0) {
+    // Sibling per-fold StructureArtifact items (same order) carry each fold's own artifact id.
+    const foldStruct = values.find((a): a is StructureArtifact => a.kind === 'StructureArtifact');
+    const foldStructItems = foldStruct ? getStructureItems(foldStruct) : [];
+    const foldSelfIds =
+      foldStructItems.length === folds.folds.length ? foldStructItems.map((it) => it.id) : null;
     return {
       branchId: nodeId,
       label,
@@ -713,6 +751,10 @@ function extractBranchCandidateItems(
             key,
             sequenceId: f.sequenceId,
             sequence: f.sequence,
+            ...(foldSelfIds?.[idx] ? { selfStructureId: foldSelfIds[idx] } : {}),
+            parentStructureId:
+              f.sourceStructureId ?? folds.sourceStructureId ?? folds.parentStructureId,
+            ...(f.designIndex !== undefined ? { designIndex: f.designIndex } : {}),
           },
         };
       }),
@@ -810,6 +852,9 @@ function extractBranchCandidateItems(
             sequenceId: item.label,
             sequence: item.sequence,
             displayLabel: `Design ${idx + 1}`,
+            selfStructureId: item.id,
+            ...(item.parentStructureId ? { parentStructureId: item.parentStructureId } : {}),
+            designIndex: item.designIndex ?? idx,
           },
         };
       }),
@@ -841,6 +886,9 @@ function extractBranchCandidateItems(
             key,
             sequenceId: c.id,
             sequence: c.sequence,
+            parentStructureId:
+              c.sourceStructureId ?? seqSet.sourceStructureId ?? seqSet.parentStructureId,
+            ...(c.designIndex !== undefined ? { designIndex: c.designIndex } : {}),
           },
         };
       }),
@@ -869,6 +917,9 @@ function extractBranchCandidateItems(
             key,
             sequenceId: struct.label,
             sequence: struct.sequence,
+            selfStructureId: struct.id,
+            ...(struct.parentStructureId ? { parentStructureId: struct.parentStructureId } : {}),
+            ...(struct.designIndex !== undefined ? { designIndex: struct.designIndex } : {}),
           },
         },
       ],
@@ -876,6 +927,45 @@ function extractBranchCandidateItems(
   }
 
   return { branchId: nodeId, label, items: [] };
+}
+
+/**
+ * A branch can be lineage-linked only when the kind listed by `extractBranchCandidateItems`
+ * is the kind `extractBranch` renders. They differ for trajectories and for a node with one
+ * renderable structure plus a SequenceSet (items are sequences, the structure is drawn).
+ */
+function isLineageEligibleBranch(
+  branch: KeyedCollectionBranch<BranchCandidateRef, CollectionKind>,
+  outs: Record<string, CanonicalArtifact> | undefined,
+): boolean {
+  const kind = branch.items[0]?.value.kind;
+  if (!kind || kind === 'trajectory') return false;
+  if (kind === 'sequence') {
+    return !Object.values(outs ?? {}).some((a) => a.kind === 'StructureArtifact');
+  }
+  return true;
+}
+
+/** Index `extractBranch` picks for a branch when the user has not chosen a candidate. */
+function defaultBranchCandidateIndex(
+  branch: KeyedCollectionBranch<BranchCandidateRef, CollectionKind>,
+  outs: Record<string, CanonicalArtifact> | undefined,
+): number {
+  const kind = branch.items[0]?.value.kind;
+  const values = Object.values(outs ?? {});
+  if (kind === 'fold') {
+    const folds = values.find((a): a is FoldedStructure => a.kind === 'FoldedStructure');
+    if (!folds) return 0;
+    return (
+      selectFoldRepresentative(folds.folds, { collectionKind: folds.collectionKind })?.selection
+        .selectedIndex ?? 0
+    );
+  }
+  if (kind === 'structure') {
+    const struct = values.find((a): a is StructureArtifact => a.kind === 'StructureArtifact');
+    return struct ? resolveDefaultStructureIndex(struct, getStructureItems(struct)) : 0;
+  }
+  return 0;
 }
 
 /**
@@ -2255,6 +2345,8 @@ export function buildComparisonState(
     mergeIdentical?: boolean;
     /** Active track per merge group ID (`merge-<nodeId>`) when several tracks share one backbone. */
     activeTrackNodeIds?: Readonly<Record<string, string>>;
+    /** Keep every branch of a lineage family on the same design (default `true`). */
+    followLineage?: boolean;
   },
 ): ComparisonState {
   const capped = selectedNodeIds.slice(0, COMPARE_PALETTE.length);
@@ -2423,6 +2515,58 @@ export function buildComparisonState(
       ? joined.rows.find((r) => r.key === selectedCandidateKey) ?? null
       : null;
 
+  // Lineage linking: keep every branch of a family (generator collection + its descendants) on
+  // the same design by following artifact ids. By-candidate rows only use it to fill a branch
+  // that would otherwise be MISSING with the direct ancestor/descendant of the row's members.
+  const followLineage = opts.followLineage !== false;
+  const byCandidateActive = pairingMode === 'by-candidate' && selectedCandidateKey !== null;
+  const parentIndex = buildStructureParentIndex(graph, outputsByNode);
+  const lineageInputs: LineageBranchInput[] = branchCollections.map((bc) => {
+    const id = bc.branchId;
+    const eligible = isLineageEligibleBranch(bc, outputsByNode[id]);
+    const clampIdx = (raw: number) =>
+      Math.max(0, Math.min(bc.items.length - 1, Math.trunc(raw)));
+    let explicitIndex: number | null = null;
+    if (byCandidateActive && !pinnedRefSet.has(id)) {
+      const entry = selectedRow?.byBranch[id];
+      explicitIndex = entry?.present && entry.item ? entry.item.value.index : null;
+    } else if (candIdx[id] !== undefined && bc.items.length > 0) {
+      explicitIndex = clampIdx(candIdx[id]);
+    }
+    return {
+      nodeId: id,
+      members: eligible
+        ? bc.items.map((it) => ({
+            index: it.value.index,
+            key: it.key,
+            selfId: it.value.selfStructureId ?? null,
+            parentId: it.value.parentStructureId ?? null,
+            score:
+              it.value.kind === 'fold'
+                ? (it.confidence ?? null)
+                : it.value.kind === 'metrics' && typeof it.score === 'number'
+                  ? -it.score
+                  : null,
+            designIndex: it.value.designIndex,
+          }))
+        : [],
+      defaultIndex: eligible ? defaultBranchCandidateIndex(bc, outputsByNode[id]) : 0,
+      explicitIndex,
+      frozen: pinnedRefSet.has(id) || bc.items.length <= 1 || !eligible,
+    };
+  });
+  const lineageById: Map<string, LineageResolution> = followLineage
+    ? resolveLineageSelections(lineageInputs, parentIndex, {
+        strictDirectLineOnly: byCandidateActive,
+      })
+    : new Map();
+  // By-candidate branches lacking the selected key that were filled from their direct lineage line.
+  const lineageFilledIds = new Set<string>();
+  const lineageMoved = (id: string): LineageResolution | null => {
+    const res = lineageById.get(id);
+    return res && (res.via === 'lineage' || lineageFilledIds.has(id)) ? res : null;
+  };
+
   const branches = capped.map((id, idx) => {
     if (pinnedRefSet.has(id)) {
       return extractBranch(graph, id, idx, outputsByNode, candIdx);
@@ -2436,14 +2580,111 @@ export function buildComparisonState(
           missing: false,
         });
       }
+      const filled = lineageById.get(id);
+      if (filled?.matched) {
+        lineageFilledIds.add(id);
+        return extractBranch(graph, id, idx, outputsByNode, candIdx, {
+          index: filled.index,
+          candidateKey: null,
+          missing: false,
+        });
+      }
       return extractBranch(graph, id, idx, outputsByNode, candIdx, {
         index: null,
         candidateKey: selectedCandidateKey,
         missing: true,
       });
     }
-    return extractBranch(graph, id, idx, outputsByNode, candIdx);
+    const linked = lineageMoved(id);
+    return extractBranch(
+      graph,
+      id,
+      idx,
+      outputsByNode,
+      linked ? { ...candIdx, [id]: linked.index } : candIdx,
+    );
   });
+
+  // Attach lineage annotations, dropdown labels and the cross-design safety net.
+  const lineageInputById = new Map(lineageInputs.map((li) => [li.nodeId, li]));
+  const memberRoots = lineageMemberRoots(lineageInputs, parentIndex);
+  const candidateLabels: Record<string, string[]> = {};
+  for (const bc of branchCollections) {
+    const input = lineageInputById.get(bc.branchId);
+    if (!input || input.members.length < 2) continue;
+    const roots = memberRoots.get(bc.branchId) ?? [];
+    candidateLabels[bc.branchId] = bc.items.map((it, i) => {
+      if (it.value.kind === 'structure') return it.value.displayLabel ?? `Design ${i + 1}`;
+      const root = roots[i];
+      const ordinal =
+        root && root.rootNodeId !== bc.branchId ? root.rootOrdinal : (it.value.designIndex ?? null);
+      return ordinal !== null ? `#${i + 1} · Design ${ordinal + 1}` : `#${i + 1}`;
+    });
+  }
+  const selectedIndexByNode: Record<string, number> = {};
+  for (const b of branches) {
+    if (b.hasOutputs && !b.missingSelectedCandidate && b.selectedIndex >= 0) {
+      selectedIndexByNode[b.nodeId] = b.selectedIndex;
+    }
+  }
+  const lineageMismatches = findLineageMismatches(lineageInputs, selectedIndexByNode, parentIndex);
+  for (const b of branches) {
+    const selIdx = selectedIndexByNode[b.nodeId];
+    if (selIdx === undefined) continue;
+    const input = lineageInputById.get(b.nodeId);
+    const pos = input ? input.members.findIndex((m) => m.index === selIdx) : -1;
+    const root = pos >= 0 ? memberRoots.get(b.nodeId)?.[pos] : null;
+    const inFamily =
+      root != null &&
+      lineageInputs.some(
+        (li) =>
+          li.nodeId !== b.nodeId &&
+          (memberRoots.get(li.nodeId) ?? []).some((r) => r?.rootNodeId === root.rootNodeId),
+      );
+    if (root && inFamily) b.designTag = `Design ${root.rootOrdinal + 1}`;
+    const res = lineageById.get(b.nodeId);
+    if (res && res.familyNodeIds.length > 1) {
+      b.lineage = {
+        via: lineageFilledIds.has(b.nodeId) ? 'lineage' : res.via,
+        anchorNodeId: res.anchorNodeId,
+        familyNodeIds: res.familyNodeIds,
+        mismatch:
+          res.mismatch ||
+          lineageMismatches.some((m) => m.nodeIdA === b.nodeId || m.nodeIdB === b.nodeId),
+      };
+      if (b.lineage.via === 'lineage' && input && selIdx !== input.defaultIndex) {
+        b.rankingPolicy = 'lineage-match';
+      }
+    }
+  }
+  const branchByNodeId = new Map(branches.map((b) => [b.nodeId, b]));
+  let lineageWarning: string | null = null;
+  if (lineageMismatches.length > 0) {
+    const m = lineageMismatches[0];
+    const a = branchByNodeId.get(m.nodeIdA);
+    const b = branchByNodeId.get(m.nodeIdB);
+    const more = lineageMismatches.length > 1 ? ` (+${lineageMismatches.length - 1} more pair${lineageMismatches.length > 2 ? 's' : ''})` : '';
+    lineageWarning =
+      `${a?.badge ?? m.nodeIdA} (Design ${m.rootOrdinalA + 1}) and ${b?.badge ?? m.nodeIdB} ` +
+      `(Design ${m.rootOrdinalB + 1}) are different designs; this RMSD is not self-consistency.${more}`;
+  }
+  const lineageNotes: string[] = [];
+  for (const b of branches) {
+    const res = lineageMoved(b.nodeId);
+    const anchor = res?.anchorNodeId ? branchByNodeId.get(res.anchorNodeId) : null;
+    if (!res || !anchor || !b.designTag || b.lineage?.mismatch) continue;
+    const anchorExplicit = lineageById.get(anchor.nodeId)?.via === 'explicit';
+    const noun =
+      anchor.kind === 'fold' ? 'fold' : anchor.kind === 'structure' ? 'design' : 'candidate';
+    const relation = byCandidateActive
+      ? `in line with ${anchor.badge}'s selected candidate`
+      : anchorExplicit
+        ? `following your pick in ${anchor.badge}`
+        : `${res.rootNodeId === b.nodeId ? 'the parent of' : 'matching'} ${anchor.badge}'s top ${noun}`;
+    lineageNotes.push(`${b.badge} shows ${b.designTag}, ${relation}`);
+  }
+  const lineageNote =
+    lineageNotes.length > 0 ? `Lineage-linked: ${lineageNotes.join('; ')}.` : null;
 
   // All branches with renderable 3D (protein >= 3 aa OR pure ligand/DNA mmCIF/PDB)
   const renderable = branches.filter(
@@ -2636,14 +2877,15 @@ export function buildComparisonState(
 
   const formatMetricBits = (b: CompareBranchSummary): string | undefined => {
     const metricBits: string[] = [];
+    const tag = b.designTag ? `${b.designTag} · ` : '';
     if (b.scRmsd !== null) metricBits.push(`${b.scRmsd.toFixed(2)} Å`);
     if (b.meanPlddt !== null) metricBits.push(`pLDDT ${b.meanPlddt.toFixed(0)}`);
     if (b.iptm !== null) metricBits.push(`ipTM ${b.iptm.toFixed(2)}`);
     if (b.ipsae !== null) metricBits.push(`ipSAE ${b.ipsae.toFixed(2)}`);
-    if (metricBits.length > 0) return metricBits.join(' · ');
-    if (b.length && b.length > 0) return `${b.length} aa`;
-    if (b.hasNonProtein3D) return 'ligand/DNA';
-    return undefined;
+    if (metricBits.length > 0) return `${tag}${metricBits.join(' · ')}`;
+    if (b.length && b.length > 0) return `${tag}${b.length} aa`;
+    if (b.hasNonProtein3D) return `${tag}ligand/DNA`;
+    return b.designTag ?? undefined;
   };
 
   if (effectiveLayout === 'overlay') {
@@ -2784,6 +3026,10 @@ export function buildComparisonState(
     ghostAbsorbedBy,
     mergedModelCount,
     mergeableModelCount,
+    followLineage,
+    lineageNote,
+    lineageWarning,
+    candidateLabels,
   };
 }
 

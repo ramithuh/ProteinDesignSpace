@@ -154,7 +154,11 @@ describe('Codex computer-use regression suite', () => {
     expect(canvasSrc).toContain('new ResizeObserver');
 
     const peekSrc = readFileSync(resolve(process.cwd(), 'src/lib/ui/ArtifactPeekPanel.svelte'), 'utf8');
-    expect(peekSrc).toContain('inferCanonicalDesignIndex');
+    // Design pill grouping (incl. canonical design index inference) lives in page-state-helpers,
+    // shared by the Outputs table pills and the 3D viewer's candidate stepper.
+    expect(peekSrc).toContain('buildDesignPills');
+    const helpersSrc = readFileSync(resolve(process.cwd(), 'src/lib/ui/page-state-helpers.ts'), 'utf8');
+    expect(helpersSrc).toContain('inferCanonicalDesignIndex');
     expect(peekSrc).toContain('designIndex: r.designIndex');
 
     const fastaSrc = readFileSync(resolve(process.cwd(), 'src/lib/ui/AnnotatedFastaView.svelte'), 'utf8');

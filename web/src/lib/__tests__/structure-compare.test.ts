@@ -3,6 +3,8 @@ import { validateGraph } from '$lib/engine/graph-utils';
 import { encodeGraphToHash, decodeHashToGraph } from '$lib/engine/share';
 import { compileWorkflowPlanToGraph, type BlockGraphWorkflowPlan } from '$lib/engine/workflow-planner';
 import { COMPARE_PALETTE } from '$lib/engine/compare';
+import { buildComparisonState } from '$lib/engine/compare';
+import { makeTwoDesignLineageFixture } from './fixtures/compare-lineage-fixture';
 import type { WorkflowGraph } from '$lib/engine/types';
 
 describe('3D Superpose / Compare (structure-compare) block & multi-wire fan-in', () => {
@@ -78,5 +80,48 @@ describe('3D Superpose / Compare (structure-compare) block & multi-wire fan-in',
     expect(validateGraph(graph)).toEqual([]);
     expect(graph.edges.some((e) => e.fromNode === 'pdb_1' && e.toNode === 'cmp_1' && e.toPort === 'reference')).toBe(true);
     expect(graph.edges.some((e) => e.fromNode === 'gen_1' && e.toNode === 'cmp_1' && e.toPort === 'structures')).toBe(true);
+  });
+});
+
+describe('3D Compare block: lineage-linked inputs', () => {
+  it('a compare node fed by a generator collection and its fold node lands both inputs on the same design', () => {
+    const fixture = makeTwoDesignLineageFixture();
+    const graph: WorkflowGraph = {
+      ...fixture.graph,
+      nodes: [
+        ...fixture.graph.nodes,
+        {
+          id: 'cmp_1',
+          adapterId: 'structure-compare',
+          label: '3D Compare',
+          params: { layout: 'overlay', colorMode: 'by-model', alignKabsch: true },
+        },
+      ],
+      edges: [
+        { fromNode: 'gen', fromPort: 'structure', toNode: 'cmp_1', toPort: 'structures' },
+        { fromNode: 'fold', fromPort: 'structure', toNode: 'cmp_1', toPort: 'structures' },
+      ],
+    };
+    // The compare node re-emits its primary input (Design 1) with a rewritten parent; that
+    // output must not leak into the lineage parent index.
+    const genStruct = fixture.outputs.gen.structure;
+    if (genStruct.kind !== 'StructureArtifact') throw new Error('fixture: expected StructureArtifact');
+    const outputs = {
+      ...fixture.outputs,
+      cmp_1: {
+        structure: { ...genStruct.collection!.items[0], parentStructureId: 'cmp-rewritten', collection: undefined },
+      },
+    };
+    const inputIds = graph.edges.filter((e) => e.toNode === 'cmp_1').map((e) => e.fromNode);
+    const cmp = buildComparisonState(graph, inputIds, outputs, {
+      layout: 'overlay',
+      colorMode: 'by-model',
+      alignKabsch: true,
+    });
+    expect(cmp.branches[0].selectedIndex).toBe(1);
+    expect(cmp.branches[0].designTag).toBe('Design 2');
+    expect(cmp.branches[1].selectedIndex).toBe(2);
+    expect(cmp.pairwise!.rmsd).toBeLessThan(0.01);
+    expect(cmp.lineageWarning).toBeNull();
   });
 });

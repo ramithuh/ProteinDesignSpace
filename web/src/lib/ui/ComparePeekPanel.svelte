@@ -50,6 +50,8 @@
     onSelectBranchCandidate: (nodeId: string, idx: number) => void;
     onChangePairingMode?: (mode: ComparisonPairingMode) => void;
     onSelectCandidateKey?: (key: string) => void;
+    /** Toggle lineage linking (branches of one design family follow each other). */
+    onToggleFollowLineage?: (follow: boolean) => void;
     onFocusSingle: (nodeId: string) => void;
     onRunUpToNode?: (nodeId: string) => void;
     onDownloadText?: (text: string, filename: string) => void;
@@ -72,6 +74,7 @@
     onSelectBranchCandidate,
     onChangePairingMode = undefined,
     onSelectCandidateKey = undefined,
+    onToggleFollowLineage = undefined,
     onFocusSingle,
     onRunUpToNode = undefined,
     onDownloadText = undefined,
@@ -317,6 +320,17 @@
     return row.key;
   }
 
+  // Link lineage only matters when some compared branches descend from one another.
+  let hasLineageFamily = $derived(
+    branches.some((b) => Boolean(b.designTag)) || Boolean(comparison.lineageWarning),
+  );
+  function lineageChipTitle(b: ComparisonState['branches'][number]): string {
+    const anchor = branches.find((x) => x.nodeId === b.lineage?.anchorNodeId);
+    return anchor
+      ? `Chosen to match ${anchor.badge} (${anchor.label}) by lineage. Pick another candidate or turn off Link lineage to override.`
+      : 'Chosen by lineage';
+  }
+
   let paeBranches = $derived(branches.filter((b) => b.pae !== null));
 </script>
 
@@ -374,6 +388,20 @@
         <span class="cmp-note-info">{comparison.pairingLabel}</span>
       {/if}
 
+      {#if onToggleFollowLineage && hasLineageFamily}
+        <label
+          class="lineage-toggle"
+          title="Keep related blocks on the same design: a fold and the backbone it was folded from move together"
+        >
+          <input
+            type="checkbox"
+            checked={comparison.followLineage}
+            onchange={(e) => onToggleFollowLineage(e.currentTarget.checked)}
+          />
+          <span>Link lineage</span>
+        </label>
+      {/if}
+
       {#if comparison.pairingMode === 'by-candidate' && comparison.candidateKeys.length > 0 && onSelectCandidateKey}
         <label class="cand-key-pick">
           <span>Candidate:</span>
@@ -390,13 +418,20 @@
           </select>
         </label>
       {:else if comparison.pairingMode === 'branch-best'}
-        <span class="pairing-hint">Each branch shows its own top-ranked candidate independently.</span>
+        <span class="pairing-hint">
+          {comparison.lineageNote ?? 'Each branch shows its own top-ranked candidate independently.'}
+        </span>
+      {:else if comparison.lineageNote}
+        <span class="pairing-hint">{comparison.lineageNote}</span>
       {/if}
     </div>
   {/if}
 
-  {#if lineageWarnings.length > 0}
+  {#if lineageWarnings.length > 0 || comparison.lineageWarning}
     <div class="lineage-warn-list" role="status">
+      {#if comparison.lineageWarning}
+        <div class="lineage-warn-item">{comparison.lineageWarning}</div>
+      {/if}
       {#each lineageWarnings as lw (lw.badge)}
         <div class="lineage-warn-item">
           <b>{lw.badge} ({lw.label}):</b> {lw.warning}
@@ -406,8 +441,13 @@
   {/if}
 
   {#if comparison.pairwise && isFiniteNum(comparison.pairwise.rmsd)}
-    <div class="agreement-banner">
+    <div
+      class="agreement-banner"
+      class:lineage-warn={Boolean(comparison.lineageWarning)}
+      title={comparison.lineageWarning ?? undefined}
+    >
       <span>
+        {#if comparison.lineageWarning}<span class="banner-warn-icon" aria-hidden="true">⚠</span>{/if}
         {#if comparison.pairwise.isSubstructure}
           {comparison.pairwise.alignmentLabel ?? (comparison.pairwise.hasSharedTemplate ? 'Motif Kabsch' : 'Substructure Kabsch')} Cα RMSD (<b>{comparison.pairwise.badgeA} ↔ {comparison.pairwise.badgeB}</b> · {comparison.pairwise.alignedResidues} aa):
           <b>{fmtNum(comparison.pairwise.rmsd, 2, ' Å')}</b>
@@ -449,6 +489,7 @@
               >
                 <span class="badge-dot" style="background: {b.colorCss}">{b.badge}</span>
                 <span class="col-name">{b.label}</span>
+                {#if b.designTag}<span class="design-tag">{b.designTag}</span>{/if}
               </button>
             </th>
           {/each}
@@ -483,9 +524,15 @@
                   onchange={(e) => onSelectBranchCandidate(b.nodeId, Number(e.currentTarget.value))}
                 >
                   {#each Array.from({ length: b.candidateCount }, (_, idx) => idx) as idx (idx)}
-                    <option value={idx}>{b.kind === 'structure' ? `Design ${idx + 1}` : `#${idx + 1}`}</option>
+                    <option value={idx}>
+                      {comparison.candidateLabels[b.nodeId]?.[idx] ??
+                        (b.kind === 'structure' ? `Design ${idx + 1}` : `#${idx + 1}`)}
+                    </option>
                   {/each}
                 </select>
+                {#if b.lineage?.via === 'lineage'}
+                  <span class="lineage-chip" title={lineageChipTitle(b)}>↳ lineage</span>
+                {/if}
               {:else if !b.has3D && b.kind !== 'sequence'}
                 <span class="dim">No 3D</span>
               {:else}
@@ -494,6 +541,9 @@
                     ? `Design ${b.selectedIndex + 1}`
                     : (b.candidateKey ?? b.sequenceId ?? (b.length ? `${b.length} aa` : '—'))}
                 </code>
+                {#if b.lineage?.via === 'lineage'}
+                  <span class="lineage-chip" title={lineageChipTitle(b)}>↳ lineage</span>
+                {/if}
               {/if}
             </td>
           {/each}
@@ -1097,6 +1147,46 @@
   .pairing-hint {
     font-size: 10.5px;
     color: var(--text-dim);
+  }
+  .lineage-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 10.5px;
+    color: var(--text-muted);
+    cursor: pointer;
+    user-select: none;
+  }
+  .lineage-toggle input {
+    margin: 0;
+    accent-color: var(--accent);
+  }
+  .design-tag,
+  .lineage-chip {
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
+    font-size: 9.5px;
+    font-weight: 600;
+    padding: 0 5px;
+    border-radius: 4px;
+    border: 1px solid var(--border-strong);
+    background: var(--bg-pill);
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+  .lineage-chip {
+    display: inline-block;
+    margin-left: 4px;
+    font-weight: 500;
+    color: var(--text-muted);
+    cursor: help;
+  }
+  .agreement-banner.lineage-warn {
+    background: var(--warn-bg);
+    color: var(--warn-text);
+    border-color: var(--warn-border);
+  }
+  .banner-warn-icon {
+    margin-right: 4px;
   }
   .lineage-warn-list {
     display: flex;
