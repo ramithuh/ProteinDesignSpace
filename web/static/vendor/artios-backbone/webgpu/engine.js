@@ -33,10 +33,11 @@ import {
   gatherAddKernel,
   layerNormKernel,
   matmulKernel,
-  MATMUL_TILE,
+  MATMUL_TILE_M,
+  MATMUL_TILE_N,
   scatterMeanKernel,
-} from './shaders.js?v=4';
-import { linearFormat, packLinearF16, quantizeLinearInt8, roundUp } from './packing.js?v=4';
+} from './shaders.js?v=5';
+import { linearFormat, packLinearF16, quantizeLinearInt8, roundUp } from './packing.js?v=5';
 
 const BU = globalThis.GPUBufferUsage ?? {
   MAP_READ: 0x1, COPY_SRC: 0x4, COPY_DST: 0x8, UNIFORM: 0x40, STORAGE: 0x80,
@@ -81,6 +82,11 @@ class BufferScope {
 
   empty(nFloats, label) {
     return this.raw(nFloats * 4, STORAGE_USAGE, label);
+  }
+
+  /** Storage for n f16 values (array<f16> bindings). */
+  emptyF16(n, label) {
+    return this.raw(n * 2, STORAGE_USAGE, label);
   }
 
   f32(data, label) {
@@ -136,6 +142,9 @@ export class GpuRuntime {
     this.submitBudgetFlops = opts.submitBudgetFlops ?? 16e9;
     this.maxDispatchesPerSubmit = opts.maxDispatchesPerSubmit ?? 64;
     this.maxQueuedSubmits = Math.max(1, opts.maxQueuedSubmits ?? opts.maxInFlight ?? 32);
+    // Opt-in: stage packed matmul weights as f16 on shader-f16 devices (same
+    // FP32 products as the default f32 staging, half the workgroup memory).
+    this.f16 = !!opts.f16Staging && !!device.features?.has?.('shader-f16');
     this.counters = { submits: 0, dispatches: 0 };
   }
 
@@ -346,10 +355,12 @@ export function prepareLinear(rt, scope, { W, N, K, bias = null, precision = 'fp
  * Y = X . W^T over weight rows [wrow, wrow + n).
  * gate: { buf, ld, off, mod }; residual: 'inplace' | { buf, ld, off, mod };
  * rowScale: GPUBuffer [M]; xMod: input has xMod rows, read as r % xMod.
+ * outF16: `out` is an f16 buffer (BufferScope.emptyF16); needs rt.f16.
  */
 export function matmulOp(rt, scope, {
   lin, x, M, ldx, xoff = 0, out, ldo, ooff = 0, wrow = 0, n,
   act = 'none', sigFrom = 0, sigTo, gate = null, residual = null, rowScale = null, transposeOut = false, xMod = 0,
+  outF16 = false,
 }) {
   const N = n ?? lin.N - wrow;
   const fusedAct = lin.swiglu ? 'swiglu' : act;
@@ -357,7 +368,7 @@ export function matmulOp(rt, scope, {
   const resMode = residual === 'inplace' ? 'inplace' : residual ? 'buffer' : 'none';
   const k = matmulKernel({
     wfmt: lin.fmt, bias: lin.hasBias, act: fusedAct, gate: gate ? (gate.mod ? 'mod' : true) : false, residual: resMode,
-    rowScale: !!rowScale, transposeOut, xMod: !!xMod,
+    rowScale: !!rowScale, transposeOut, xMod: !!xMod, f16: rt.f16, outF16,
   });
   const params = {
     M, N, K: lin.K, ldx: ldx ?? lin.K, xoff, ldw: lin.ldw, wrow, ldo: ldo ?? outCols, ooff,
@@ -366,7 +377,7 @@ export function matmulOp(rt, scope, {
     sigFrom, sigTo: sigTo ?? N, scaleOff: lin.scaleOff, biasOff: lin.biasOff, xMod, gMod: gate?.mod ?? 0,
   };
   const buffers = { X: x, W: lin.w, AUX: lin.aux, OUT: out, G: gate?.buf, RES: residual?.buf, RS: rowScale };
-  const wg = [Math.ceil(N / MATMUL_TILE), Math.ceil(M / MATMUL_TILE), 1];
+  const wg = [Math.ceil(N / MATMUL_TILE_N), Math.ceil(M / MATMUL_TILE_M), 1];
   return rt.op(scope, k, params, buffers, wg, 2 * M * N * lin.K, `matmul:${lin.label}`);
 }
 
@@ -406,13 +417,14 @@ function attnTiles(rt, D, bq, maxBkt) {
   throw new Error(`attention: head dim ${D} does not fit in ${limit} bytes of workgroup memory`);
 }
 
-/** Token attention with pair bias [H, N, N] and token mask [N]. */
+/** Token attention with pair bias [H, N, N] (f32, or f16 with biasF16) and token mask [N]. */
 export function attentionOp(rt, scope, {
-  qkv, ld, offQ, offK, offV, offG = 0, out, ldo, nTok, nSample, numHeads, headDim, bias, tokenMask, gating = true, label = 'attention',
+  qkv, ld, offQ, offK, offV, offG = 0, out, ldo, nTok, nSample, numHeads, headDim, bias, biasF16 = false, tokenMask, gating = true,
+  label = 'attention',
 }) {
   const bq = 16;
   const { tpr, bkt } = attnTiles(rt, headDim, bq, 32);
-  const k = attentionKernel({ headDim, bq, bkt, tpr, gating });
+  const k = attentionKernel({ headDim, bq, bkt, tpr, gating, biasF16 });
   const params = { nRows: nTok, nKeys: nTok, ld, offQ, offK, offV, offG, ldo, nq: bq, pad: 0, scale: 1 / Math.sqrt(headDim) };
   const wg = [Math.ceil(nTok / bq), numHeads, nSample];
   return rt.op(scope, k, params, { QKV: qkv, BIAS: bias, MASK: tokenMask, OUT: out }, wg, 4 * nSample * nTok * nTok * numHeads * headDim, label);
@@ -722,13 +734,14 @@ let nextId = 1;
 class ArtiosBackboneGpu {
   constructor({
     device, weights, config, precision = 'fp32', pacing = {}, maxCachedConditions = 2, condChunkBytes = 64 << 20,
-    shareConditioning = true, ownsDevice = false,
+    shareConditioning = true, f16Staging = false, pairBiasF16 = precision !== 'fp32', ownsDevice = false,
   }) {
     this.cfg = normalizeConfig(config);
     this.precision = precision;
     this.device = device;
     this.ownsDevice = ownsDevice;
-    this.rt = new GpuRuntime(device, pacing);
+    this.rt = new GpuRuntime(device, { ...pacing, f16Staging });
+    this.pairBiasF16 = !!pairBiasF16 && !!device.features?.has?.('shader-f16');
     this.maxCachedConditions = maxCachedConditions;
     this.condChunkBytes = condChunkBytes;
     this.shareConditioning = shareConditioning;
@@ -850,14 +863,16 @@ class ArtiosBackboneGpu {
     const scope = rt.scope(`cond${id}`);
     const tables = atomTokenTables(idxRaw, atomMask, N);
     const cond = {
-      id, N, A, scope, tokenMaskHost: tokenMask, released: false,
+      id, N, A, scope, tokenMaskHost: tokenMask, released: false, pairBiasF16: this.pairBiasF16,
       sBase: scope.f32(sBase, 'sBase'),
       tokenMask: scope.f32(tokenMask, 'tokenMask'),
       meta: scope.u32(tables.meta, 'atomTokenMeta'),
       denom: scope.f32(tables.denom, 'atomTokenDenom'),
       idx: scope.u32(tables.idx, 'atomToTokenIdx'),
       atomFeat: scope.empty(A * cA, 'atomFeat'),
-      pairBias: Array.from({ length: nb }, (_, b) => scope.empty(nh * N * N, `pairBias${b}`)),
+      pairBias: Array.from({ length: nb }, (_, b) => (
+        this.pairBiasF16 ? scope.emptyF16(nh * N * N, `pairBias${b}`) : scope.empty(nh * N * N, `pairBias${b}`)
+      )),
     };
 
     const tmp = rt.scope(`cond${id}-tmp`);
@@ -866,7 +881,8 @@ class ArtiosBackboneGpu {
       const refBuf = tmp.f32(refFeat, 'refFeat');
       await rt.run([matmulOp(rt, tmp, { lin: W.linF, x: refBuf, M: A, out: cond.atomFeat })]);
       // Pair bias for every block: z * pair_mask -> z_layernorm -> z_proj,
-      // stored transposed as [heads, N, N] per block. Chunked by query token
+      // stored transposed as [heads, N, N] per block (f16 when pairBiasF16:
+      // half the memory of the largest per-run cache). Chunked by query token
       // rows so huge N never needs one giant binding. With deferred pair
       // inputs, z itself is produced per chunk first:
       //   concat([z_atom + z_motif, relpos]) -> layernorm_z -> linear_no_bias_z
@@ -905,6 +921,7 @@ class ArtiosBackboneGpu {
         for (let b = 0; b < nb; b++) {
           ops.push(matmulOp(rt, tmp, {
             lin: W.zProj, x: zl, M: rows, wrow: b * nh, n: nh, out: cond.pairBias[b], transposeOut: true, ldo: N * N, ooff: i0 * N,
+            outF16: cond.pairBiasF16,
           }));
         }
         await rt.run(ops);
@@ -1084,7 +1101,7 @@ class ArtiosBackboneGpu {
         blk, mod: blk.mod, cond: sLn, condLd: cS, M: SN, condRows: CN, C, a: aTok, x: { buf: xModBuf, mod }, qkvg, attnO, hid,
         attention: () => attentionOp(rt, scope, {
           qkv: qkvg, ld: 4 * C, offQ: 0, offK: C, offV: 2 * C, offG: 3 * C, out: attnO, ldo: C,
-          nTok: N, nSample: S, numHeads: nh, headDim: D, bias: cond.pairBias[i], tokenMask: cond.tokenMask,
+          nTok: N, nSample: S, numHeads: nh, headDim: D, bias: cond.pairBias[i], biasF16: cond.pairBiasF16, tokenMask: cond.tokenMask,
         }),
       });
     });
@@ -1157,6 +1174,8 @@ class ArtiosBackboneGpu {
       liveBuffers: this.rt.liveBuffers(),
       liveBytes: this.rt.liveBytes(),
       weightBytes: this.weightScope?.bytes ?? 0,
+      f16Staging: this.rt.f16,
+      pairBiasF16: this.pairBiasF16,
       pipelines: this.rt.pipelines.size,
       plans: this.plans.size,
       conditions: this.conds.length,
@@ -1211,6 +1230,15 @@ async function requestBackboneDevice() {
  * @param {boolean}  [opts.shareConditioning=true]  compute the single-stream
  *                                    conditioning / AdaLN modulation once per
  *                                    step when every sample has the same t_hat
+ * @param {boolean}  [opts.f16Staging=false]  on shader-f16 devices, stage
+ *                                    packed (fp16 / int8) matmul weights as
+ *                                    f16; bit-identical results, not faster
+ *                                    on the GPUs measured so far
+ * @param {boolean}  [opts.pairBiasF16]  on shader-f16 devices, keep the
+ *                                    per-block pair bias [H, N, N] in f16
+ *                                    (half the conditioning memory). Default:
+ *                                    on for fp16 / int8, off for fp32, where
+ *                                    its ~3e-4 relRMS would dominate the error
  *
  * denoiseStep(xNoisy [S*A*3], tHat (number | [S]), condFeatures, { prevPred })
  * returns the EDM denoised coordinates r_pred [S*A*3]. condFeatures holds the
@@ -1227,6 +1255,7 @@ async function requestBackboneDevice() {
  */
 export async function createArtiosBackboneGpu({
   device, weights, config = {}, precision = 'fp32', pacing, maxCachedConditions, condChunkBytes, shareConditioning,
+  f16Staging, pairBiasF16,
 } = {}) {
   let ownsDevice = false;
   if (!device) {
@@ -1234,7 +1263,7 @@ export async function createArtiosBackboneGpu({
     ownsDevice = true;
   }
   const engine = new ArtiosBackboneGpu({
-    device, weights, config, precision, pacing, maxCachedConditions, condChunkBytes, shareConditioning, ownsDevice,
+    device, weights, config, precision, pacing, maxCachedConditions, condChunkBytes, shareConditioning, f16Staging, pairBiasF16, ownsDevice,
   });
   return {
     config: engine.cfg,

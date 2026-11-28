@@ -49,6 +49,10 @@ augmentation and the alignment of `prevPred` stay on the caller's side.
 - Per conditioning (once): pair bias of every block
   (`z * pair_mask -> z_layernorm -> z_proj`, chunked over query tokens),
   `linear_no_bias_f(ref features)`, CSR atom→token tables.
+  On `shader-f16` devices the `[heads, N, N]` pair bias of each block is kept
+  in f16 for fp16 / int8 weights (`pairBiasF16`, half of the conditioning
+  memory: 16 MiB per 16 blocks at N = 180, 32 MiB at N = 256); fp32 keeps it
+  in f32, where the f16 rounding (~3e-4 relRMS on `r_pred`) would dominate.
 - Per shape: scratch buffers, uniforms and bind groups are built once; a step
   writes `x_noisy` and four per-sample EDM scalars, then replays the recorded
   dispatches (≈ 9 per DiT block) in paced submissions
@@ -58,6 +62,11 @@ augmentation and the alignment of `prevPred` stay on the caller's side.
 - Samples that share `tHat` (every EDM sampler step) share the single-stream
   conditioning: the transitions, LayerNorms and AdaLN modulations run on `N`
   rows instead of `S * N` (`shareConditioning: false` disables this).
+- Matmuls run on a 64x64 tile with whole-`vec4` workgroup staging (no
+  per-component writes to shared vectors, which Metal miscompiles).
+  `f16Staging: true` additionally stages packed weights as f16 on
+  `shader-f16` devices; results are bit-identical and it was not faster on
+  the GPUs measured, so it is off by default.
 - `destroy()` frees every buffer the engine created; the device is destroyed
   only if the engine requested it itself.
 

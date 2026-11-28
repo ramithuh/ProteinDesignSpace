@@ -13,7 +13,9 @@
 
 export const ELEMWISE_WG = 256;
 export const LN_WG = 128;
-export const MATMUL_TILE = 64;
+// Matmul output tile of one workgroup: rows x columns.
+export const MATMUL_TILE_M = 64;
+export const MATMUL_TILE_N = 64;
 
 function paramsStruct(fields) {
   return `struct Params {\n${fields.map(([n, t]) => `  ${n}: ${t},`).join('\n')}\n}`;
@@ -29,8 +31,8 @@ function bindingDecls(bindings, types) {
     .join('\n');
 }
 
-function kernel(key, fields, bindings, types, body) {
-  const code = `${paramsStruct(fields)}\n${bindingDecls(bindings, types)}\n${body}`;
+function kernel(key, fields, bindings, types, body, f16 = false) {
+  const code = `${f16 ? 'enable f16;\n' : ''}${paramsStruct(fields)}\n${bindingDecls(bindings, types)}\n${body}`;
   return { key, code, bindings, fields };
 }
 
@@ -39,9 +41,17 @@ const u32Fields = (names) => names.map((n) => [n, 'u32']);
 // ---------------------------------------------------------------------------
 // Matmul: Y[M, N] = X[M, K] . W[N, K]^T with FP32 accumulation.
 //
-// 64x64 output tile per workgroup, 16x16 threads, 4x4 register tile each,
-// K staged through workgroup memory 16 at a time. Weights may be FP32,
-// packed FP16 (unpack2x16float) or packed INT8 with a per-row scale.
+// 64x64 output tile per workgroup, 256 threads, 4x4 register tile each
+// (rows 4 ty .. + 3, columns 4 tx .. + 3), K staged through workgroup memory
+// 16 at a time and consumed by an unrolled vec4 fma chain. Staging is
+// [k][quad] of vec4s with an odd stride (17) so the 16 threads that read one
+// k never land a power of two apart. Every thread stores whole vec4s at
+// indices no other thread writes; single components of a shared vector are
+// never written (Metal miscompiles that).
+// Weights may be FP32, packed FP16 or packed INT8 with a per-row scale.
+// f16 (opt-in, needs shader-f16): packed weights are staged as f16 (exact
+// for both packed formats) and FP16 words are read as vec2<f16>. X and the
+// accumulators stay f32 either way, so results are bit-identical.
 //
 // Fused epilogue, in order:
 //   * int8 row scale, + bias
@@ -52,6 +62,7 @@ const u32Fields = (names) => names.map((n) => [n, 'u32']);
 //   * + out[r, c] ('inplace') or + res[(r % resMod), roff + c] ('buffer')
 //   * * rowScale[r]                         (token mask)
 //   * store row-major, or transposed out[c * ldo + ooff + r]
+//     outF16: OUT is array<f16> (needs shader-f16), values saturate at f16 max
 // xMod reads input row (r % xMod), broadcasting an [xMod, K] input over the
 // M output rows (conditioning shared by every sample of a batch).
 // ---------------------------------------------------------------------------
@@ -64,13 +75,17 @@ export function matmulKernel({
   rowScale = false,
   transposeOut = false,
   xMod = false,
+  f16 = false,
+  outF16 = false,
 } = {}) {
   if (!['f32', 'f16', 'i8'].includes(wfmt)) throw new Error(`matmul: bad wfmt ${wfmt}`);
   if (!['none', 'sigmoid', 'swiglu'].includes(act)) throw new Error(`matmul: bad act ${act}`);
   if (!['none', 'inplace', 'buffer'].includes(residual)) throw new Error(`matmul: bad residual ${residual}`);
   if (transposeOut && residual === 'inplace') throw new Error('matmul: transposed in-place residual unsupported');
+  if (outF16 && residual === 'inplace') throw new Error('matmul: f16 in-place residual unsupported');
   const gateMod = gate === 'mod';
-  const key = `matmul:${wfmt}:${bias ? 'b' : ''}:${act}:${gate ? (gateMod ? 'gm' : 'g') : ''}:${residual}:${rowScale ? 'rs' : ''}:${transposeOut ? 't' : ''}${xMod ? ':xm' : ''}`;
+  const stage16 = f16 && wfmt !== 'f32';
+  const key = `matmul:${wfmt}:${bias ? 'b' : ''}:${act}:${gate ? (gateMod ? 'gm' : 'g') : ''}:${residual}:${rowScale ? 'rs' : ''}:${transposeOut ? 't' : ''}${xMod ? ':xm' : ''}${stage16 ? ':s16' : ''}${outF16 ? ':o16' : ''}`;
   const fields = u32Fields([
     'M', 'N', 'K', 'ldx', 'xoff', 'ldw', 'wrow', 'ldo', 'ooff',
     'ldg', 'goff', 'ldr', 'roff', 'resMod', 'sigFrom', 'sigTo', 'scaleOff', 'biasOff', 'xMod', 'gMod',
@@ -86,35 +101,96 @@ export function matmulKernel({
     ...(residual === 'buffer' ? [{ name: 'RES', type: 'read-only-storage' }] : []),
     ...(rowScale ? [{ name: 'RS', type: 'read-only-storage' }] : []),
   ];
-  const types = { W: wfmt === 'f32' ? 'f32' : 'u32' };
+  const EB = stage16 ? 'f16' : 'f32';
+  const types = {
+    W: wfmt === 'f32' ? 'f32' : wfmt === 'f16' && stage16 ? 'vec2<f16>' : 'u32',
+    OUT: outF16 ? 'f16' : 'f32',
+  };
 
-  let loadW;
+  // Four weight rows (one column quad) of the same k / word, zero past N.
+  const loadRows = (dst) => `
+        if (bFull) {
+          ${dst} = vec4(W[o], W[o + P.ldw], W[o + 2u * P.ldw], W[o + 3u * P.ldw]);
+        } else {
+          if (bn < P.N) { ${dst}.x = W[o]; }
+          if (bn + 1u < P.N) { ${dst}.y = W[o + P.ldw]; }
+          if (bn + 2u < P.N) { ${dst}.z = W[o + 2u * P.ldw]; }
+        }`;
+  let stageSetup;
+  let stageB;
   if (wfmt === 'f32') {
-    loadW = `
-fn loadW(n: u32, k: u32) -> vec4<f32> {
-  var w = vec4<f32>(0.0);
-  if (n >= P.N) { return w; }
-  let base = (P.wrow + n) * P.ldw;
-  for (var u = 0u; u < 4u; u++) {
-    if (k + u < P.K) { w[u] = W[base + k + u]; }
-  }
-  return w;
-}`;
+    // One (k, column quad) slot per thread: W column k0 + tx of rows bn .. bn + 3.
+    stageSetup = `
+  let bn = bn0 + ty * 4u;
+  let bFull = bn + 3u < P.N;
+  let bw = (P.wrow + bn) * P.ldw + tx;`;
+    stageB = `
+    {
+      var bv = vec4<f32>(0.0);
+      if (k0 + tx < P.K) {
+        let o = bw + k0;${loadRows('bv')}
+      }
+      Bs[tx * 17u + ty] = bv;
+    }`;
   } else if (wfmt === 'f16') {
-    loadW = `
-fn loadW(n: u32, k: u32) -> vec4<f32> {
-  if (n >= P.N || k >= 2u * P.ldw) { return vec4<f32>(0.0); }
-  let base = (P.wrow + n) * P.ldw + (k >> 1u);
-  return vec4<f32>(unpack2x16float(W[base]), unpack2x16float(W[base + 1u]));
-}`;
+    // One word (k pair) of four rows -> two slots, on half of the threads.
+    const word = stage16 ? 'vec2<f16>' : 'u32';
+    const half = (c) => (stage16
+      ? `vec4<f16>(w0.${c}, w1.${c}, w2.${c}, w3.${c})`
+      : `vec4<f32>(h0.${c}, h1.${c}, h2.${c}, h3.${c})`);
+    stageSetup = `
+  let bk = (li & 7u) * 2u;
+  let bq = li >> 3u;
+  let bn = bn0 + bq * 4u;
+  let bFull = bn + 3u < P.N;
+  let bw = (P.wrow + bn) * P.ldw + (bk >> 1u);`;
+    stageB = `
+    if (li < 128u) {
+      var w0 = ${word}();
+      var w1 = ${word}();
+      var w2 = ${word}();
+      var w3 = ${word}();
+      if (k0 + bk < P.K) {
+        let o = bw + (k0 >> 1u);
+        if (bFull) {
+          w0 = W[o];
+          w1 = W[o + P.ldw];
+          w2 = W[o + 2u * P.ldw];
+          w3 = W[o + 3u * P.ldw];
+        } else {
+          if (bn < P.N) { w0 = W[o]; }
+          if (bn + 1u < P.N) { w1 = W[o + P.ldw]; }
+          if (bn + 2u < P.N) { w2 = W[o + 2u * P.ldw]; }
+        }
+      }
+      ${stage16 ? '' : `let h0 = unpack2x16float(w0);
+      let h1 = unpack2x16float(w1);
+      let h2 = unpack2x16float(w2);
+      let h3 = unpack2x16float(w3);`}
+      Bs[bk * 17u + bq] = ${half('x')};
+      Bs[(bk + 1u) * 17u + bq] = ${half('y')};
+    }`;
   } else {
-    loadW = `
-fn loadW(n: u32, k: u32) -> vec4<f32> {
-  if (n >= P.N || k >= 4u * P.ldw) { return vec4<f32>(0.0); }
-  let word = i32(W[(P.wrow + n) * P.ldw + (k >> 2u)]);
-  return vec4<f32>(f32(extractBits(word, 0u, 8u)), f32(extractBits(word, 8u, 8u)),
-                   f32(extractBits(word, 16u, 8u)), f32(extractBits(word, 24u, 8u)));
-}`;
+    // One word (k quad) of four rows -> four slots, on a quarter of the threads.
+    stageSetup = `
+  let bk = (li & 3u) * 4u;
+  let bq = (li >> 2u) & 15u;
+  let bn = bn0 + bq * 4u;
+  let bFull = bn + 3u < P.N;
+  let bw = (P.wrow + bn) * P.ldw + (bk >> 2u);`;
+    stageB = `
+    if (li < 64u) {
+      var w = vec4<u32>(0u);
+      if (k0 + bk < P.K) {
+        let o = bw + (k0 >> 2u);${loadRows('w')}
+      }
+      let q = vec4<i32>(w);
+      let c = bk * 17u + bq;
+      Bs[c] = vec4<${EB}>(extractBits(q, 0u, 8u));
+      Bs[c + 17u] = vec4<${EB}>(extractBits(q, 8u, 8u));
+      Bs[c + 34u] = vec4<${EB}>(extractBits(q, 16u, 8u));
+      Bs[c + 51u] = vec4<${EB}>(extractBits(q, 24u, 8u));
+    }`;
   }
 
   const pre = [];
@@ -132,27 +208,29 @@ fn loadW(n: u32, k: u32) -> vec4<f32> {
   const epilogue =
     act === 'swiglu'
       ? `
-    for (var jp = 0u; jp < 2u; jp++) {
-      let n = n0 + 2u * jp;
-      if (n >= P.N) { continue; }
-      let a = epiPre(acc[i][2u * jp], n);
-      let b = epiPre(acc[i][2u * jp + 1u], n + 1u);
-      epiStore(r, n >> 1u, a / (1.0 + exp(-a)) * b);
-    }`
+  for (var jp = 0u; jp < 2u; jp++) {
+    let n = n0 + 2u * jp;
+    if (n >= P.N) { continue; }
+    let a = epiPre(acc[2u * jp], n);
+    let b = epiPre(acc[2u * jp + 1u], n + 1u);
+    epiStore(r, n >> 1u, a / (1.0 + exp(-a)) * b);
+  }`
       : `
-    for (var j = 0u; j < 4u; j++) {
-      let n = n0 + j;
-      if (n >= P.N) { continue; }
-      epiStore(r, n, epiPre(acc[i][j], n));
-    }`;
+  for (var j = 0u; j < 4u; j++) {
+    let n = n0 + j;
+    if (n >= P.N) { continue; }
+    epiStore(r, n, epiPre(acc[j], n));
+  }`;
+
+  const xRow = (i) => (xMod ? `(ar + ${i}u) % P.xMod` : `ar + ${i}u`);
+  const rows = [0, 1, 2, 3];
 
   const body = `
-const BM = 64u;
-const BN = 64u;
+const BM = ${MATMUL_TILE_M}u;
+const BN = ${MATMUL_TILE_N}u;
 const BK = 16u;
-var<workgroup> As: array<f32, 1024>;
-var<workgroup> Bs: array<f32, 1024>;
-${loadW}
+var<workgroup> As: array<vec4<f32>, ${16 * 17}>;
+var<workgroup> Bs: array<vec4<${EB}>, ${16 * 17}>;
 
 fn epiPre(acc: f32, n: u32) -> f32 {
   var v = acc;
@@ -163,55 +241,48 @@ fn epiPre(acc: f32, n: u32) -> f32 {
 fn epiStore(r: u32, c: u32, val: f32) {
   var v = val;
   ${post.join('\n  ')}
-  OUT[${outIdx}] = v;
+  OUT[${outIdx}] = ${outF16 ? 'f16(clamp(v, -65504.0, 65504.0))' : 'v'};
 }
 
-@compute @workgroup_size(16, 16, 1)
-fn main(@builtin(local_invocation_id) lid: vec3<u32>,
-        @builtin(local_invocation_index) tid: u32,
-        @builtin(workgroup_id) wid: vec3<u32>) {
-  let tx = lid.x;
-  let ty = lid.y;
+// One register row: output row r, columns n0 .. n0 + 3.
+fn epiRow(r: u32, n0: u32, acc: vec4<f32>) {${epilogue}
+}
+
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_index) li: u32, @builtin(workgroup_id) wid: vec3<u32>) {
   let bm0 = wid.y * BM;
   let bn0 = wid.x * BN;
-  let lr = tid >> 2u;
-  let lk = (tid & 3u) * 4u;
-  var acc: array<vec4<f32>, 4>;
-  let nTiles = (P.K + BK - 1u) / BK;
-  for (var t = 0u; t < nTiles; t++) {
-    let k0 = t * BK;
-    let gr = bm0 + lr;
-    for (var u = 0u; u < 4u; u++) {
-      let gk = k0 + lk + u;
-      var xv = 0.0;
-      if (gr < P.M && gk < P.K) { xv = X[${xMod ? '(gr % P.xMod)' : 'gr'} * P.ldx + P.xoff + gk]; }
-      As[(lk + u) * 64u + lr] = xv;
+  let tx = li & 15u;
+  let ty = li >> 4u;
+  // X staging slot of this thread: column k0 + tx of rows ar .. ar + 3.
+  let ar = bm0 + ty * 4u;
+  let aFull = ar + 3u < P.M;
+  let ao = vec4<u32>(${rows.map(xRow).join(', ')}) * P.ldx + P.xoff + tx;${stageSetup}
+  ${rows.map((i) => `var acc${i} = vec4<f32>(0.0);`).join(' ')}
+  for (var k0 = 0u; k0 < P.K; k0 += BK) {
+    var av = vec4<f32>(0.0);
+    if (k0 + tx < P.K) {
+      if (aFull) {
+        av = vec4<f32>(X[ao.x + k0], X[ao.y + k0], X[ao.z + k0], X[ao.w + k0]);
+      } else {
+        if (ar < P.M) { av.x = X[ao.x + k0]; }
+        if (ar + 1u < P.M) { av.y = X[ao.y + k0]; }
+        if (ar + 2u < P.M) { av.z = X[ao.z + k0]; }
+      }
     }
-    let wv = loadW(bn0 + lr, k0 + lk);
-    for (var u = 0u; u < 4u; u++) {
-      Bs[(lk + u) * 64u + lr] = wv[u];
-    }
+    As[tx * 17u + ty] = av;${stageB}
     workgroupBarrier();
-    for (var kk = 0u; kk < BK; kk++) {
-      let ab = kk * 64u + ty * 4u;
-      let a = vec4<f32>(As[ab], As[ab + 1u], As[ab + 2u], As[ab + 3u]);
-      let bb = kk * 64u + tx * 4u;
-      let b = vec4<f32>(Bs[bb], Bs[bb + 1u], Bs[bb + 2u], Bs[bb + 3u]);
-      acc[0] = fma(vec4<f32>(a.x), b, acc[0]);
-      acc[1] = fma(vec4<f32>(a.y), b, acc[1]);
-      acc[2] = fma(vec4<f32>(a.z), b, acc[2]);
-      acc[3] = fma(vec4<f32>(a.w), b, acc[3]);
-    }
+    ${Array.from({ length: 16 }, (_, kk) => `{
+      let a = As[${kk * 17}u + ty];
+      let b = ${stage16 ? `vec4<f32>(Bs[${kk * 17}u + tx])` : `Bs[${kk * 17}u + tx]`};
+      ${rows.map((i) => `acc${i} = fma(vec4<f32>(a.${'xyzw'[i]}), b, acc${i});`).join('\n      ')}
+    }`).join('\n    ')}
     workgroupBarrier();
   }
-  let n0 = bn0 + tx * 4u;
-  for (var i = 0u; i < 4u; i++) {
-    let r = bm0 + ty * 4u + i;
-    if (r >= P.M) { continue; }
-    ${epilogue}
-  }
+  let nLo = bn0 + tx * 4u;
+  ${rows.map((i) => `if (ar + ${i}u < P.M) { epiRow(ar + ${i}u, nLo, acc${i}); }`).join('\n  ')}
 }`;
-  return kernel(key, fields, bindings, types, body);
+  return kernel(key, fields, bindings, types, body, stage16 || outF16);
 }
 
 // ---------------------------------------------------------------------------
@@ -294,11 +365,12 @@ fn main(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wid: v
 //   keys are the NK-wide window starting at block * NQ - pad, zero-padded
 //   outside [0, A) like rearrange_to_key_subset; bias / mask are trunked
 //   [n_subsets, NQ, NK] tensors.
+// biasF16: BIAS is array<f16> (needs shader-f16), widened to f32 per logit.
 // ---------------------------------------------------------------------------
-export function attentionKernel({ headDim, bq, bkt, tpr, local = false, gating = true }) {
+export function attentionKernel({ headDim, bq, bkt, tpr, local = false, gating = true, biasF16 = false }) {
   const D = headDim;
   if (D % tpr !== 0) throw new Error(`attention: headDim ${D} not divisible by tpr ${tpr}`);
-  const key = `attn:${local ? 'local' : 'global'}:${D}:${bq}:${bkt}:${tpr}:${gating ? 'g' : ''}`;
+  const key = `attn:${local ? 'local' : 'global'}:${D}:${bq}:${bkt}:${tpr}:${gating ? 'g' : ''}${biasF16 ? ':b16' : ''}`;
   const fields = [
     ...u32Fields(['nRows', 'nKeys', 'ld', 'offQ', 'offK', 'offV', 'offG', 'ldo', 'nq', 'pad']),
     ['scale', 'f32'],
@@ -310,6 +382,7 @@ export function attentionKernel({ headDim, bq, bkt, tpr, local = false, gating =
     { name: 'MASK', type: 'read-only-storage' },
     { name: 'OUT', type: 'storage' },
   ];
+  const biasAt = (idx) => (biasF16 ? `f32(BIAS[${idx}])` : `BIAS[${idx}]`);
   const rowSetup = local
     ? `let i = wid.x * P.nq + qi;
   let rowValid = qi < P.nq && i < P.nRows;
@@ -327,14 +400,14 @@ export function attentionKernel({ headDim, bq, bkt, tpr, local = false, gating =
     ? `if (j < nKeys && rowValid) {
         let pidx = (wid.x * P.nq + qi) * nKeys + j;
         if (MASK[pidx] > 0.5) {
-          sc = dotK(jj) + BIAS[h * P.nRows * nKeys + pidx];
+          sc = dotK(jj) + ${biasAt('h * P.nRows * nKeys + pidx')};
         } else {
           sc = -1e9;
         }
       }`
     : `if (j < nKeys && rowValid) {
         if (MASK[i] * MASK[j] > 0.5) {
-          sc = dotK(jj) + BIAS[(h * P.nRows + i) * P.nRows + j];
+          sc = dotK(jj) + ${biasAt('(h * P.nRows + i) * P.nRows + j')};
         } else {
           sc = -1e9;
         }
@@ -419,7 +492,7 @@ fn main(@builtin(local_invocation_index) t: u32, @builtin(workgroup_id) wid: vec
     }
   }
 }`;
-  return kernel(key, fields, bindings, {}, body);
+  return kernel(key, fields, bindings, biasF16 ? { BIAS: 'f16' } : {}, body, biasF16);
 }
 
 // ---------------------------------------------------------------------------
