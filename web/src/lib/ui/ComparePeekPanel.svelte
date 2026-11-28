@@ -57,6 +57,8 @@
     onDownloadText?: (text: string, filename: string) => void;
     /** Click on a per-residue track position → focus that residue on the branch's own 3D model. */
     onSelectResidue?: (nodeId: string, positionIndex: number, residueId: string) => void;
+    /** Hover on a per-residue track position → highlight that residue on the branch's own 3D model. */
+    onHoverResidue?: (nodeId: string, positionIndex: number | null, residueId: string | null) => void;
     onNotify?: (message: string, tone?: 'ok' | 'error') => void;
     onExitCompare: () => void;
   }
@@ -79,6 +81,7 @@
     onRunUpToNode = undefined,
     onDownloadText = undefined,
     onSelectResidue = undefined,
+    onHoverResidue = undefined,
     onNotify = undefined,
     onExitCompare,
   }: Props = $props();
@@ -979,6 +982,9 @@
             {onDownloadText}
             onSelectResidue={onSelectResidue
               ? (positionIndex, residueId) => onSelectResidue(b.nodeId, positionIndex, residueId)
+              : undefined}
+            onHoverResidue={onHoverResidue
+              ? (positionIndex, residueId) => onHoverResidue(b.nodeId, positionIndex, residueId)
               : undefined}
           />
         </div>

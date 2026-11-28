@@ -158,6 +158,8 @@
   let expandedPane = $state<'none' | 'viewer' | 'inspector' | 'studio'>('none');
   let studioTab = $state<'input' | 'controls' | 'output'>('input');
   let studioHoveredToken = $state<string | null>(null);
+  let trackHoveredToken = $state<string | null>(null);
+  let viewerHoverModelId = $state<string | null>(null);
   let studioFocusToken = $state<string | null>(null);
   let studioActiveBrush = $state<StudioBrushOption | null>(null);
   let viewerFocusToken = $state<string | null>(null);
@@ -1802,6 +1804,43 @@
         viewerFocusToken = tok;
       });
     }
+  }
+
+  function handleHoverPerResidue(
+    positionIndex: number | null,
+    residueId: string | null,
+    source?: { nodeId: string },
+  ) {
+    if (positionIndex === null || residueId === null) {
+      trackHoveredToken = null;
+      viewerHoverModelId = null;
+      return;
+    }
+    let tok: string | null;
+    let hoverModelId: string | null = null;
+    if (source && isCompareMode && comparisonState) {
+      const branch = comparisonState.branches.find((b) => b.nodeId === source.nodeId);
+      const branchStruct =
+        Object.values(outputsByNode[source.nodeId] ?? {}).find(
+          (a): a is StructureArtifact => a.kind === 'StructureArtifact',
+        ) ?? null;
+      tok = resolveResidueFocusToken(
+        positionIndex,
+        residueId,
+        branch?.residueTrack ?? null,
+        branchStruct,
+      );
+      hoverModelId = resolveCompareDisplayModelId(comparisonState, source.nodeId);
+    } else {
+      tok = resolveResidueFocusToken(
+        positionIndex,
+        residueId,
+        peekPerResidue,
+        perResidueDisplayStructure,
+      );
+    }
+    trackHoveredToken = tok;
+    viewerHoverModelId = hoverModelId;
   }
 
   function getDownstreamNodeIds(g: WorkflowGraph, seedIds: Iterable<string>): Set<string> {
@@ -5322,7 +5361,8 @@
               ? (studioPreview?.previewStructureMeta?.bfactorSemantics ?? 'none')
               : viewerBfactorSemantics}
             highlightLayers={!isCompareMode && studioInputViewerActive ? studioPreview?.highlightLayers : undefined}
-            hoveredToken={studioOpen ? studioHoveredToken : null}
+            hoveredToken={studioOpen ? (studioHoveredToken ?? trackHoveredToken) : trackHoveredToken}
+            hoverModelId={isCompareMode && !studioOpen ? viewerHoverModelId : null}
             focusToken={studioOpen ? studioFocusToken : viewerFocusToken}
             focusModelId={isCompareMode && !studioOpen ? viewerFocusModelId : null}
             emptyMessage={isCompareMode ? compareEmptyMessage : isMultiDesignAll3d ? undefined : viewerEmptyMessage}
@@ -5484,6 +5524,7 @@
                 }}
                 onDownloadText={downloadText}
                 onSelectResidue={handleSelectPerResidue}
+                onHoverResidue={handleHoverPerResidue}
               />
             {/snippet}
           </NodeStudioPopover>
@@ -5632,6 +5673,8 @@
               onDownloadText={downloadText}
               onSelectResidue={(nodeId, positionIndex, residueId) =>
                 handleSelectPerResidue(positionIndex, residueId, { nodeId })}
+              onHoverResidue={(nodeId, positionIndex, residueId) =>
+                handleHoverPerResidue(positionIndex, residueId, { nodeId })}
               onNotify={(msg, tone) => showToastMessage(msg, tone === 'error' ? 3600 : 2200, tone ?? 'ok')}
               onExitCompare={() => setSingleSelection(selectedNodeId)}
             />
@@ -5668,6 +5711,7 @@
               }}
               onDownloadText={downloadText}
               onSelectResidue={handleSelectPerResidue}
+              onHoverResidue={handleHoverPerResidue}
             />
           {/if}
         </div>

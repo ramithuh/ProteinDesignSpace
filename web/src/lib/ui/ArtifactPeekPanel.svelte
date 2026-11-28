@@ -86,6 +86,7 @@
     onJumpToScorer?: () => void;
     onDownloadText: (text: string, filename: string) => void;
     onSelectResidue?: (positionIndex: number, residueId: string) => void;
+    onHoverResidue?: (positionIndex: number | null, residueId: string | null) => void;
     mutationHighlight?: HeatmapHighlightSpec | null;
   }
 
@@ -114,6 +115,7 @@
     onJumpToScorer = undefined,
     onDownloadText,
     onSelectResidue = undefined,
+    onHoverResidue = undefined,
     mutationHighlight = null,
   }: Props = $props();
 
@@ -1894,7 +1896,7 @@
     </div>
 
     {#if displayedStructTrack}
-      <ResidueTrackPlot track={displayedStructTrack} {onDownloadText} {onSelectResidue} />
+      <ResidueTrackPlot track={displayedStructTrack} {onDownloadText} {onSelectResidue} {onHoverResidue} />
     {/if}
 
     <div class="seq-box">
@@ -1999,7 +2001,7 @@
         <span class="stat-chip">{trackArt.unit}</span>
       {/if}
     </div>
-    <ResidueTrackPlot track={trackArt} {onDownloadText} {onSelectResidue} />
+    <ResidueTrackPlot track={trackArt} {onDownloadText} {onSelectResidue} {onHoverResidue} />
   {:else if embArt}
     <EmbeddingPeekView
       artifact={embArt}

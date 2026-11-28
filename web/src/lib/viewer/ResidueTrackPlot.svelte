@@ -8,6 +8,7 @@
     track: ResidueTrackArtifact;
     onDownloadText?: (text: string, filename: string) => void;
     onSelectResidue?: (positionIndex: number, residueId: string) => void;
+    onHoverResidue?: (positionIndex: number | null, residueId: string | null) => void;
     height?: number;
   }
 
@@ -15,6 +16,7 @@
     track,
     onDownloadText = undefined,
     onSelectResidue = undefined,
+    onHoverResidue = undefined,
     height = 176,
   }: Props = $props();
 
@@ -270,6 +272,14 @@
     const frac = Math.max(0, Math.min(1, (svgX - PAD_L) / plotW));
     hoverIdx = L === 1 ? 0 : Math.round(frac * (L - 1));
   }
+
+  $effect(() => {
+    const detail = hoverDetail;
+    onHoverResidue?.(detail ? detail.i : null, detail ? detail.resId : null);
+    return () => {
+      onHoverResidue?.(null, null);
+    };
+  });
 
   function onClick() {
     if (hoverDetail && onSelectResidue) {

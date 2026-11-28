@@ -46,8 +46,10 @@
     bfactorSemantics?: BfactorSemantics;
     /** Zero-reload GPU overpaint layers (fixed, hotspot, motif, tied, cropped). */
     highlightLayers?: ResidueHighlightLayer[];
-    /** Residue token currently hovered in sequence view (e.g. 'A54', 'H100A'). */
+    /** Residue token currently hovered in sequence/track view (e.g. 'A54', 'H100A'). */
     hoveredToken?: string | null;
+    /** Multi-model mode: restrict `hoveredToken` to this model spec ID (falls back to any visible model). */
+    hoverModelId?: string | null;
     /** Residue token to smoothly focus the camera onto (e.g. 'A54', 'H100A'). */
     focusToken?: string | null;
     /** Multi-model mode: restrict `focusToken` to this model spec ID (falls back to any visible model). */
@@ -97,6 +99,7 @@
     bfactorSemantics = undefined,
     highlightLayers = undefined,
     hoveredToken = null,
+    hoverModelId = null,
     focusToken = null,
     focusModelId = null,
     emptyMessage = undefined,
@@ -1877,6 +1880,7 @@
   // Lightweight 3D hover highlight synced with hoveredToken
   $effect(() => {
     const tok = hoveredToken;
+    const targetModelId = hoverModelId;
     const ctx = plugin;
     const epoch = sceneRenderEpoch;
     if (!ctx || epoch === 0) return;
@@ -1887,7 +1891,7 @@
           ctx.managers?.interactivity?.lociHighlights?.clearHighlights?.();
           return;
         }
-        const loci = await resolveTokenLoci(ctx, tok);
+        const loci = await resolveTokenLoci(ctx, tok, { modelId: targetModelId });
         if (cancelled || destroyed) return;
         if (loci) {
           ctx.managers?.interactivity?.lociHighlights?.highlightOnly?.({ loci });
