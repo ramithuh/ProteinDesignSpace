@@ -5,7 +5,16 @@ import { CIF } from 'molstar/lib/mol-io/reader/cif';
 import { parsePDB } from 'molstar/lib/mol-io/reader/pdb/parser';
 import { trajectoryFromMmCIF } from 'molstar/lib/mol-model-formats/structure/mmcif';
 import { trajectoryFromPDB } from 'molstar/lib/mol-model-formats/structure/pdb';
-import { Structure, StructureElement, StructureSelection } from 'molstar/lib/mol-model/structure';
+import { OrderedSet } from 'molstar/lib/mol-data/int';
+import { EmptyLoci } from 'molstar/lib/mol-model/loci';
+import {
+  Bond,
+  Structure,
+  StructureElement,
+  StructureProperties,
+  StructureSelection,
+  Unit,
+} from 'molstar/lib/mol-model/structure';
 import { MolScriptBuilder as MS } from 'molstar/lib/mol-script/language/builder';
 import type { Expression } from 'molstar/lib/mol-script/language/expression';
 import { Script } from 'molstar/lib/mol-script/script';
@@ -20,6 +29,7 @@ import {
   classifyPickedResidue,
   countPolymerResidues,
   POLYMER_RESIDUE_NAMES,
+  resolvePickedLocation,
   uniformCarbonColorParams,
 } from '$lib/viewer/molstar-components';
 import { MONOATOMIC_ION_RESNAMES, NUCLEIC_ACID_RESNAMES } from '$lib/protein-ops/hetatm-policy';
@@ -319,6 +329,114 @@ describe('classifyPickedResidue (click / hover)', () => {
   });
 });
 
+describe('resolvePickedLocation (click / hover)', () => {
+  const mol = { StructureElement, Bond };
+
+  async function pickFixture(): Promise<Structure> {
+    const { lines, next } = alaResidues('A', [269, 270]);
+    return structureFromPdb([...lines, ...dhzLigand('A', 501, next), 'END'].join('\n'));
+  }
+
+  /** What the viewer's hover pill and click payload read off a picked location. */
+  function pickedInfo(loc: StructureElement.Location | null) {
+    if (!loc) return null;
+    const compId = StructureProperties.atom.label_comp_id(loc);
+    return {
+      compId,
+      chain: StructureProperties.chain.auth_asym_id(loc),
+      seqId: StructureProperties.residue.auth_seq_id(loc),
+      atomName: StructureProperties.atom.label_atom_id(loc),
+      kind: classifyPickedResidue(StructureProperties.entity.type(loc), compId),
+    };
+  }
+
+  function findAtom(structure: Structure, seqId: number, atomName: string) {
+    for (const unit of structure.units) {
+      if (!Unit.isAtomic(unit)) continue;
+      const loc = StructureElement.Location.create(structure, unit);
+      for (let i = 0; i < unit.elements.length; i++) {
+        loc.element = unit.elements[i];
+        if (
+          StructureProperties.residue.auth_seq_id(loc) === seqId &&
+          StructureProperties.atom.label_atom_id(loc) === atomName
+        ) {
+          return { unit, index: i as StructureElement.UnitIndex };
+        }
+      }
+    }
+    throw new Error(`atom ${seqId}/${atomName} not found`);
+  }
+
+  /** Sphere pick: the single-atom loci Mol* emits for a ball. */
+  function atomLoci(structure: Structure, seqId: number, atomName: string): StructureElement.Loci {
+    const { unit, index } = findAtom(structure, seqId, atomName);
+    return StructureElement.Loci(structure, [{ unit, indices: OrderedSet.ofSingleton(index) }]);
+  }
+
+  /** Stick pick, built like Mol*'s `getIntraBondLoci`: the hovered half first, then its reverse. */
+  function bondLoci(
+    structure: Structure,
+    from: [seqId: number, atomName: string],
+    to: [seqId: number, atomName: string],
+  ): Bond.Loci {
+    const a = findAtom(structure, ...from);
+    const b = findAtom(structure, ...to);
+    expect(a.unit).toBe(b.unit);
+    expect(a.unit.bonds.getDirectedEdgeIndex(a.index, b.index)).not.toBe(-1);
+    return Bond.Loci(structure, [
+      Bond.Location(structure, a.unit, a.index, structure, a.unit, b.index),
+      Bond.Location(structure, a.unit, b.index, structure, a.unit, a.index),
+    ]);
+  }
+
+  it('resolves an atom pick (StructureElement.Loci) to its residue', async () => {
+    const structure = await pickFixture();
+    expect(pickedInfo(resolvePickedLocation(atomLoci(structure, 270, 'CA'), mol))).toEqual({
+      compId: 'ALA',
+      chain: 'A',
+      seqId: 270,
+      atomName: 'CA',
+      kind: 'protein',
+    });
+  });
+
+  it('resolves a stick pick (Bond.Loci) to the same residue as its atoms', async () => {
+    const structure = await pickFixture();
+    const loci = bondLoci(structure, [270, 'CA'], [270, 'N']);
+    expect(Bond.isLoci(loci)).toBe(true);
+    expect(StructureElement.Loci.is(loci)).toBe(false);
+    expect(pickedInfo(resolvePickedLocation(loci, mol))).toEqual(
+      pickedInfo(resolvePickedLocation(atomLoci(structure, 270, 'CA'), mol)),
+    );
+  });
+
+  it('assigns each half of an inter-residue stick to the residue it starts from', async () => {
+    const structure = await pickFixture();
+    const near269 = resolvePickedLocation(bondLoci(structure, [269, 'C'], [270, 'N']), mol);
+    const near270 = resolvePickedLocation(bondLoci(structure, [270, 'N'], [269, 'C']), mol);
+    expect(pickedInfo(near269)).toMatchObject({ seqId: 269, atomName: 'C' });
+    expect(pickedInfo(near270)).toMatchObject({ seqId: 270, atomName: 'N' });
+  });
+
+  it('resolves ligand atom and stick picks to the ligand with its atom name', async () => {
+    const structure = await pickFixture();
+    const expected = { compId: 'DHZ', chain: 'A', seqId: 501, atomName: "C1'", kind: 'ligand' };
+    expect(pickedInfo(resolvePickedLocation(atomLoci(structure, 501, "C1'"), mol))).toEqual(expected);
+    expect(
+      pickedInfo(resolvePickedLocation(bondLoci(structure, [501, "C1'"], [501, "O4'"]), mol)),
+    ).toEqual(expected);
+  });
+
+  it('returns null for empty and non-structure loci', async () => {
+    const structure = await pickFixture();
+    expect(resolvePickedLocation(EmptyLoci, mol)).toBeNull();
+    expect(resolvePickedLocation(undefined, mol)).toBeNull();
+    expect(resolvePickedLocation(Bond.Loci(structure, []), mol)).toBeNull();
+    expect(resolvePickedLocation(StructureElement.Loci(structure, []), mol)).toBeNull();
+    expect(resolvePickedLocation(Structure.Loci(structure), mol)).toBeNull();
+  });
+});
+
 describe('uniformCarbonColorParams', () => {
   async function carbonColor(colorParams: Record<string, unknown>): Promise<number> {
     const s = await structureFromPdb([...alaResidues('A', [1]).lines, 'END'].join('\n'));
@@ -349,6 +467,13 @@ describe('MolSuperposeViewer component wiring', () => {
     resolve(process.cwd(), 'src/lib/viewer/MolSuperposeViewer.svelte'),
     'utf8',
   );
+
+  it('routes hover and click picks through resolvePickedLocation so sticks are not dropped', () => {
+    expect(
+      viewerSrc.match(/resolvePickedLocation\(ev\.current\.loci, \{ StructureElement, Bond \}\)/g),
+    ).toHaveLength(2);
+    expect(viewerSrc).not.toMatch(/StructureElement\.Loci\.is\(/);
+  });
 
   it('targets the polymer component with every primary rep and guards ligand-only structures', () => {
     expect(viewerSrc.match(/'pds-polymer'/g)).toHaveLength(3);

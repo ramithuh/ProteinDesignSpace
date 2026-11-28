@@ -17,6 +17,7 @@
     buildViewerComponentExpressions,
     classifyPickedResidue,
     countPolymerResidues,
+    resolvePickedLocation,
     uniformCarbonColorParams,
     type ViewerComponentExpressions,
   } from './molstar-components';
@@ -590,7 +591,7 @@
         });
 
         // Click picking -> emit structured residue/entity info (protein, DNA/RNA, and non-polymer ligands/ions)
-        const { StructureElement, StructureProperties } = await import('molstar/lib/mol-model/structure');
+        const { Bond, StructureElement, StructureProperties } = await import('molstar/lib/mol-model/structure');
         if (destroyed) {
           try {
             ctx.dispose();
@@ -603,12 +604,8 @@
         const WATER_COMP_IDS = new Set(['HOH', 'WAT', 'DOD', 'H2O']);
 
         ctx.behaviors.interaction.hover.subscribe((ev) => {
-          const loci = ev.current.loci;
-          if (!StructureElement.Loci.is(loci) || loci.elements.length === 0) {
-            hoveredResidue = null;
-            return;
-          }
-          const loc = StructureElement.Loci.getFirstLocation(loci);
+          // Sticks pick a Bond.Loci, not a StructureElement.Loci
+          const loc = resolvePickedLocation(ev.current.loci, { StructureElement, Bond });
           if (!loc) {
             hoveredResidue = null;
             return;
@@ -662,9 +659,7 @@
 
         ctx.behaviors.interaction.click.subscribe((ev) => {
           if (!onResidueClick) return;
-          const loci = ev.current.loci;
-          if (!StructureElement.Loci.is(loci) || loci.elements.length === 0) return;
-          const loc = StructureElement.Loci.getFirstLocation(loci);
+          const loc = resolvePickedLocation(ev.current.loci, { StructureElement, Bond });
           if (!loc) return;
 
           const compId = StructureProperties.atom.label_comp_id(loc) || 'UNK';

@@ -18,6 +18,7 @@ import {
   NUCLEIC_ACID_RESNAMES,
   STANDARD_AA_RESNAMES,
 } from '$lib/protein-ops/hetatm-policy';
+import type { Bond, StructureElement } from 'molstar/lib/mol-model/structure';
 import type { MolScriptBuilder } from 'molstar/lib/mol-script/language/builder';
 import type { Expression } from 'molstar/lib/mol-script/language/expression';
 import type { Color } from 'molstar/lib/mol-util/color';
@@ -146,6 +147,31 @@ export function classifyPickedResidue(rawEntityType: string, compId: string): Pi
   if (PROTEIN_POLYMER_RESNAMES.has(comp)) return 'protein';
   if (NUCLEIC_ACID_RESNAMES.has(comp)) return 'nucleic';
   return 'ligand';
+}
+
+/**
+ * First atom under a Mol* hover / click pick, or `null` when the pick is not on a structure.
+ *
+ * Spheres, cartoons, spacefill and surfaces pick a `StructureElement.Loci`, but ball-and-stick
+ * sticks and the dashed cartoon chain-gap links pick a `Bond.Loci`. Its first bond is the
+ * directed half under the cursor, so `Bond.toFirstStructureElementLoci` yields the atom that
+ * half-stick belongs to (the nearer residue on a peptide or ligand-protein link).
+ */
+export function resolvePickedLocation(
+  loci: unknown,
+  mol: { StructureElement: typeof StructureElement; Bond: typeof Bond },
+): StructureElement.Location | null {
+  let elementLoci: StructureElement.Loci;
+  if (mol.Bond.isLoci(loci)) {
+    if (mol.Bond.isLociEmpty(loci)) return null;
+    elementLoci = mol.Bond.toFirstStructureElementLoci(loci);
+  } else if (mol.StructureElement.Loci.is(loci)) {
+    elementLoci = loci;
+  } else {
+    return null;
+  }
+  if (elementLoci.elements.length === 0) return null;
+  return mol.StructureElement.Loci.getFirstLocation(elementLoci) ?? null;
 }
 
 /**
