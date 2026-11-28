@@ -27,7 +27,7 @@ import {
   releaseRfd4UploadedShardBytes,
   Rfd4ReleasedWeightError,
 } from './lifecycle';
-import { installRfd4QueuePacing } from './queue-pacing';
+import { installRfd4QueuePacing, setRfd4TrunkStepListener } from './queue-pacing';
 import type {
   ConditionSpecArtifact,
   SequenceCandidate,
@@ -734,10 +734,24 @@ createWorkerHarness(withShardReleaseRecovery({
       }
     }
 
-    // Release transient activation buffers (engine.releaseActivations()) and reset recorded-size caches (#96)
+    // Release transient activation buffers (engine.releaseActivations()) and reset recorded-size caches (#96).
+    // Called once when the job ends (success, error, or a failed recovery), not per design: consecutive designs of
+    // one length reuse the recorded programs and their buffers, and upstream's `_record` releases and re-records by
+    // itself when the length changes. Buffers and recorded sizes are only ever dropped together, here.
     const releaseGeneratorActivations = () => {
       releaseRfd4GeneratorActivations(generator);
     };
+
+    // Trunk steps generate() will run: a partial-diffusion fraction shortens the trajectory (vendor partialStepCount,
+    // round-half-to-even).
+    const expectedSteps = (() => {
+      const frac = baseGenOpts.partialTrajectoryFractionSteps;
+      if (typeof frac !== 'number') return nsteps;
+      const prod = frac * nsteps;
+      const fl = Math.floor(prod);
+      const rounded = Math.abs(prod - fl - 0.5) < 1e-12 ? (fl % 2 === 0 ? fl : fl + 1) : Math.round(prod);
+      return Math.max(1, rounded);
+    })();
 
     const tokens: string[] = rfd4Mod.UNIFIED_ATOM37_TOKENS ?? [];
     const rtToSeq = (rtArr: ArrayLike<number>): string => {
@@ -762,20 +776,21 @@ createWorkerHarness(withShardReleaseRecovery({
       designMeta: ReturnType<typeof extractRfd4DesignMetadata>;
     }> => {
       const built = buildBatchForSeed(itemSeed);
+      const reportStep = (step: number, total: number) => {
+        const done = Math.min(step + 1, total);
+        const stepFrac = done / Math.max(1, total);
+        const progress =
+          totalDesigns > 1 ? (designIndex + stepFrac) / totalDesigns : stepFrac;
+        const detail =
+          totalDesigns > 1
+            ? `Design ${designIndex + 1}/${totalDesigns} · RFD4 step ${done}/${total}`
+            : `RFD4 step ${done}/${total}`;
+        ctx.progress('sampling', progress, detail);
+      };
       const genOpts: Record<string, unknown> = {
         ...baseGenOpts,
         seed: itemSeed,
         ...(built.atoms ? { inputAtoms: built.atoms } : {}),
-        onStep: (info: { step: number; nsteps: number }) => {
-          const stepFrac = (info.step + 1) / Math.max(1, info.nsteps);
-          const progress =
-            totalDesigns > 1 ? (designIndex + stepFrac) / totalDesigns : stepFrac;
-          const detail =
-            totalDesigns > 1
-              ? `Design ${designIndex + 1}/${totalDesigns} · RFD4 step ${info.step + 1}/${info.nsteps}`
-              : `RFD4 step ${info.step + 1}/${info.nsteps}`;
-          ctx.progress('sampling', progress, detail);
-        },
       };
 
       // Capture any silent WebGPU validation errors (which otherwise leave output buffers all-zero!)
@@ -791,9 +806,15 @@ createWorkerHarness(withShardReleaseRecovery({
       try {
         // Cut each trunk step into ~15 ms submissions so macOS keeps drawing while it runs (see queue-pacing.ts).
         installRfd4QueuePacing(generator);
+        // Progress comes from the paced queue (one report per trunk step, when the GPU finishes it). Passing `onStep`
+        // would make upstream map the step's output back every step (generate.js `needReadback`), which the
+        // fixed-step GPU loop otherwise only does on the last one.
+        if (!setRfd4TrunkStepListener(generator, (step) => reportStep(step, expectedSteps))) {
+          genOpts.onStep = (info: { step: number; nsteps: number }) => reportStep(info.step, info.nsteps);
+        }
         res = await generator.generate(built.batch, genOpts);
       } finally {
-        releaseGeneratorActivations();
+        setRfd4TrunkStepListener(generator, null);
         if (pushedScope && typeof scopeDevice?.popErrorScope === 'function') {
           gpuValErr = await scopeDevice.popErrorScope().catch(() => null);
         }
@@ -878,7 +899,7 @@ createWorkerHarness(withShardReleaseRecovery({
           }
         } catch (recErr) {
           console.warn('[rfd4] Decoder-head sequence recovery failed:', recErr);
-        } finally {
+          // The run goes on with the trunk's own readout: drop whatever the failed decode left recorded.
           releaseGeneratorActivations();
         }
       }
@@ -1029,7 +1050,13 @@ createWorkerHarness(withShardReleaseRecovery({
 
     if (numDesigns === 1) {
       // Legacy singleton path: exact seed, artifact ID, and singleton StructureArtifact semantics
-      const { struct: structArtifact, candidate, designMeta } = await runOneDesign(0, 1, seed);
+      let single: Awaited<ReturnType<typeof runOneDesign>>;
+      try {
+        single = await runOneDesign(0, 1, seed);
+      } finally {
+        releaseGeneratorActivations();
+      }
+      const { struct: structArtifact, candidate, designMeta } = single;
       // A partial-diffusion / inverse-folding run built the encoder lazily; its shard bytes can go now.
       releaseUploadedShardBytes();
       const seqSet: SequenceSet = {
@@ -1090,18 +1117,23 @@ createWorkerHarness(withShardReleaseRecovery({
 
     const designs: StructureArtifact[] = [];
     const candidates: SequenceCandidate[] = [];
-    for (let d = 0; d < plan.items.length; d++) {
-      const planned = plan.items[d];
-      const itemSeed = deriveStableItemSeed(seed, 'generation', planned.key);
-      const { struct, candidate } = await runOneDesign(d, numDesigns, itemSeed, planned.key);
-      const seqKey = makeSequenceKey(plan.familyKey, planned.key, 0);
-      candidate.key = seqKey;
-      candidate.sequenceKey = seqKey;
-      designs.push(struct);
-      candidates.push(candidate);
+    try {
+      for (let d = 0; d < plan.items.length; d++) {
+        const planned = plan.items[d];
+        const itemSeed = deriveStableItemSeed(seed, 'generation', planned.key);
+        const { struct, candidate } = await runOneDesign(d, numDesigns, itemSeed, planned.key);
+        const seqKey = makeSequenceKey(plan.familyKey, planned.key, 0);
+        candidate.key = seqKey;
+        candidate.sequenceKey = seqKey;
+        designs.push(struct);
+        candidates.push(candidate);
+      }
+      // A partial-diffusion / inverse-folding run built the encoder lazily; its shard bytes can go now.
+      releaseUploadedShardBytes();
+    } finally {
+      // Same-length designs shared one recording; release it with the job (also on error).
+      releaseGeneratorActivations();
     }
-    // A partial-diffusion / inverse-folding run built the encoder lazily; its shard bytes can go now.
-    releaseUploadedShardBytes();
 
     const representative = designs[0];
     const repSelection = {

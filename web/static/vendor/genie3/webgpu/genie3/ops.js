@@ -22,6 +22,17 @@ export const UNIFORM = 0x40;   // GPUBufferUsage.UNIFORM
 export const MAP_READ = 0x1;   // GPUBufferUsage.MAP_READ
 const MAP_MODE_READ = 0x1;     // GPUMapMode.READ
 
+/** FLOPs charged to a dispatch that records no cost of its own, per workgroup (256 lanes x a few dozen ops). */
+export const DEFAULT_GROUP_FLOPS = 8192;
+/** FLOPs one queue submission may carry before any throughput has been measured. */
+export const DEFAULT_SUBMIT_BUDGET_FLOPS = 4e9;
+/** How long one queue submission should run once throughput is known (RFD4-Proteina / LocalFold pace to the same). */
+export const DEFAULT_SUBMIT_TARGET_MS = 15;
+const MIN_SUBMIT_BUDGET_FLOPS = 2.5e8;
+const MAX_SUBMIT_BUDGET_FLOPS = 6.4e10;
+/** A readback covering less work than this says more about fixed overhead than about throughput. */
+const MIN_MEASURED_FLOPS = 1e9;
+
 /** Fold `groups` workgroups into a 2D (x, y) dispatch grid under WebGPU's 65535 per-dimension cap. */
 export function fold2(groups) {
   if (groups <= MAX_X) return [Math.max(groups, 1), 1];
@@ -551,7 +562,10 @@ function pipelineCacheFor(device) {
 export class Genie3Ops {
   /**
    * @param {GPUDevice} device
-   * @param {{b16Panels?: boolean}} [opts]
+   * @param {{b16Panels?: boolean, submitBudgetFlops?: number, submitTargetMs?: number}} [opts]
+   *   `submitBudgetFlops` fixes the FLOPs per queue submission (`Infinity`: one submission per run, no splitting);
+   *   left out, the budget starts at `DEFAULT_SUBMIT_BUDGET_FLOPS` and follows measured throughput toward
+   *   `submitTargetMs` per submission.
    */
   constructor(device, opts = {}) {
     this.device = device;
@@ -566,6 +580,10 @@ export class Genie3Ops {
     this.weightBytes = 0;
     this.readbackBuf = null;
     this.readbackSize = 0;
+    this.adaptSubmitBudget = !(opts.submitBudgetFlops > 0);
+    this.submitBudgetFlops = this.adaptSubmitBudget ? DEFAULT_SUBMIT_BUDGET_FLOPS : opts.submitBudgetFlops;
+    this.submitTargetMs = opts.submitTargetMs > 0 ? opts.submitTargetMs : DEFAULT_SUBMIT_TARGET_MS;
+    this.lastSubmitCount = 0;
   }
 
   async pipeline(key, source) {
@@ -668,7 +686,7 @@ export class Genie3Ops {
       entries,
     });
     const [x, y] = fold2(groups);
-    return { pipeline, bindGroup, x, y, key, label };
+    return { pipeline, bindGroup, x, y, key, label, cost: Math.max(groups, 1) * DEFAULT_GROUP_FLOPS };
   }
 
   /** Flatten nested step lists / programs into a single executable program. */
@@ -729,7 +747,9 @@ export class Genie3Ops {
     const groups = Math.ceil(m / 64) * Math.ceil(n / 128) * B0 * B1;
     const key = `gemm${wordB ? '-h' : ''}${b16 ? '-b16' : ''}${hasGate ? '-g' : ''}`;
     const buffers = [spec.a, spec.b, spec.c, spec.bias ?? this.dummy, ...(hasGate ? [g.sc] : [])];
-    return this.step(key, gemmSource({ wordB, b16, hasGate }), groups, buffers, u, spec.label ?? key);
+    const step = await this.step(key, gemmSource({ wordB, b16, hasGate }), groups, buffers, u, spec.label ?? key);
+    step.cost = 2 * m * n * k * B0 * B1;
+    return step;
   }
 
   /** Convenience wrapper for y = x @ w^T (+ bias) [act] [gate / + y]. */
@@ -796,22 +816,75 @@ export class Genie3Ops {
     return this.step(`map:${key}`, elementwiseSource(bindings, body), groups, buffers, u, key);
   }
 
-  /** Encode and submit one or more recorded programs (chunks submits to stay well under GPU watchdogs). */
-  run(programs) {
+  /**
+   * Encode `programs` in order and submit them, cut into queue submissions of about `submitBudgetFlops` each (a
+   * dispatch over the budget goes alone). A whole denoiser step in ONE command buffer (285 GFLOPs at N = 256) is
+   * a long uninterruptible stretch of GPU time: macOS gives WindowServer none while it runs, and integrated GPUs
+   * hit their watchdogs. Nothing is awaited between submissions and the dispatch order is unchanged, so the cuts
+   * cost no stall and change no number. `finish(encoder)` is encoded after the last dispatch (readback copies).
+   * Returns the FLOPs submitted.
+   */
+  _submit(programs, label, finish = null) {
     const list = Array.isArray(programs) ? programs : [programs];
-    const encoder = this.device.createCommandEncoder({ label: 'genie3.run' });
-    const pass = encoder.beginComputePass({ label: 'genie3.compute' });
+    const budget = this.submitBudgetFlops;
+    let encoder = null;
+    let pass = null;
+    let spent = 0;
+    let total = 0;
+    let submits = 0;
+    const flush = (last) => {
+      if (pass) pass.end();
+      if (last && finish) {
+        encoder ??= this.device.createCommandEncoder({ label });
+        finish(encoder);
+      }
+      if (encoder) {
+        this.device.queue.submit([encoder.finish()]);
+        submits += 1;
+      }
+      encoder = null;
+      pass = null;
+      spent = 0;
+    };
     for (const prog of list) {
       if (!prog) continue;
       const steps = prog.steps ?? [prog];
       for (const s of steps) {
+        const cost = s.cost ?? Math.max(s.x * (s.y ?? 1), 1) * DEFAULT_GROUP_FLOPS;
+        if (pass && spent + cost > budget) flush(false);
+        if (!pass) {
+          encoder = this.device.createCommandEncoder({ label });
+          pass = encoder.beginComputePass({ label: 'genie3.compute' });
+        }
         pass.setPipeline(s.pipeline);
         pass.setBindGroup(0, s.bindGroup);
         pass.dispatchWorkgroups(s.x, s.y);
+        spent += cost;
+        total += cost;
       }
     }
-    pass.end();
-    this.device.queue.submit([encoder.finish()]);
+    flush(true);
+    this.lastSubmitCount = submits;
+    return total;
+  }
+
+  /**
+   * Move the submission budget toward `submitTargetMs` of work, from a run of `flops` that took `ms` from its first
+   * submit to its readback. Down at once (a slower device than assumed), up a quarter of the way at a time.
+   */
+  _observeThroughput(flops, ms) {
+    if (!this.adaptSubmitBudget || flops < MIN_MEASURED_FLOPS || !(ms > 0)) return;
+    const want = Math.min(
+      MAX_SUBMIT_BUDGET_FLOPS,
+      Math.max(MIN_SUBMIT_BUDGET_FLOPS, (flops / ms) * this.submitTargetMs),
+    );
+    const have = this.submitBudgetFlops;
+    this.submitBudgetFlops = want < have ? want : have + 0.25 * (want - have);
+  }
+
+  /** Encode and submit one or more recorded programs (see `_submit` for how the work is cut into submissions). */
+  run(programs) {
+    this._submit(programs, 'genie3.run');
   }
 
   _ensureReadback(bytes) {
@@ -828,58 +901,38 @@ export class Genie3Ops {
     return this.readbackBuf;
   }
 
-  /** Run programs and read back `floats` Float32 values from `outBuf` (single submit + single mapAsync). */
+  /** Run programs and read back `floats` Float32 values from `outBuf` (single mapAsync, after the last submit). */
   async runAndRead(programs, outBuf, floats, offsetFloats = 0) {
     const bytes = floats * 4;
     const rb = this._ensureReadback(bytes);
-    const list = Array.isArray(programs) ? programs : [programs];
-    const encoder = this.device.createCommandEncoder({ label: 'genie3.runAndRead' });
-    const pass = encoder.beginComputePass({ label: 'genie3.compute' });
-    for (const prog of list) {
-      if (!prog) continue;
-      const steps = prog.steps ?? [prog];
-      for (const s of steps) {
-        pass.setPipeline(s.pipeline);
-        pass.setBindGroup(0, s.bindGroup);
-        pass.dispatchWorkgroups(s.x, s.y);
-      }
-    }
-    pass.end();
-    encoder.copyBufferToBuffer(outBuf, offsetFloats * 4, rb, 0, bytes);
-    this.device.queue.submit([encoder.finish()]);
+    const t0 = performance.now();
+    const flops = this._submit(programs, 'genie3.runAndRead', (encoder) => {
+      encoder.copyBufferToBuffer(outBuf, offsetFloats * 4, rb, 0, bytes);
+    });
     await rb.mapAsync(MAP_MODE_READ, 0, bytes);
+    this._observeThroughput(flops, performance.now() - t0);
     const copy = new Float32Array(rb.getMappedRange(0, bytes).slice(0));
     rb.unmap();
     return copy;
   }
 
-  /** Run programs and read back multiple named buffers in a single submit. */
+  /** Run programs and read back multiple named buffers (single mapAsync, after the last submit). */
   async runAndReadMany(programs, targets) {
-    const list = Array.isArray(programs) ? programs : [programs];
-    const encoder = this.device.createCommandEncoder({ label: 'genie3.runAndReadMany' });
-    const pass = encoder.beginComputePass({ label: 'genie3.compute' });
-    for (const prog of list) {
-      if (!prog) continue;
-      const steps = prog.steps ?? [prog];
-      for (const s of steps) {
-        pass.setPipeline(s.pipeline);
-        pass.setBindGroup(0, s.bindGroup);
-        pass.dispatchWorkgroups(s.x, s.y);
-      }
-    }
-    pass.end();
     const totalBytes = targets.reduce((acc, t) => acc + Math.ceil((t.floats * 4) / 4) * 4, 0);
     const rb = this._ensureReadback(totalBytes);
     const slices = [];
-    let off = 0;
-    for (const t of targets) {
-      const bytes = t.floats * 4;
-      encoder.copyBufferToBuffer(t.buffer, (t.offsetFloats ?? 0) * 4, rb, off, bytes);
-      slices.push({ key: t.key, off, bytes });
-      off += Math.ceil(bytes / 4) * 4;
-    }
-    this.device.queue.submit([encoder.finish()]);
+    const t0 = performance.now();
+    const flops = this._submit(programs, 'genie3.runAndReadMany', (encoder) => {
+      let off = 0;
+      for (const t of targets) {
+        const bytes = t.floats * 4;
+        encoder.copyBufferToBuffer(t.buffer, (t.offsetFloats ?? 0) * 4, rb, off, bytes);
+        slices.push({ key: t.key, off, bytes });
+        off += Math.ceil(bytes / 4) * 4;
+      }
+    });
     await rb.mapAsync(MAP_MODE_READ, 0, totalBytes);
+    this._observeThroughput(flops, performance.now() - t0);
     const mapped = rb.getMappedRange(0, totalBytes);
     const result = {};
     for (const sl of slices) {

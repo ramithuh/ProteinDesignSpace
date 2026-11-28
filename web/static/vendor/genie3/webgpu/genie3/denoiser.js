@@ -38,8 +38,31 @@ import {
 } from './kernels_ipa.js';
 import { Genie3Ops } from './ops.js';
 
-/** Default scratch byte budget for chunked pair projections & PairTransition (32 MiB). */
+/**
+ * Conservative scratch byte budget for chunked pair projections & PairTransition (32 MiB): what a device gets when
+ * its limits are unknown, and the default of `estimateVramBudget`.
+ */
 export const DEFAULT_PAIR_CHUNK_BYTES = 32 * 1024 * 1024;
+
+/**
+ * Scratch byte budget when the device's limits allow it (48 MiB): fits N <= 144 (e.g., N = 128 at ~37 MiB)
+ * in a single chunk while keeping N = 256+ chunked so activation VRAM stays low (~336 MiB instead of 479 MiB,
+ * with identical or better step time on GB10).
+ */
+export const PREFERRED_PAIR_CHUNK_BYTES = 48 * 1024 * 1024;
+
+/**
+ * Pair chunk byte budget for `device`: `PREFERRED_PAIR_CHUNK_BYTES` capped by the largest storage binding and buffer
+ * the device allows (a default-limit device, 128 MiB bindings, runs N = 256 in two chunks), or the conservative
+ * `DEFAULT_PAIR_CHUNK_BYTES` when the limits cannot be read. Chunks are row-independent, so the budget never changes
+ * the numbers.
+ */
+export function resolvePairChunkBytes(device, preferred = PREFERRED_PAIR_CHUNK_BYTES) {
+  const binding = Number(device?.limits?.maxStorageBufferBindingSize);
+  const size = Number(device?.limits?.maxBufferSize);
+  if (!(binding > 0) || !(size > 0)) return Math.min(preferred, DEFAULT_PAIR_CHUNK_BYTES);
+  return Math.max(1, Math.min(preferred, binding, size));
+}
 
 /**
  * Fused V1PairFeatureNet dynamic assembly + global token padding:
@@ -345,6 +368,7 @@ export function expectedWeightKeys(rawCfg = null) {
 
 /**
  * Estimate activation + weight GPU buffer budget (in bytes) for sequence length `N`.
+ * Pass `pairChunkBytes: resolvePairChunkBytes(device)` for the budget a denoiser on `device` actually uses.
  */
 export function estimateVramBudget(N, {
   cfg: rawCfg = null,
@@ -377,6 +401,7 @@ export function estimateVramBudget(N, {
     M * cZ * 4 +                           // pi, pj, piP, pjP
     N * cZ * 2 +                           // zi, zj
     nn * cZ * 2 +                          // zStatic, z
+    nn +                                   // relposIdx
     mm * cZ +                              // pExt
     nn * 5 +                               // pairMasks
     M + mm +                               // maskExt, pairMaskExt
@@ -436,13 +461,26 @@ function canonicalizeQuatInPlace(arr, off) {
   }
 }
 
-/** Build static RelposEmbedder one-hot features `[N * N, relposDims]` on CPU (once per batch). */
-function buildRelposFeatures(batch, maxRelIdx, maxRelChain) {
+/** Bit layout of one packed RelposEmbedder index word (see `buildRelposIndices`). */
+const RELPOS_POS_BITS = 12;
+const RELPOS_CHAIN_BITS = 7;
+
+/**
+ * Build static RelposEmbedder bin indices `[N * N]` on CPU (once per batch), one u32 per pair:
+ * `rel_pos` bin (bits 0-11), `rel_token` bin (bits 12-23), `rel_chain` bin (bits 24-30), `same_entity` (bit 31).
+ *
+ * These are the four hot columns of the `[N * N, relposDims]` one-hot the embedder's bias-free linear consumes;
+ * `RELPOS_GATHER_BODY` sums the matching weight columns instead of running a GEMM over the dense one-hot.
+ */
+export function buildRelposIndices(batch, maxRelIdx, maxRelChain) {
   const N = batch.token_mask.length;
   const posBins = 2 * maxRelIdx + 2;
   const chainBins = 2 * maxRelChain + 2;
   const dim = posBins + posBins + 1 + chainBins;
-  const out = new Float32Array(N * N * dim);
+  if (posBins > (1 << RELPOS_POS_BITS) || chainBins > (1 << RELPOS_CHAIN_BITS)) {
+    throw new Error(`Genie3DenoiserGpu: relpos bins (${posBins}, ${chainBins}) exceed the packed index layout`);
+  }
+  const out = new Uint32Array(N * N);
 
   const asym = batch.asym_id;
   const sym = batch.sym_id;
@@ -453,7 +491,6 @@ function buildRelposFeatures(batch, maxRelIdx, maxRelChain) {
   for (let i = 0; i < N; i += 1) {
     const ai = asym[i], si = sym[i], ei = entity[i], ti = tokIdx[i], ri = resIdx[i];
     for (let j = 0; j < N; j += 1) {
-      const base = (i * N + j) * dim;
       const sameChain = ai === asym[j];
       const sameRes = ri === resIdx[j];
 
@@ -464,7 +501,6 @@ function buildRelposFeatures(batch, maxRelIdx, maxRelChain) {
       } else {
         pBin = 2 * maxRelIdx + 1;
       }
-      out[base + pBin] = 1.0;
 
       // 2. rel_token (token_index, condition = same_chain && same_res)
       let tBin;
@@ -473,10 +509,9 @@ function buildRelposFeatures(batch, maxRelIdx, maxRelChain) {
       } else {
         tBin = 2 * maxRelIdx + 1;
       }
-      out[base + posBins + tBin] = 1.0;
 
       // 3. same_entity
-      out[base + 2 * posBins] = ei === entity[j] ? 1.0 : 0.0;
+      const sameEntity = ei === entity[j] ? 1 : 0;
 
       // 4. rel_chain (sym_id, condition = !same_chain)
       let cBin;
@@ -485,11 +520,30 @@ function buildRelposFeatures(batch, maxRelIdx, maxRelChain) {
       } else {
         cBin = 2 * maxRelChain + 1;
       }
-      out[base + 2 * posBins + 1 + cBin] = 1.0;
+
+      out[i * N + j] =
+        (pBin | (tBin << RELPOS_POS_BITS) | (cBin << (2 * RELPOS_POS_BITS)) | (sameEntity << 31)) >>> 0;
     }
   }
   return { data: out, dim };
 }
+
+/**
+ * RelposEmbedder gather: `zStatic[ij, c] = W[c, pBin] + W[c, posBins + tBin] (+ W[c, 2 * posBins]) +
+ * W[c, 2 * posBins + 1 + cBin]`. U(0) = cZ, U(1) = relposDims, U(2) = posBins.
+ *
+ * The terms are added in ascending column order, the order the GEMM's k loop accumulates the same one-hot
+ * (`fma(1, w, acc)` is `w + acc` exactly and a zero feature leaves `acc` unchanged), so the result is bit-identical.
+ */
+const RELPOS_GATHER_BODY = `let cZ = U(0u);
+        let word = b1[i / cZ];
+        let wb = (i % cZ) * U(1u);
+        let posBins = U(2u);
+        var v = b2[wb + (word & ${(1 << RELPOS_POS_BITS) - 1}u)];
+        v = v + b2[wb + posBins + ((word >> ${RELPOS_POS_BITS}u) & ${(1 << RELPOS_POS_BITS) - 1}u)];
+        if ((word >> 31u) != 0u) { v = v + b2[wb + 2u * posBins]; }
+        v = v + b2[wb + 2u * posBins + 1u + ((word >> ${2 * RELPOS_POS_BITS}u) & ${(1 << RELPOS_CHAIN_BITS) - 1}u)];
+        b0[i] = v;`;
 
 /** Build static pair masks `[N * N, 5]` = [tokPair, structPair, framePair, condPair, condFramePair]. */
 function buildPairMasks(batch) {
@@ -647,7 +701,7 @@ export class Genie3DenoiserGpu {
     this.ops = new Genie3Ops(device, opts);
     this.device = device;
     this.half = opts.half ?? false;
-    this.pairChunkBytes = opts.pairChunkBytes ?? DEFAULT_PAIR_CHUNK_BYTES;
+    this.pairChunkBytes = opts.pairChunkBytes ?? resolvePairChunkBytes(device);
     this.canonicalQuat = opts.canonicalQuat ?? true;
     this.N = 0;
     this.M = 0;
@@ -963,7 +1017,7 @@ export class Genie3DenoiserGpu {
       rots: b('rots', N * 9),
       trans: b('trans', N * 3),
       overrideQuat: b('overrideQuat', useOverrideQuat ? nn * 4 : 4),
-      relposFeat: b('relposFeat', nn * relposDim),
+      relposIdx: b('relposIdx', nn),
       condTmplFeat: b('condTmplFeat', nn * condTmplDim),
 
       sInit: b('sInit', N * cS),
@@ -1011,10 +1065,13 @@ export class Genie3DenoiserGpu {
 
     // --- Static pair embedding program (run once per batch) ---
     this.relposProgram = ops.program([
-      await ops.linear({
-        x: B.relposFeat, w: this.w.pairRelpos, y: B.zStatic,
-        rows: nn, inC: relposDim, outC: cZ, label: 'pair.relpos',
-      }),
+      await ops.map(
+        'relpos-gather',
+        nn * cZ,
+        [{ buffer: B.zStatic, write: true }, { buffer: B.relposIdx, type: 'u32' }, { buffer: this.w.pairRelpos }],
+        RELPOS_GATHER_BODY,
+        [cZ, relposDim, 2 * pf.max_relative_index + 2],
+      ),
     ]);
 
     this.condTemplateProgram = ops.program([
@@ -1241,7 +1298,7 @@ export class Genie3DenoiserGpu {
     }
 
     const { pairMasks, hasCond } = buildPairMasks(batch);
-    const relpos = buildRelposFeatures(
+    const relpos = buildRelposIndices(
       batch,
       this.cfg.pair_feature_net.max_relative_index,
       this.cfg.pair_feature_net.max_relative_chain,
@@ -1252,7 +1309,7 @@ export class Genie3DenoiserGpu {
     ops.write(B.maskExt, maskExt);
     ops.write(B.pairMaskExt, pairMaskExt);
     ops.write(B.pairMasks, pairMasks);
-    ops.write(B.relposFeat, relpos.data);
+    ops.write(B.relposIdx, relpos.data);
 
     if (hasCond) {
       const condTmpl = buildCondTemplateFeatures(batch, pairMasks, this.cfg.pair_feature_net, this.canonicalQuat);
@@ -1275,8 +1332,10 @@ export class Genie3DenoiserGpu {
    *   returnIntermediates?: boolean,
    *   overrideRelQuats?: Float32Array | null,
    *   forceSyncBatch?: boolean,
-   * }} [opts]
-   * @returns {Promise<{ ai: Float32Array, xl: Float32Array, intermediates?: object }>}
+   *   skipSequence?: boolean,
+   * }} [opts] `skipSequence` leaves the sequence head out of the step (the result then has no `ai`): for
+   *   intermediate sampling steps, whose logits nothing reads. `xl` does not depend on the head, so it is unchanged.
+   * @returns {Promise<{ ai?: Float32Array, xl: Float32Array, intermediates?: object }>}
    */
   async forward(batch, xl, t, opts = {}) {
     const N = batch.token_mask.length;
@@ -1301,14 +1360,15 @@ export class Genie3DenoiserGpu {
 
     if (!opts.returnIntermediates) {
       // Fast path: submit all blocks + sequence + structure, single readback of ai & xl!
-      const progs = [this.embedProgram, ...this.blockPrograms, this.unpadProgram, this.sequenceProgram];
+      const wantSequence = !opts.skipSequence;
+      const progs = [this.embedProgram, ...this.blockPrograms, this.unpadProgram];
+      if (wantSequence) progs.push(this.sequenceProgram);
       for (let blk = 0; blk < this.cfg.structure_net.n_structure_block; blk += 1) {
         progs.push(...this.structLayerPrograms);
       }
-      const res = await ops.runAndReadMany(progs, [
-        { key: 'ai', buffer: B.aiOut, floats: N * NUM_RESTYPES },
-        { key: 'xl', buffer: B.trans, floats: N * 3 },
-      ]);
+      const targets = [{ key: 'xl', buffer: B.trans, floats: N * 3 }];
+      if (wantSequence) targets.unshift({ key: 'ai', buffer: B.aiOut, floats: N * NUM_RESTYPES });
+      const res = await ops.runAndReadMany(progs, targets);
       return res;
     }
 

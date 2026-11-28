@@ -67,9 +67,12 @@ export {
   DEFAULT_PAIR_CHUNK_BYTES,
   Genie3DenoiserGpu,
   PAIR_INIT_EXT_SOURCE,
+  PREFERRED_PAIR_CHUNK_BYTES,
+  buildRelposIndices,
   buildSingleInputFeatures,
   estimateVramBudget,
   expectedWeightKeys,
+  resolvePairChunkBytes,
 } from './genie3/denoiser.js';
 
 export {

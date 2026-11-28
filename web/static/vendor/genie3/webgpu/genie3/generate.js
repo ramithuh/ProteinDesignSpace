@@ -10,7 +10,7 @@
 
 import { centerCaCoords, reconstructBackboneFromCa } from '../../shared/genie3/backbone.js';
 import { resolveGenie3Config } from '../../shared/genie3/constants.js';
-import { runDdimSampling } from '../../shared/genie3/ddim.js';
+import { getSamplingSteps, runDdimSampling } from '../../shared/genie3/ddim.js';
 import { createFeaturesFromLength } from '../../shared/genie3/features.js';
 import {
   backboneToMmcif,
@@ -116,6 +116,7 @@ export class Genie3GeneratorGpu {
    *   chainId?: string,
    *   entryId?: string,
    *   yieldBetweenSteps?: boolean,
+   *   sequenceEveryStep?: boolean,
    *   onStep?: ((info: { stepIndex: number, totalSteps: number, timestep: number, xl: Float32Array }) => void | Promise<void>) | null,
    *   signal?: AbortSignal | null,
    * }} [opts]
@@ -146,12 +147,20 @@ export class Genie3GeneratorGpu {
           stepsRun = info.stepIndex + 1;
         };
 
+    // The trajectory reads sequence logits from its last sampling step (`seqLogits` without `predictSequence`) and
+    // from the one-shot sequence decoding call after it, never from the steps before: those skip the sequence head
+    // and its readback unless `sequenceEveryStep` asks for them. Coordinates do not depend on the head.
+    const samplingSteps = (opts.steps ?? getSamplingSteps(nTimestep, nSampleStep).steps).length;
+    let denoiseCalls = 0;
+
     // Note: runDdimSampling invokes onStep synchronously; handle async callbacks cleanly.
     let pendingOnStep = Promise.resolve();
     const ddimRes = await runDdimSampling({
       denoiseStep: async (b, xl, tNorm) => {
         await pendingOnStep;
-        return this.denoiseStep(b, xl, tNorm);
+        const skipSequence = !opts.sequenceEveryStep && denoiseCalls < samplingSteps - 1;
+        denoiseCalls += 1;
+        return this.denoiseStep(b, xl, tNorm, skipSequence ? { skipSequence: true } : {});
       },
       batch,
       nTimestep,

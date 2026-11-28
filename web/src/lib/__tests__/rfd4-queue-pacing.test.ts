@@ -5,6 +5,9 @@ import {
   installRfd4QueuePacing,
   paceRfd4Engine,
   QUEUED_WORK_MS,
+  seededCost,
+  SEED_TRUST_MS,
+  setRfd4TrunkStepListener,
   SUBMISSION_MS,
 } from '$lib/plugins/rfd4-proteina/queue-pacing';
 
@@ -14,7 +17,7 @@ import {
 
 const FENCE_MS = 0.5;
 
-type Cmd = { kind: 'dispatch'; id: string } | { kind: 'copy' };
+type Cmd = { kind: 'dispatch'; id: string } | { kind: 'copy' } | { kind: 'write' };
 
 interface FakeGpu {
   device: GPUDevice;
@@ -82,6 +85,9 @@ function fakeGpu(): FakeGpu {
         busyUntil = Math.max(busyUntil, clock) + ms;
         gpu.maxQueuedMs = Math.max(gpu.maxQueuedMs, busyUntil - clock);
       },
+      writeBuffer() {
+        gpu.submissions.push([{ kind: 'write' }]);
+      },
       onSubmittedWorkDone: fence,
     },
   };
@@ -94,6 +100,33 @@ const costs = new Map<string, number>();
 function dispatch(id: string, ms: number, x = 1) {
   costs.set(id, ms);
   return { pipeline: { id, ms }, bindGroup: {}, x, y: 1, label: id };
+}
+
+/** Dispatches of one pipeline (one kernel) at several grids, as a new length gives. */
+function kernel(id: string, ms: number) {
+  costs.set(id, ms);
+  const pipeline = { id, ms };
+  return (x: number) => ({ pipeline, bindGroup: {}, x, y: 1, label: id });
+}
+
+/** The shape of upstream's `trunk.forward`: buffer writes, then `run` (no readback) or `runAndRead`. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function fakeTrunk(engine: any, steps: unknown[], writeAfterRun = false) {
+  const out = { floats: 4 } as unknown as GPUBuffer;
+  const input = { size: 16 } as unknown as GPUBuffer;
+  return {
+    engine,
+    async forward(_n: number, _f: unknown, _depth: number, opts: { simBuf?: unknown; readback?: boolean }) {
+      engine.write(input, new Float32Array(4));
+      const passes = [engine.program(steps)];
+      if (opts.simBuf && opts.readback === false) {
+        engine.run(passes);
+        if (writeAfterRun) engine.write(input, new Float32Array(4));
+        return null;
+      }
+      return engine.runAndRead(passes, out);
+    },
+  };
 }
 
 const dispatchIds = (subs: Cmd[][]) =>
@@ -236,5 +269,114 @@ describe('RFD4-Proteina queue pacing', () => {
     expect(lateEncoder.run).toBe(Rfd4pEngine.prototype.run);
     expect(generator.getEncoder().engine).toBe(lateEncoder);
     expect(lateEncoder.run).not.toBe(Rfd4pEngine.prototype.run);
+  });
+
+  it('seeds a new grid from the same pipeline: small seeds are packed, large ones are still timed alone', async () => {
+    const gpu = fakeGpu();
+    const engine = new Rfd4pEngine(gpu.device);
+    paceRfd4Engine(engine);
+    const kernels = ['a', 'b', 'c', 'd'].map((id) => kernel(id, 2));
+    const at = (x: number) => engine.program(kernels.map((k) => k(x)));
+    const out = { floats: 4 } as unknown as GPUBuffer;
+
+    // Nothing known about these pipelines: each is timed alone, as before.
+    await engine.runAndRead([at(4)], out);
+    expect(dispatchCounts(gpu.submissions)).toEqual([1, 1, 1, 1]);
+
+    // Twice the workgroups: 2 ms seeds 2 * 2^1.5 = 5.7 ms, under SEED_TRUST_MS, so two fit in a submission.
+    expect(seededCost(2, 2)).toBeLessThan(SEED_TRUST_MS);
+    gpu.submissions = [];
+    await engine.runAndRead([at(8)], out);
+    expect(dispatchIds(gpu.submissions)).toEqual(['a', 'b', 'c', 'd']);
+    expect(dispatchCounts(gpu.submissions)).toEqual([2, 2]);
+
+    // The synchronous path packs by the same seeds instead of sending each unknown alone.
+    gpu.submissions = [];
+    engine.run(at(8));
+    expect(dispatchCounts(gpu.submissions)).toEqual([2, 2]);
+
+    // Four times the workgroups seeds 16 ms: too large to trust, so it is measured. Seeds are never stored, so the
+    // x=8 estimate did not become a measurement on the way.
+    expect(seededCost(2, 4)).toBeGreaterThanOrEqual(SEED_TRUST_MS);
+    gpu.submissions = [];
+    await engine.runAndRead([at(16)], out);
+    expect(dispatchCounts(gpu.submissions)).toEqual([1, 1, 1, 1]);
+    gpu.submissions = [];
+    await engine.runAndRead([at(16)], out);
+    expect(dispatchCounts(gpu.submissions)).toEqual([4]);
+
+    // A smaller grid scales down linearly (never below what a linear kernel would cost).
+    expect(seededCost(2, 0.5)).toBe(1);
+    gpu.submissions = [];
+    await engine.runAndRead([at(2)], out);
+    expect(dispatchCounts(gpu.submissions)).toEqual([4]);
+  });
+
+  it('paces trunk steps upstream does not read back, in upstream order, and reports each one', async () => {
+    const gpu = fakeGpu();
+    const engine = new Rfd4pEngine(gpu.device);
+    // 300 ms of work per step.
+    const layer = [dispatch('gemm', 8), dispatch('norm', 1), dispatch('attn', 6)];
+    const steps = Array.from({ length: 20 }, () => layer).flat();
+    const generator = { trunk: fakeTrunk(engine, steps) };
+    installRfd4QueuePacing(generator);
+    const forward = generator.trunk.forward;
+    installRfd4QueuePacing(generator);
+    expect(generator.trunk.forward).toBe(forward);
+
+    const nsteps = 30;
+    for (let s = 0; s < nsteps; s++) {
+      const before = gpu.submissions.length;
+      const isLast = s === nsteps - 1;
+      const res = await generator.trunk.forward(1, {}, 1, { simBuf: {}, readback: isLast });
+      expect(res === null).toBe(!isLast);
+      // The step's buffer write reaches the queue before any of its dispatches, and all 60 dispatches follow it.
+      const mine = gpu.submissions.slice(before);
+      expect(mine[0]).toEqual([{ kind: 'write' }]);
+      expect(dispatchIds(mine)).toHaveLength(60);
+      if (s === 0) gpu.maxQueuedMs = 0;
+    }
+    // 29 steps were never read back, yet no more than about a second of work was ever queued.
+    expect(gpu.maxQueuedMs).toBeGreaterThan(QUEUED_WORK_MS / 2);
+    expect(gpu.maxQueuedMs).toBeLessThanOrEqual(QUEUED_WORK_MS + 2 * SUBMISSION_MS);
+    // No step was submitted as one block.
+    for (const sub of gpu.submissions) expect(dispatchIds([sub]).length).toBeLessThanOrEqual(3);
+
+    // (The fake queue's clock only moves when a fence is awaited, so steps are reported in a second run.)
+    const seen: number[] = [];
+    expect(setRfd4TrunkStepListener(generator, (step) => seen.push(step))).toBe(true);
+    for (let s = 0; s < 6; s++) {
+      await generator.trunk.forward(1, {}, 1, { simBuf: {}, readback: s === 5 });
+    }
+    await new Promise((r) => setTimeout(r, 0));
+    expect(seen).toEqual([0, 1, 2, 3, 4, 5]);
+
+    // A cleared listener hears nothing more, and the next run counts from 0 again.
+    setRfd4TrunkStepListener(generator, null);
+    await generator.trunk.forward(1, {}, 1, { simBuf: {}, readback: true });
+    expect(seen).toHaveLength(6);
+    const again: number[] = [];
+    setRfd4TrunkStepListener(generator, (step) => again.push(step));
+    await generator.trunk.forward(1, {}, 1, { simBuf: {}, readback: true });
+    expect(again).toEqual([0]);
+  });
+
+  it('never lets a held step fall behind a later buffer write', async () => {
+    const gpu = fakeGpu();
+    const engine = new Rfd4pEngine(gpu.device);
+    const generator = { trunk: fakeTrunk(engine, [dispatch('u', 3), dispatch('v', 3)], true) };
+    installRfd4QueuePacing(generator);
+
+    await generator.trunk.forward(1, {}, 1, { simBuf: {}, readback: false });
+    const kinds = gpu.submissions.flat().map((c) => (c.kind === 'dispatch' ? c.id : c.kind));
+    expect(kinds).toEqual(['write', 'u', 'v', 'write']);
+  });
+
+  it('reports steps without a wrapped trunk as unsupported, so the caller keeps onStep', () => {
+    const gpu = fakeGpu();
+    const generator = { trunk: { engine: new Rfd4pEngine(gpu.device) } };
+    installRfd4QueuePacing(generator);
+    expect(setRfd4TrunkStepListener(generator, () => {})).toBe(false);
+    expect(setRfd4TrunkStepListener(null, () => {})).toBe(false);
   });
 });
