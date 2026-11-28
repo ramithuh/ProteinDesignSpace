@@ -512,30 +512,25 @@ ${body}
 const _f32Scratch = new Float32Array(1);
 const _u32Scratch = new Uint32Array(_f32Scratch.buffer);
 
+/** IEEE 754 binary32 → binary16 bits, round-to-nearest-even (what `torch.float16` / the fp16 bundle hold). */
 export function float32ToFloat16Bits(val) {
   _f32Scratch[0] = val;
   const x = _u32Scratch[0];
   const sign = (x >>> 16) & 0x8000;
-  let exp = ((x >>> 23) & 0xff) - 112;
-  let mant = x & 0x007fffff;
-  if (exp <= 0) {
-    if (exp < -10) return sign;
-    mant = (mant | 0x00800000) >>> (1 - exp);
-    if (mant & 0x00001000) mant += 0x00002000;
-    return sign | (mant >>> 13);
-  }
-  if (exp === 143) {
-    return mant ? (sign | 0x7e00 | (mant >>> 13)) : (sign | 0x7c00);
-  }
-  if (mant & 0x00001000) {
-    mant += 0x00002000;
-    if (mant & 0x00800000) {
-      mant = 0;
-      exp += 1;
-    }
-  }
+  const exp = ((x >>> 23) & 0xff) - 112;
+  const mant = x & 0x007fffff;
+  if (exp === 143) return mant ? (sign | 0x7e00 | (mant >>> 13)) : (sign | 0x7c00);
   if (exp > 30) return sign | 0x7c00;
-  return sign | (exp << 10) | (mant >>> 13);
+  if (exp < -11) return sign;
+  // Normal results drop 13 mantissa bits; subnormal ones shift the full significand further.
+  const sig = exp > 0 ? mant : mant | 0x00800000;
+  const shift = exp > 0 ? 13 : 14 - exp;
+  const half = 1 << (shift - 1);
+  const rest = sig & ((half << 1) - 1);
+  let bits = (exp > 0 ? exp << 10 : 0) + (sig >>> shift);
+  // A carry out of the mantissa moves into the exponent (up to infinity) by itself.
+  if (rest > half || (rest === half && (bits & 1))) bits += 1;
+  return sign | bits;
 }
 
 export function packFloat32ToHalfWords(floats) {

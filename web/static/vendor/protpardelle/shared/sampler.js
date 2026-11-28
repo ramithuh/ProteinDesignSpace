@@ -79,6 +79,11 @@ function prepareMotif(options, replay, n) {
     new Set(targetIndices).size !== targetIndices.length
   )
     throw new Error("Invalid motif indices");
+  // Upstream keeps motif atoms the structure lacks (zeroed, then translated) in the crop, the
+  // replacement and the guidance loss, which pulls every such atom of the current sequence to the
+  // translation point. They are masked out here; `legacyUpstreamMotifAtoms` keeps upstream's
+  // behaviour for oracle replays.
+  const dropAbsent = !options.legacyUpstreamMotifAtoms;
   const raw = replay.take("randn", 4),
     norm = Math.sqrt(raw.reduce((s, x) => f(s + f(x * x)), 0)),
     q = Array.from(raw, (x) => f(x / f(norm))),
@@ -127,7 +132,8 @@ function prepareMotif(options, replay, n) {
             : strategy === "sidechain-tip"
               ? !bb && (!tip || tip.includes(C.atomTypes[atom]))
               : true;
-      cropSelection[target * 37 + atom] = present > 0.5 && keep ? 1 : 0;
+      const usable = !dropAbsent || present > 0.5;
+      cropSelection[target * 37 + atom] = usable && keep ? 1 : 0;
       for (let c = 0; c < 3; c++) {
         const xyz = f(
           f(f(rot[c * 3] * v[0]) + f(rot[c * 3 + 1] * v[1])) +
@@ -135,10 +141,10 @@ function prepareMotif(options, replay, n) {
         );
         const value = f(f(xyz * present) + translation[c]);
         full[target * 111 + atom * 3 + c] = value;
-        crop[target * 111 + atom * 3 + c] = keep && present > 0.5 ? value : 0;
+        crop[target * 111 + atom * 3 + c] = keep && usable ? value : 0;
       }
       lossMask[target * 37 + atom] =
-        present > 0.5
+        usable
           ? options.tipAtomConditioning
             ? tip?.includes(C.atomTypes[atom])
               ? 1
@@ -723,14 +729,17 @@ export async function sample(
   }
   if (options.stage2) {
     // The upstream stage boundary serializes PDB coordinates to three decimals.
-    // Keep that rounding on device, including absent-atom zeros.
-    const rounded = point(
-      111,
-      [x, outputs.atomMask],
-      `b2[i]=round(b0[i]*1000.0)*0.001*b1[r*37u+c/3u];`,
-      (i, r, c, [x, m]) =>
-        (Math.round(x[i] * 1000) / 1000) * m[r * 37 + Math.floor(c / 3)],
-    );
+    // Keep that rounding on device, including absent-atom zeros. The rounding is a 1e-3 step
+    // wherever a coordinate sits on a tie, so oracle replays may pin the boundary structure.
+    const rounded =
+      options.stage2.boundaryCoords ??
+      point(
+        111,
+        [x, outputs.atomMask],
+        `b2[i]=round(b0[i]*1000.0)*0.001*b1[r*37u+c/3u];`,
+        (i, r, c, [x, m]) =>
+          (Math.round(x[i] * 1000) / 1000) * m[r * 37 + Math.floor(c / 3)],
+      );
     // The original second call reuses the rotated motif, then applies dx/dy/dz
     // again. Translate only placed residues and regenerate the crop selection.
     let secondMotif = motif;

@@ -24,6 +24,19 @@
 //                is mathematically the upstream one (backbone, no rewind, no stage 2) it is ALSO
 //                replayed without the flag. The default path of all-atom / partial runs has no
 //                PyTorch oracle and is not covered here.
+//   motif atoms — prepareMotif also departs from upstream in which motif atoms take part in the crop
+//                conditioning, the replacement and the reconstruction-guidance loss: upstream takes
+//                every atom of the *current sequence's* residue type (a motif atom the structure
+//                lacks is a zero, moved to the translation point), the vendored default only atoms
+//                the motif structure has (60ec7e9). The two are bit-identical in PyTorch whenever the
+//                mask holds no absent atom (backbone and tip-atom presets on a complete motif) and
+//                differ for all-atom presets from the first step, where the sequence at the motif
+//                positions is still a uniform draw. Upstream's behaviour is kept behind
+//                `legacyUpstreamMotifAtoms`, which the replays of the frozen (upstream) fixtures set.
+//                The vendored default is checked against upstream with the same three-hunk masking
+//                patch (tools/parity/oracles/dump_protpardelle_motif_atoms.py → MOTIF_ATOM_SETS), on
+//                the complete motif and on one with atoms removed; unpatched upstream on the
+//                truncated motif covers the legacy path there as well.
 // The engine is built exactly as protpardelle.worker.ts does (createProtpardelleEngine with an
 // external device, useF16 = device has shader-f16, custom `read`, cache 'none'). The only
 // shader-f16-dependent kernels are the F16 tiled-linear weight decodes, so the fp16 denoiser and
@@ -56,18 +69,32 @@ const INPUT_MAP = {
   neighborIndices: 'neighbor_indices',
 };
 
+// Oracle sets of dump_protpardelle_motif_atoms.py (same fixture layout as the sibling repo, one
+// directory each). `upstream`: recorded from unpatched upstream → replay with legacyUpstreamMotifAtoms.
+const MOTIF_ATOM_SETS = [
+  { dir: 'upstream-partial', label: 'truncated motif · upstream motif atoms', upstream: true },
+  { dir: 'masked-full', label: 'absent motif atoms masked', upstream: false },
+  { dir: 'masked-partial', label: 'truncated motif · absent motif atoms masked', upstream: false },
+];
+
 export function plan(env) {
   const root = env.join(env.siblingsRoot, 'protpardelle-webgpu');
+  const motifAtoms = '/tmp/parity-oracles/protpardelle';
   return {
     mounts: {
       '/protpardelle/fixtures/': env.join(root, 'fixtures'),
       '/protpardelle/weights/': env.join(root, 'weights'),
+      '/protpardelle/motif-atoms/': motifAtoms,
     },
     requires: [
       { path: env.join(root, 'fixtures/sampler_inventory.json'), hint: SETUP },
       { path: env.join(root, 'fixtures/sampler_motif.pdb'), hint: SETUP },
     ],
-    args: { root },
+    args: {
+      root,
+      motifAtoms,
+      motifAtomsHint: `cd ${root} && .venv/bin/python -I ${env.join(env.repoRoot, 'tools/parity/oracles/dump_protpardelle_motif_atoms.py')} ${root} ${motifAtoms}`,
+    },
     timeoutMs: 30 * 60_000,
   };
 }
@@ -184,8 +211,20 @@ export async function page(kit, args) {
   else kit.skip({ condition: 'all cases · shader-f16 on', reason: 'adapter lacks shader-f16' });
   devices.push({ label: 'shader-f16 off', device: await kit.requestDevice({ f16: false }) });
 
-  const inventory = await kit.fetchJson('/protpardelle/fixtures/sampler_inventory.json');
-  const motifStructure = parseStructure(await kit.fetchText('/protpardelle/fixtures/sampler_motif.pdb'));
+  // Sampler oracle sets: the sibling's frozen upstream fixtures, then the motif-atom sets.
+  const loadSet = async (set, base) => ({
+    ...set,
+    base,
+    inventory: (await kit.fetchJson(`${base}/sampler_inventory.json`)).filter((e) => e.upstream_status === 'executed'),
+    structure: parseStructure(await kit.fetchText(`${base}/sampler_motif.pdb`)),
+  });
+  const samplerSets = [await loadSet({ label: '', upstream: true }, '/protpardelle/fixtures')];
+  for (const set of MOTIF_ATOM_SETS) {
+    const base = `/protpardelle/motif-atoms/${set.dir}/fixtures`;
+    if (await kit.exists(`${base}/sampler_inventory.json`)) samplerSets.push(await loadSet(set, base));
+    else kit.skip({ condition: `sampler · ${set.label}`, reason: `missing oracle: ${args.motifAtoms}/${set.dir}/fixtures/sampler_inventory.json — ${args.motifAtomsHint}` });
+  }
+  const inventory = samplerSets[0].inventory;
 
   // Worst-tensor accumulator: every tensor is held to the same relRMS bound.
   const tracker = () => {
@@ -237,15 +276,20 @@ export async function page(kit, args) {
     for (const precision of PRECISIONS) {
       // Sampler presets for this bundle: all `sampling_*` / `control_*` presets, and the
       // per-checkpoint smoke presets of the checkpoints the plugin ships.
-      const presets = inventory.filter(
-        (e) => e.variant === variant && e.precision === precision && (!baseName(e).startsWith('checkpoint_') || PLUGIN_CHECKPOINTS.includes(variant)),
+      const presets = samplerSets.flatMap((set) =>
+        set.inventory
+          .filter((e) => e.variant === variant && e.precision === precision && (!baseName(e).startsWith('checkpoint_') || PLUGIN_CHECKPOINTS.includes(variant)))
+          .map((e) => ({ ...e, set })),
       );
       const kind = variant === MINIMPNN ? 'mini-MPNN' : 'denoiser';
       const oracle = traced && (await kit.exists(`/protpardelle/fixtures/oracle_${variant}.json`)) ? await loadOracle(variant) : null;
       if (traced && !oracle) kit.skip({ condition: `${kind} · ${variant}`, precision, reason: `missing oracle ${args.root}/fixtures/oracle_${variant}.json — ${SETUP}` });
       const cases = oracle ? oracle.meta.cases.filter((c) => c.precision === precision) : [];
       const caseName = (c, label) => `${kind} · ${variant} · ${c.mode} · L${c.length} · ${label}`;
-      const presetNames = (e) => [`sampler · ${baseName(e)} (${variant}) · upstream schedule`, `sampler · ${baseName(e)} (${variant}) · plugin default schedule`];
+      const presetNames = (e) => {
+        const name = `sampler · ${baseName(e)} (${variant})${e.set.label ? ` · ${e.set.label}` : ''}`;
+        return [`${name} · upstream schedule`, `${name} · plugin default schedule`];
+      };
 
       // Only the F16 weight kernels differ between device kinds; the sampler adds no new kernels
       // that depend on it, so replays run on the plugin's default device only.
@@ -299,11 +343,16 @@ export async function page(kit, args) {
 
           // ---- full sampler replays --------------------------------------------------------------
           for (const e of d.presets) {
-            const meta = await kit.fetchJson(`/protpardelle/fixtures/sampler_${e.preset}.json`);
-            const record = unpack(meta, await kit.fetchBuffer(`/protpardelle/fixtures/sampler_${e.preset}.bin`));
+            const meta = await kit.fetchJson(`${e.set.base}/sampler_${e.preset}.json`);
+            const record = unpack(meta, await kit.fetchBuffer(`${e.set.base}/sampler_${e.preset}.bin`));
+            const motifStructure = e.set.structure;
             const [legacyName, defaultName] = presetNames(e);
-            const runs = [[legacyName, { legacyUpstreamSchedule: true }]];
-            if (defaultPathIsUpstream(meta, samplerOptions(meta, record, motifStructure))) runs.push([defaultName, {}]);
+            // The oracle's motif-atom handling is selected explicitly; the schedule flag is independent.
+            const motifAtoms = e.set.upstream ? { legacyUpstreamMotifAtoms: true } : {};
+            const runs = [[legacyName, { legacyUpstreamSchedule: true, ...motifAtoms }]];
+            // The frozen-fixture default-schedule replays set no flag at all (the plugin's exact call):
+            // they are the backbone presets, where the two motif-atom rules coincide.
+            if (defaultPathIsUpstream(meta, samplerOptions(meta, record, motifStructure))) runs.push([defaultName, e.set.label ? motifAtoms : {}]);
             for (const [condition, extra] of runs) {
               if (!kit.want(condition, precision)) continue;
               const options = { ...samplerOptions(meta, record, motifStructure), ...extra };
@@ -311,6 +360,29 @@ export async function page(kit, args) {
               const [out, ms] = await kit.timed(() => engine.sample(options, { returnIntermediates: true }));
               const final = record.stage2_outputs ?? record.outputs;
               const t = tracker();
+              // Stage boundary: upstream writes the stage-1 structure to a PDB (three decimals), so a
+              // coordinate on a rounding tie enters stage 2 a full 1e-3 apart for a ~1e-6 stage-1
+              // difference. Stage 1 is always compared free-running; when a tie rounds the other way
+              // here, stage 2 is replayed from the oracle's boundary structure instead.
+              let stage2 = out;
+              let boundaryNote = '';
+              if (record.stage2_outputs) {
+                const last = record.outputs.xt_traj.length - 1;
+                const here = out.intermediates[`trajectory.${last}.coords`];
+                const torch = record.outputs.xt_traj[last];
+                const boundary = new Float32Array(torch.length);
+                const flips = [];
+                for (let i = 0; i < torch.length; i++) {
+                  const m = record.outputs.atom_mask[Math.floor(i / 111) * 37 + Math.floor((i % 111) / 3)];
+                  boundary[i] = (Math.round(torch[i] * 1000) / 1000) * m;
+                  if (m && Math.round(here[i] * 1000) !== Math.round(torch[i] * 1000)) flips.push(i);
+                }
+                if (flips.length) {
+                  const i = flips[0];
+                  boundaryNote = `stage boundary: ${flips.length} coordinate(s) round to another third decimal than PyTorch (residue ${Math.floor(i / 111)} atom37 ${Math.floor((i % 111) / 3)}: ${here[i]} here vs ${torch[i]}); stage 2 replayed from the oracle's boundary structure`;
+                  stage2 = await engine.sample({ ...options, stage2: { ...options.stage2, boundaryCoords: boundary } }, { returnIntermediates: true });
+                }
+              }
               let seqMismatch = 0;
               const seqDiff = (a, b) => {
                 if (!a || a.length !== b.length) return b.length;
@@ -318,8 +390,8 @@ export async function page(kit, args) {
                 for (let i = 0; i < b.length; i++) k += a[i] !== b[i];
                 return k;
               };
-              t.add('final coords', out.coords, final.x);
-              t.add('atom mask', out.atomMask, final.atom_mask);
+              t.add('final coords', stage2.coords, final.x);
+              t.add('atom mask', stage2.atomMask, final.atom_mask);
               seqMismatch += seqDiff(out.aatype, record.outputs.s);
               for (const [prefix, calls] of [['', record.denoiser_calls], ['stage2.', record.stage2_denoiser_calls ?? []]]) {
                 for (let step = 0; step < calls.length; step++) {
@@ -329,7 +401,7 @@ export async function page(kit, args) {
                   for (const [name, expected] of Object.entries(calls[step].traces)) {
                     const actual = name.startsWith('mpnn.')
                       ? isolated?.intermediates[name]
-                      : out.intermediates[`${prefix}step.${Math.floor(step / rec)}.${step % rec}.${name}`];
+                      : (prefix ? stage2 : out).intermediates[`${prefix}step.${Math.floor(step / rec)}.${step % rec}.${name}`];
                     t.add(`${prefix}call ${step}/${name}`, actual, expected);
                   }
                 }
@@ -337,16 +409,17 @@ export async function page(kit, args) {
               for (const [prefix, expected] of [['', record.outputs], ['stage2.', record.stage2_outputs]]) {
                 if (!expected) continue;
                 for (let step = 0; step < expected.xt_traj.length; step++) {
-                  t.add(`${prefix}trajectory.${step}`, out.intermediates[`${prefix}trajectory.${step}.coords`], expected.xt_traj[step]);
-                  seqMismatch += seqDiff(out.intermediates[`${prefix}trajectory.${step}.sequence`], expected.st_traj[step]);
+                  const run = prefix ? stage2 : out;
+                  t.add(`${prefix}trajectory.${step}`, run.intermediates[`${prefix}trajectory.${step}.coords`], expected.xt_traj[step]);
+                  seqMismatch += seqDiff(run.intermediates[`${prefix}trajectory.${step}.sequence`], expected.st_traj[step]);
                 }
               }
               kit.record({
                 condition,
                 precision,
-                metrics: { ...t.metrics(), rmsd: kit.metrics.rmsd(out.coords, final.x), seqMismatch },
+                metrics: { ...t.metrics(), rmsd: kit.metrics.rmsd(stage2.coords, final.x), seqMismatch },
                 thresholds: { relRMS: REL_RMS, seqMismatch: 0 },
-                note: t.note(),
+                note: [t.note(), boundaryNote].filter(Boolean).join(' — '),
                 ms,
               });
             }
