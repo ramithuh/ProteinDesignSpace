@@ -172,9 +172,206 @@
     }
     return manifest?.shortName || data.adapterId;
   });
+
+  // ── Footer status tooltip ────────────────────────────────────────────────
+  // The footer line is ellipsized at node width, so the full progress / error /
+  // summary text lives in a floating card portaled to <body> (SvelteFlow's
+  // viewport transform + overflow would otherwise clip and scale it).
+  type StatusTipKind = 'running' | 'error' | 'done';
+
+  function portalToBody(node: HTMLElement) {
+    if (typeof document !== 'undefined' && document.body && node.parentElement !== document.body) {
+      document.body.appendChild(node);
+    }
+    return {
+      destroy() {
+        node.remove();
+      },
+    };
+  }
+
+  function formatElapsed(ms: number): string {
+    const total = Math.max(0, Math.floor(ms / 1000));
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const sec = total % 60;
+    if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m`;
+    if (m > 0) return `${m}m ${String(sec).padStart(2, '0')}s`;
+    return `${sec}s`;
+  }
+
+  const TIP_GAP = 8;
+  const TIP_MARGIN = 8;
+
+  let rootEl = $state<HTMLDivElement | null>(null);
+  let footerEl = $state<HTMLDivElement | null>(null);
+  let tipEl = $state<HTMLDivElement | null>(null);
+  let tipHovered = $state(false);
+  let tipFocused = $state(false);
+  let tipPressed = $state(false);
+  let tipTruncated = $state(false);
+  let localElapsedSec = $state<number | null>(null);
+  let tipId = $derived(`node-status-tip-${id}`);
+
+  let tipKind = $derived.by((): StatusTipKind | null => {
+    if (isNodeRunning) return 'running';
+    if (st?.status === 'error') return 'error';
+    if (outputBadge) return 'done';
+    return null;
+  });
+  let tipText = $derived.by((): string => {
+    if (tipKind === 'running') return st?.detail ?? st?.status ?? '';
+    if (tipKind === 'error') return st?.error ?? 'Error';
+    return outputBadge ?? '';
+  });
+  let tipStateLabel = $derived.by((): string => {
+    if (st?.status === 'loading') return 'Loading';
+    if (tipKind === 'running') return 'Running';
+    if (tipKind === 'error') return 'Error';
+    return st?.status === 'cached' ? 'Cached' : 'Done';
+  });
+  let tipPercent = $derived.by((): number | null => {
+    const p = st?.progress;
+    if (tipKind !== 'running' || typeof p !== 'number' || !Number.isFinite(p)) return null;
+    return Math.round(Math.min(1, Math.max(0, p)) * 100);
+  });
+  let tipElapsed = $derived.by((): string | null => {
+    const ms = st?.elapsedMs;
+    if (typeof ms === 'number' && Number.isFinite(ms)) return formatElapsed(ms);
+    if (tipKind === 'running' && localElapsedSec !== null) return formatElapsed(localElapsedSec * 1000);
+    return null;
+  });
+  // Running / error always get the card; a finished summary only when ellipsized.
+  let tipVisible = $derived(
+    (tipHovered || tipFocused) &&
+      !tipPressed &&
+      tipKind !== null &&
+      (tipKind !== 'done' || tipTruncated),
+  );
+
+  // Fallback run clock for events without elapsedMs. Only trusted when this
+  // component watched the run start (a node mounted mid-run has no start time).
+  let runStartedAt: number | null = null;
+  let sawIdleBeforeRun = false;
+  $effect(() => {
+    if (!isNodeRunning) {
+      sawIdleBeforeRun = true;
+      runStartedAt = null;
+      localElapsedSec = null;
+    } else if (sawIdleBeforeRun && runStartedAt === null) {
+      runStartedAt = performance.now();
+    }
+  });
+
+  $effect(() => {
+    if (!(tipHovered || tipFocused) || tipKind !== 'done' || !footerEl) return;
+    void tipText;
+    const line = footerEl.querySelector<HTMLElement>('.probe-badge-text, .status-line');
+    tipTruncated = Boolean(line && line.scrollWidth > line.clientWidth + 1);
+  });
+
+  // Hover + keyboard focus triggers. Keyboard focus normally lands on SvelteFlow's
+  // node wrapper (not the footer), so both are watched; :focus-visible keeps a
+  // plain mouse click from pinning the card open.
+  $effect(() => {
+    const footer = footerEl;
+    if (!footer) return;
+    const wrapper = rootEl?.closest<HTMLElement>('.svelte-flow__node') ?? null;
+    const onEnter = (ev: PointerEvent) => {
+      if (ev.pointerType !== 'touch') tipHovered = true;
+    };
+    const onLeave = () => {
+      tipHovered = false;
+    };
+    const onFocus = (ev: FocusEvent) => {
+      if (ev.target instanceof HTMLElement && ev.target.matches(':focus-visible')) tipFocused = true;
+    };
+    const onBlur = () => {
+      tipFocused = false;
+    };
+    footer.addEventListener('pointerenter', onEnter);
+    footer.addEventListener('pointerleave', onLeave);
+    footer.addEventListener('focusin', onFocus);
+    footer.addEventListener('focusout', onBlur);
+    wrapper?.addEventListener('focus', onFocus);
+    wrapper?.addEventListener('blur', onBlur);
+    return () => {
+      footer.removeEventListener('pointerenter', onEnter);
+      footer.removeEventListener('pointerleave', onLeave);
+      footer.removeEventListener('focusin', onFocus);
+      footer.removeEventListener('focusout', onBlur);
+      wrapper?.removeEventListener('focus', onFocus);
+      wrapper?.removeEventListener('blur', onBlur);
+    };
+  });
+
+  // Hide while a button is held (node drag / canvas pan) and on Escape.
+  $effect(() => {
+    if (!(tipHovered || tipFocused)) return;
+    const onDown = () => {
+      tipPressed = true;
+    };
+    const onUp = () => {
+      tipPressed = false;
+    };
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key !== 'Escape') return;
+      tipHovered = false;
+      tipFocused = false;
+    };
+    window.addEventListener('pointerdown', onDown, true);
+    window.addEventListener('pointerup', onUp, true);
+    window.addEventListener('pointercancel', onUp, true);
+    window.addEventListener('keydown', onKey, true);
+    return () => {
+      window.removeEventListener('pointerdown', onDown, true);
+      window.removeEventListener('pointerup', onUp, true);
+      window.removeEventListener('pointercancel', onUp, true);
+      window.removeEventListener('keydown', onKey, true);
+      tipPressed = false;
+    };
+  });
+
+  // While shown, follow the node every frame so zoom / pan / drag / auto-layout
+  // never leave the card stranded, and drop it once the pointer is no longer over
+  // the footer (a wheel-zoom moves the node without firing pointerleave).
+  $effect(() => {
+    if (!tipVisible || !tipEl || !footerEl || !rootEl) return;
+    const tip = tipEl;
+    const footer = footerEl;
+    const root = rootEl;
+    let raf = 0;
+    const frame = () => {
+      if (!footer.isConnected) {
+        tipHovered = false;
+        tipFocused = false;
+        return;
+      }
+      if (tipHovered && !footer.matches(':hover')) tipHovered = false;
+      const anchor = footer.getBoundingClientRect();
+      const nodeRect = root.getBoundingClientRect();
+      const w = tip.offsetWidth;
+      const h = tip.offsetHeight;
+      const maxLeft = Math.max(TIP_MARGIN, window.innerWidth - w - TIP_MARGIN);
+      const left = Math.min(maxLeft, Math.max(TIP_MARGIN, anchor.left + anchor.width / 2 - w / 2));
+      let top = nodeRect.bottom + TIP_GAP;
+      const above = nodeRect.top - TIP_GAP - h;
+      if (top + h > window.innerHeight - TIP_MARGIN && above >= TIP_MARGIN) top = above;
+      tip.style.transform = `translate3d(${Math.round(left)}px, ${Math.round(top)}px, 0)`;
+      tip.style.opacity = '1';
+      if (runStartedAt !== null) {
+        const sec = Math.floor((performance.now() - runStartedAt) / 1000);
+        if (sec !== localElapsedSec) localElapsedSec = sec;
+      }
+      raf = requestAnimationFrame(frame);
+    };
+    frame();
+    return () => cancelAnimationFrame(raf);
+  });
 </script>
 
 <div
+  bind:this={rootEl}
   class="p-node"
   class:selected
   class:comparing={Boolean(data.compareColor)}
@@ -338,23 +535,29 @@
   </div>
 
   <!-- Status / Progress / Output Telemetry -->
-  <div class="footer">
+  <div
+    class="footer"
+    bind:this={footerEl}
+    aria-describedby={tipVisible ? tipId : undefined}
+  >
     {#if st && (st.status === 'loading' || st.status === 'running')}
       <div class="status-line active">{st.detail ?? st.status}</div>
       {#if typeof st.progress === 'number'}
         <div class="pbar"><div style="width: {Math.round(st.progress * 100)}%"></div></div>
       {/if}
     {:else if st?.status === 'error'}
-      <div class="status-line err-text" title={st.error}>{st.error ?? 'Error'}</div>
+      <div class="status-line err-text">{st.error ?? 'Error'}</div>
     {:else if outputBadge}
       <div class="footer-done-row">
         <ModelCardPopover adapterId={data.adapterId} params={data.params} iconOnly />
         <button
           type="button"
           class="status-line ok-text probe-footer-btn"
-          title={primaryOutputInfo?.is3D
-            ? 'Click to probe & view this 3D structure in the viewport'
-            : 'Click to inspect this block’s output'}
+          title={tipVisible
+            ? undefined
+            : primaryOutputInfo?.is3D
+              ? 'Click to probe & view this 3D structure in the viewport'
+              : 'Click to inspect this block’s output'}
           onclick={(e) => {
             e.stopPropagation();
             if (primaryOutputInfo) {
@@ -394,6 +597,37 @@
       </div>
     {/if}
   </div>
+
+  {#if tipVisible && tipKind}
+    <div
+      use:portalToBody
+      bind:this={tipEl}
+      id={tipId}
+      class="status-tip"
+      data-kind={tipKind}
+      role="tooltip"
+      style:--tip-stage={stageColor}
+    >
+      <div class="tip-head">
+        <span class="tip-stage">{stageLabel}</span>
+        <span class="tip-title">{displayTitle}</span>
+        <span class="tip-state">{tipStateLabel}</span>
+      </div>
+      <div class="tip-text">{tipText}</div>
+      {#if tipPercent !== null}
+        <div class="tip-progress">
+          <div class="tip-pbar"><div style="width: {tipPercent}%"></div></div>
+          <span class="tip-pct">{tipPercent}%</span>
+        </div>
+      {/if}
+      {#if st?.phase || tipElapsed}
+        <div class="tip-meta">
+          {#if st?.phase}<span class="tip-phase">{st.phase}</span>{/if}
+          {#if tipElapsed}<span class="tip-elapsed">{tipElapsed} elapsed</span>{/if}
+        </div>
+      {/if}
+    </div>
+  {/if}
 </div>
 
 <style>
@@ -935,5 +1169,146 @@
     height: 100%;
     background: #f59e0b;
     transition: width 0.1s;
+  }
+  /* Footer status tooltip — portaled to <body>, positioned from script. */
+  .status-tip {
+    --tip-tone: #d97706;
+    position: fixed;
+    top: 0;
+    left: 0;
+    z-index: 200;
+    box-sizing: border-box;
+    width: max-content;
+    min-width: 180px;
+    max-width: min(340px, calc(100vw - 16px));
+    padding: 8px 10px 9px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-strong);
+    border-radius: 8px;
+    box-shadow: var(--node-shadow);
+    color: var(--text-body);
+    font-family: -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', sans-serif;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 90ms ease;
+    will-change: transform;
+  }
+  .status-tip[data-kind='error'] {
+    --tip-tone: var(--err-strong);
+    border-color: color-mix(in srgb, var(--err-strong) 45%, var(--border-strong));
+  }
+  .status-tip[data-kind='done'] {
+    --tip-tone: var(--ok-text);
+  }
+  .tip-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .tip-stage {
+    flex-shrink: 0;
+    padding: 1px 5px;
+    border-radius: 4px;
+    font-size: 9px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--tip-stage);
+    background: color-mix(in srgb, var(--tip-stage) 14%, transparent);
+    border: 1px solid color-mix(in srgb, var(--tip-stage) 38%, transparent);
+  }
+  .tip-title {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+  .tip-state {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 10px;
+    font-weight: 600;
+    color: var(--tip-tone);
+  }
+  .tip-state::before {
+    content: '';
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--tip-tone);
+  }
+  .tip-text {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 14;
+    line-clamp: 14;
+    overflow: hidden;
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
+    font-size: 10.5px;
+    line-height: 1.45;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    color: var(--text-body);
+  }
+  .status-tip[data-kind='error'] .tip-text {
+    color: var(--err-strong);
+  }
+  .tip-progress {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .tip-pbar {
+    flex: 1;
+    height: 4px;
+    background: var(--border-subtle);
+    border-radius: 2px;
+    overflow: hidden;
+  }
+  .tip-pbar > div {
+    height: 100%;
+    background: #f59e0b;
+    border-radius: 2px;
+    transition: width 0.1s;
+  }
+  .tip-pct {
+    flex-shrink: 0;
+    min-width: 30px;
+    text-align: right;
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
+    font-size: 10px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-secondary);
+  }
+  .tip-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
+    font-size: 9.5px;
+    color: var(--text-dim);
+  }
+  .tip-phase {
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--bg-pill);
+    border: 1px solid var(--border);
+    color: var(--accent-soft);
+  }
+  .tip-elapsed {
+    margin-left: auto;
+    font-variant-numeric: tabular-nums;
   }
 </style>
