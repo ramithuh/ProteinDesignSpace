@@ -25,11 +25,13 @@
 // Lengths are kept small (n = 16–22 tokens): the CPU-JS trunk is O(n²·384·1536) per pass.
 //
 // Subgroup modes. The engine lays every kernel out as 32-lane rows and picks the row reduction per device
-// (`subgroupMode`): on NVIDIA it is 'native' (the bare subgroup op), which is what the plugin runs and what the two
-// device variants above gate. A third variant forces the engine's portable 'xor' reduction through upstream's own
-// checker hook (`device.subgroupModeOverride`, engine.js subgroupMode) — it is NOT a path the plugin takes on this
-// GPU; it is here because it separates "the engine's math" from "what this driver does with native subgroupMax" and
-// anchors the CPU-JS reference (GPU fp32-accumulating kernels agree with it to ~1e-7..1e-4 there).
+// (`subgroupMode`): on NVIDIA it is 'native' (the bare subgroup op). NVIDIA's Vulkan compiler (580.159.03, GB10)
+// miscompiles the Cα-distance binning kernel in that mode (rows 1..3 of each 4-row group read row 0's bin weights), so
+// the plugin selects the engine's portable 'xor' reduction there through upstream's own hook
+// (`device.subgroupModeOverride`; PDS's `pinRfd4SubgroupMode`, subgroup-mode.ts, bundled from web/src). The two device
+// variants above run with that pin exactly as the worker applies it. A third variant leaves the device as upstream
+// configures it — NOT the path the plugin takes on NVIDIA — so the driver bug stays visible until the driver or
+// upstream's kernel changes.
 //
 // Isomorphic file: served to the page as /parity/adapters/rfd4-proteina.mjs — no Node imports.
 
@@ -96,6 +98,7 @@ export async function plan(env) {
   const pluginDir = env.join(env.repoRoot, 'web/src/lib/plugins/rfd4-proteina');
   await env.bundle(env.join(pluginDir, 'queue-pacing.ts'), { name: 'rfd4-queue-pacing' });
   await env.bundle(env.join(pluginDir, 'lifecycle.ts'), { name: 'rfd4-lifecycle' });
+  await env.bundle(env.join(pluginDir, 'subgroup-mode.ts'), { name: 'rfd4-subgroup-mode' });
   return {
     mounts: { '/rfd4w/': weights, '/rfd4-examples/': examples, '/rfd4-plugin/': env.scratchDir() },
     requires: [
@@ -134,6 +137,7 @@ export async function page(kit, args) {
   const rfd4 = await import('/vendor/rfd4-proteina/webgpu/index.js');
   const { installRfd4QueuePacing, setRfd4TrunkStepListener } = await import('/rfd4-plugin/rfd4-queue-pacing.mjs');
   const { releaseRfd4GeneratorActivations } = await import('/rfd4-plugin/rfd4-lifecycle.mjs');
+  const { pinRfd4SubgroupMode } = await import('/rfd4-plugin/rfd4-subgroup-mode.mjs');
   const M = kit.metrics;
 
   // --- weights: the upstream int8 pack, loaded by the vendored loader ---------------------------------------------
@@ -244,14 +248,15 @@ export async function page(kit, args) {
   if (kit.hasF16()) variants.push({ label: 'shader-f16 on', exclude: [] });
   else kit.skip({ condition: 'all cases · shader-f16 on', precision: PRECISION, reason: 'adapter lacks shader-f16' });
   variants.push({ label: 'shader-f16 off', exclude: ['shader-f16'] });
-  variants.push({ label: 'forced subgroup xor (checker override, not the plugin path)', exclude: [], subgroupMode: 'xor' });
+  variants.push({ label: 'upstream subgroup mode (no plugin pin, not the plugin path on NVIDIA)', exclude: [], upstreamMode: true });
 
-  for (const { label, exclude, subgroupMode } of variants) {
+  for (const { label, exclude, upstreamMode } of variants) {
     const want = (condition) => kit.want(`${condition} · ${label}`, PRECISION);
     const got = await rfd4.requestWebGpuDevice({ exclude });
     if (!got) throw new Error('requestWebGpuDevice() returned null');
     const { device } = got;
-    if (subgroupMode) device.subgroupModeOverride = subgroupMode;
+    const pinned = upstreamMode ? false : pinRfd4SubgroupMode(device);
+    kit.log(`${label}: subgroup mode ${pinned ? "'xor' (plugin pin)" : 'as upstream picks it'}, vendor=${device.adapterInfo?.vendor ?? '?'}`);
     const hasF16 = device.features.has('shader-f16');
     if (hasF16 !== (exclude.length === 0)) kit.fail({ condition: `device features · ${label}`, precision: PRECISION, reason: `shader-f16=${hasF16}` });
     const generator = await rfd4.Rfd4pGeneratorGpu.create(device, bundle.tensors, cfg, { half: true });

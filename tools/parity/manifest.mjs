@@ -133,14 +133,7 @@ export const MODELS = [
     tier: 'python-oracle',
     sharedPaths: [...ops('hetatm-policy', 'kabsch', 'pdb'), ...eng('conditioning'), ...BENCH],
     conditions: { modes: ['unconditional', 'motif (calpha / atom14)', 'sidechain', 'target (calpha / atom14)', 'multichain'], predictSequence: [true, false], half: [true, false], precisions: ['fp32', 'fp16', 'int8'], shaderF16: [true, false], references: ['pytorch'] },
-    oracle: { kind: 'frozen PyTorch fixtures', fixtures: '$SIBLINGS/genie3-webgpu/fixtures/{oracle_l16.{json,bin},conditioning/}', weights: '$SIBLINGS/genie3-webgpu/weights/{fp32,fp16,int8}', setup: '.venv/bin/python tools/dump_oracle.py && .venv/bin/python tools/dump_conditioning_oracles.py in $SIBLINGS/genie3-webgpu' },
-    knownIssues: [
-      { condition: ['motif_atom14', 'generate', '· xl ·', 'half=off'], precision: 'fp32', within: { maxAbs: 5e-4, relRMS: 1e-4 }, reason: 'fp32 3-step generate coords: maxAbs 2.3e-4 Å against the 1e-4 single-step bound; relRMS (2.9e-5) is within bound' },
-      { condition: ['target_atom14', 'half=off'], precision: 'fp32', within: { maxAbs: 2e-4, relRMS: 1e-4 }, reason: 'fp32 maxAbs 1.04e-4 against the 1e-4 bound validated on L16 unconditional; relRMS within bound' },
-      { condition: ['logits', 'half=on'], precision: 'fp32', within: { relRMS: 2e-3, top1Match: 1 }, reason: 'f16-rounded weights: logits relRMS 1.1–1.6e-3 on conditioned fixtures against the 1e-3 bound validated on L16 unconditional only; argmax identical' },
-      { condition: 'logits', precision: 'fp16', within: { relRMS: 2e-3, top1Match: 1 }, reason: 'fp16 bundle (what the plugin ships): logits relRMS 1.0–1.5e-3 on conditioned / multichain fixtures against the 1e-3 L16 bound; argmax identical' },
-      { condition: ['multichain', 'generate', 'logits'], precision: 'int8', within: { relRMS: 0.1 }, reason: 'int8 multichain generate logits relRMS 8.6e-2 against the 5e-2 bound, top1Match 0.83 (int8 is not the shipped precision)' },
-    ],
+    oracle: { kind: 'frozen PyTorch fixtures (FP32 weights) + same-weights PyTorch dumps for the fp16 / int8 bundles and half=on', fixtures: '$SIBLINGS/genie3-webgpu/fixtures/{oracle_l16.{json,bin},conditioning/} + /tmp/parity-oracles/genie3/{fp16,int8,fp32-half,int8-half}/ (tools/parity/oracles/dump_genie3_quantized.py)', weights: '$SIBLINGS/genie3-webgpu/weights/{fp32,fp16,int8}', setup: '.venv/bin/python tools/dump_oracle.py && .venv/bin/python tools/dump_conditioning_oracles.py in $SIBLINGS/genie3-webgpu; then .venv/bin/python -I <this repo>/tools/parity/oracles/dump_genie3_quantized.py . /tmp/parity-oracles/genie3' },
   }),
   model({
     id: 'gnina',
@@ -186,9 +179,6 @@ export const MODELS = [
     sharedPaths: [...ops('kabsch', 'pdb'), ...eng('step-policy'), ...DEVICE],
     conditions: { modes: ['unconditional', 'fold-conditioned + self-cond', 'sampler schedules', 'sampler trajectory'], precisions: ['fp32', 'fp16', 'int8'], shaderF16: [true, false], references: ['pytorch'] },
     oracle: { kind: 'frozen PyTorch fixtures', fixtures: `${MONO}/proteina/fixtures/{oracle_{fp32,fp16,int8},sampler}.json`, weights: `${MONO}/proteina/weights (→ /home/ruh/flame archive)`, setup: `python tools/dump_oracle.py && python tools/dump_sampler.py in ${MONO}/proteina` },
-    knownIssues: [
-      { condition: 'sampler trajectory · L64 3 steps uniform sc self-cond · shader-f16 on', precision: 'fp32', within: { relRMS: 1e-3 }, reason: 'free-running self-conditioning: one Cα distance straddles a distogram bin edge, so the binned feature flips (relRMS 2.7e-4 vs 1e-4); the teacher-forced row for the same case passes at 4e-7' },
-    ],
   }),
   model({
     id: 'proton-pottsmpnn',
@@ -201,16 +191,8 @@ export const MODELS = [
     id: 'protpardelle',
     tier: 'python-oracle',
     sharedPaths: [...ops('kabsch', 'motif-placement', 'pdb'), ...eng('conditioning', 'step-policy'), ...BENCH, ...DEVICE],
-    conditions: { modes: ['denoiser (backbone / all-atom)', 'sampler presets', 'mini-MPNN'], schedules: ['upstream', 'plugin default'], precisions: ['fp32', 'fp16', 'int8'], shaderF16: [true, false], references: ['pytorch'] },
-    oracle: { kind: 'frozen PyTorch fixtures', fixtures: `${MONO}/protpardelle/fixtures/oracle_*.{json,bin}`, weights: '$SIBLINGS/protpardelle-webgpu/weights', setup: `python tools/dump_oracle.py in ${MONO}/protpardelle` },
-    knownIssues: [
-      // web/static/vendor/protpardelle/shared/sampler.js prepareMotif masks absent motif atoms (present > 0.5)
-      // out of lossMask / crop since 60ec7e9; the frozen PyTorch oracles predate that and keep them in.
-      ...['sampling_allatom_recon_rep_s1', 'sampling_sidechain_conditional_allatom_recon_rep', 'control_cubic', 'control_stage2_translation'].map((preset) => ({
-        condition: ['sampler', preset],
-        reason: 'all-atom reconstruction guidance diverges from the upstream PyTorch oracle by design since 60ec7e9 (absent motif atoms masked out of the guidance loss); the oracle needs regenerating against a reference with the same masking',
-      })),
-    ],
+    conditions: { modes: ['denoiser (backbone / all-atom)', 'sampler presets', 'motif atoms (upstream / masked × complete / truncated motif)', 'mini-MPNN'], schedules: ['upstream', 'plugin default'], precisions: ['fp32', 'fp16', 'int8'], shaderF16: [true, false], references: ['pytorch'] },
+    oracle: { kind: 'frozen PyTorch fixtures + absent-motif-atom sampler dumps', fixtures: `${MONO}/protpardelle/fixtures/oracle_*.{json,bin} + /tmp/parity-oracles/protpardelle/{upstream-partial,masked-full,masked-partial}/ (tools/parity/oracles/dump_protpardelle_motif_atoms.py)`, weights: '$SIBLINGS/protpardelle-webgpu/weights', setup: `python tools/dump_oracle.py in ${MONO}/protpardelle; then .venv/bin/python -I <this repo>/tools/parity/oracles/dump_protpardelle_motif_atoms.py . /tmp/parity-oracles/protpardelle in $SIBLINGS/protpardelle-webgpu` },
   }),
   model({
     id: 'pulchra',
@@ -233,16 +215,24 @@ export const MODELS = [
     // The vendor directory is gitignored and recreated by tools/sync-upstream.mjs, so the pin is the trigger.
     extraPaths: ['upstream.lock.json', 'tools/sync-upstream.mjs'],
     sharedPaths: [...ops('kabsch', 'pdb'), ...eng('conditioning', 'step-policy'), ...BENCH],
-    conditions: { modes: ['unconditional', 'motif (indexed)', 'motif (unindexed)', 'binder', 'partial-diffusion', 'multi-design reuse'], stages: ['trunk', 'decoder', 'encoder', 'generate'], precisions: ['int8 (upstream packed)'], shaderF16: [true, false], subgroups: ['native (plugin path)', 'forced xor'], references: ['cpu-js'] },
+    conditions: { modes: ['unconditional', 'motif (indexed)', 'motif (unindexed)', 'binder', 'partial-diffusion', 'multi-design reuse'], stages: ['trunk', 'decoder', 'encoder', 'generate'], precisions: ['int8 (upstream packed)'], shaderF16: [true, false], subgroups: ['plugin pin (xor on NVIDIA)', 'upstream default'], references: ['cpu-js'] },
     oracle: { kind: 'vendor CPU-JS reference (cpu/rfd4p/reference.js)', fixtures: '~/.cache/localfold/model-rfd4p-int8 + template CIFs from an upstream checkout at /tmp/rfd4-proteina-webgpu/web/examples', weights: '~/.cache/localfold/model-rfd4p-int8', setup: 'upstream sokrypton/rfd4-proteina-webgpu; compare webgpu/rfd4p vs cpu/rfd4p/reference.js on the cached int8 pack' },
     knownIssues: [
-      { condition: ['partial-diffusion', 'decoder', 'coords (nm)'], reason: 'partial-diffusion decoder coords relRMS 3.1e-2 against 5e-3 in every device variant, including forced xor; not root-caused' },
-      { condition: ['partial-diffusion', 'generate', 'forced subgroup xor'], reason: 'downstream of the partial-diffusion decoder divergence above' },
       // Vendor code is synced from upstream (tools/sync-upstream.mjs) and is not patched here.
-      ...['trunk 3 recycles', 'generate 6 steps', 'multi-design reuse'].flatMap((stage) => ['shader-f16 on', 'shader-f16 off'].map((variant) => ({
-        condition: [stage, variant],
-        reason: 'native subgroupMax Cα-distance binning (webgpu/rfd4p/engine.js pairToBiasSource) picks wrong bins on NVIDIA GB10 (subgroup size 32): designs land 3–6.6 Å from the CPU reference; the forced-xor variant of the same case passes',
-      }))),
+      {
+        condition: ['partial-diffusion', 'decoder', 'sequence from decoder head', 'coords (nm)'],
+        within: { relRMS: 0.05, maxAbs: 0.1 },
+        reason: 'FP16 attention logits in the subgroup-matrix path (webgpu/rfd4p/blocks.js TokenBlocks.layer, qk GEMM cF16): decoder layer 3 logits reach |898|, where f16 resolves 0.5, and a 0.11-apart tie (840.34 vs 840.23) flips for one token. shader-f16 off passes (2.7e-4); without chromium-experimental-subgroup-matrix it is 2.4e-3',
+      },
+      {
+        condition: ['partial-diffusion', 'generate', 'shader-f16 on'],
+        within: { rmsdA: 2.5, residueTypeDiff: 1, atomMaskDiff: 11 },
+        reason: 'FP16 trajectory drift (final latents relRMS 1.8e-2, 1.8e-3 with shader-f16 off, which passes) flips one near-tied residue type (res 6: GPU logits 4.719 vs 4.670); the other 15 residues are 0.11 Å from the CPU reference',
+      },
+      ...['trunk 3 recycles', 'generate 6 steps', 'multi-design reuse'].map((stage) => ({
+        condition: [stage, 'upstream subgroup mode'],
+        reason: 'NVIDIA Vulkan compiler bug (580.159.03, GB10) in the Cα-distance binning kernel (webgpu/rfd4p/engine.js pairToBiasSource, zInitAda): the table offset derived from the 2nd..4th native subgroupMax(u32) call is computed from the 1st call\'s bin, so 3 of every 4 pair rows read row 0\'s distance-bin weights and designs land 3–6.6 Å from the CPU reference. The plugin pins the xor reduction on NVIDIA (plugins/rfd4-proteina/subgroup-mode.ts), which the two shader-f16 variants gate; this variant is upstream\'s default mode',
+      })),
     ],
   }),
   model({

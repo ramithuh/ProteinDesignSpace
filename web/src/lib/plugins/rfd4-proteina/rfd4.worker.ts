@@ -28,6 +28,7 @@ import {
   Rfd4ReleasedWeightError,
 } from './lifecycle';
 import { installRfd4QueuePacing, setRfd4TrunkStepListener } from './queue-pacing';
+import { pinRfd4SubgroupMode } from './subgroup-mode';
 import type {
   ConditionSpecArtifact,
   SequenceCandidate,
@@ -186,6 +187,8 @@ async function ensureLoaded(ctx: WorkerRunContext, needEncoder: boolean) {
       throw new Error(`No compatible WebGPU device found for RFD4-Proteina${detail}`);
     }
     const activeDev = dev;
+    // NVIDIA's compiler mispairs native subgroupMax results in the Cα-distance binning kernel (subgroup-mode.ts).
+    pinRfd4SubgroupMode(activeDev);
     gpuDevice = activeDev;
     void activeDev.lost.then(() => {
       if (gpuDevice === activeDev) {
