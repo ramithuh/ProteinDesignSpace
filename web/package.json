@@ -15,6 +15,7 @@
     "preview": "vite preview",
     "test": "svelte-kit sync && vitest run",
     "test:e2e": "node ./tests/e2e-smoke.mjs",
+    "test:parity": "node ../tools/parity/run.mjs",
     "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
     "check:deploy": "node ../tools/check-deploy.mjs",
     "selfhost": "node ../server/selfhost-server.mjs",

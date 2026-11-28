@@ -1,0 +1,21 @@
+#!/bin/sh
+# Opt-in numerical parity gate. Enable once per clone:
+#   git config core.hooksPath .githooks
+# Runs the WebGPU parity suite for the models touched by the commits being pushed (upstream..HEAD plus
+# the working tree). Pushes that touch no model code skip cleanly. Bypass once with `git push --no-verify`
+# or PARITY_SKIP=1.
+[ "${PARITY_SKIP:-0}" = "1" ] && { echo "pre-push: PARITY_SKIP=1, skipping parity."; exit 0; }
+
+root=$(git rev-parse --show-toplevel) || exit 0
+cd "$root" || exit 0
+
+if ! command -v node >/dev/null 2>&1; then
+  echo "pre-push: node not found, skipping parity."
+  exit 0
+fi
+if ! git rev-parse --verify --quiet '@{u}' >/dev/null 2>&1; then
+  echo "pre-push: no upstream configured for this branch, skipping parity (run: node tools/parity/run.mjs --since origin/main)."
+  exit 0
+fi
+
+exec node tools/parity/run.mjs --since '@{u}' </dev/null
