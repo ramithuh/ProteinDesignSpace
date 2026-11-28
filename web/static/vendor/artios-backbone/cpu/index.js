@@ -47,6 +47,7 @@ const ATOM_NAME_CHARS = 256; // 4 chars x 64 slots
 const LAYERNORM_EPS = 1e-5;
 const ATTENTION_MASK_INF = 1e9;
 const AVERAGE_EPS = 1e-4; // average_atom_to_token denominator epsilon
+const PAIR_CHUNK_ROWS = 4096; // pair rows per host chunk of the pair conditioning stack
 
 /** Architecture of the released checkpoint (`DiffusionModuleConfig` defaults). */
 export const DEFAULT_CONFIG = Object.freeze({
@@ -248,6 +249,7 @@ function createWeightStore(weights) {
  * @returns {{
  *   config: object,
  *   conditioningCache: (features: object, options?: object) => object,
+ *   completeConditioningCache: (cache: object) => object,
  *   conditioning: (options: object) => {s: Float32Array, z: Float32Array},
  *   fForward: (options: object) => Float32Array,
  *   denoise: (options: object) => Float32Array,
@@ -480,59 +482,118 @@ export function createArtiosBackboneCPU({ weights, config = {} }) {
     return out;
   }
 
-  /** `RelativePositionEncoding.forward` (AF3 Algorithm 3). */
-  function relativePositionEncoding(f) {
+  /**
+   * `RelativePositionEncoding.forward` (AF3 Algorithm 3) for the query token
+   * rows `[i0, i1)`, written to `out[(i - i0) * nToken + j, off .. off + cZ)`
+   * with row stride `ld`.
+   *
+   * The reference embeds a one-hot of `RELPOS.nFeatures` columns with a
+   * bias-free linear. At most four of those columns are set per pair, so the
+   * embedding is the sum of four weight columns; they are added in ascending
+   * column order, which is bit-identical to the dense product.
+   */
+  function relposRows(f, i0, i1, out, ld, off) {
     const { nToken } = f;
     const { rMax, sMax, nFeatures } = RELPOS;
     const nResidueBins = 2 * rMax + 2;
     const nChainBins = 2 * sMax + 2;
     const differentChainIdx = 2 * rMax + 1;
     const differentEntityIdx = 2 * sMax + 1;
+    if (2 * nResidueBins + 1 + nChainBins !== nFeatures) {
+      throw new Error('relpos feature layout does not sum to RELPOS.nFeatures');
+    }
+    const w = tensor('diffusion_conditioning.relpos.embed_relpos_features.weight', [cZ, nFeatures]);
+    const entityCol = 2 * nResidueBins;
 
-    const features = new Float32Array(nToken * nToken * nFeatures);
-    for (let i = 0; i < nToken; i += 1) {
+    for (let i = i0; i < i1; i += 1) {
       for (let j = 0; j < nToken; j += 1) {
         const sameChain = f.asym_id[i] === f.asym_id[j];
         const sameResidue = f.residue_index[i] === f.residue_index[j];
         const sameEntity = f.entity_id[i] === f.entity_id[j];
-        const base = (i * nToken + j) * nFeatures;
 
         const dResidue = sameChain
           ? clamp(f.residue_index[i] - f.residue_index[j] + rMax, 0, 2 * rMax)
           : differentChainIdx;
-        features[base + dResidue] = 1;
-
         const dToken = sameChain && sameResidue
           ? clamp(f.token_index[i] - f.token_index[j] + rMax, 0, 2 * rMax)
           : differentChainIdx;
-        features[base + nResidueBins + dToken] = 1;
-
-        features[base + 2 * nResidueBins] = sameEntity ? 1 : 0;
-
         const dChain = sameEntity
           ? clamp(f.sym_id[i] - f.sym_id[j] + sMax, 0, 2 * sMax)
           : differentEntityIdx;
-        features[base + 2 * nResidueBins + 1 + dChain] = 1;
+
+        const tokenCol = nResidueBins + dToken;
+        const chainCol = entityCol + 1 + dChain;
+        const base = ((i - i0) * nToken + j) * ld + off;
+        for (let c = 0; c < cZ; c += 1) {
+          const wo = c * nFeatures;
+          let acc = 0;
+          acc += w[wo + dResidue];
+          acc += w[wo + tokenCol];
+          if (sameEntity) acc += w[wo + entityCol];
+          acc += w[wo + chainCol];
+          out[base + c] = acc;
+        }
       }
     }
-    if (2 * nResidueBins + 1 + nChainBins !== nFeatures) {
-      throw new Error('relpos feature layout does not sum to RELPOS.nFeatures');
+    return out;
+  }
+
+  function relativePositionEncoding(f) {
+    return relposRows(f, 0, f.nToken, new Float32Array(f.nToken * f.nToken * cZ), cZ, 0);
+  }
+
+  /**
+   * Pair stack of `compute_cache` on the concat rows of a `pairInputs` block:
+   * LN -> Linear -> + transition. Runs in bounded row chunks, so the
+   * `[n_token^2, 2 c_z]` concat is never materialised.
+   */
+  function pairConditioning(pairInputs) {
+    const { nToken } = pairInputs;
+    const z = new Float32Array(nToken * nToken * cZ);
+    const tokPerChunk = Math.max(1, Math.floor(PAIR_CHUNK_ROWS / nToken));
+    const concat = new Float32Array(tokPerChunk * nToken * 2 * cZ);
+    const normed = new Float32Array(concat.length);
+    const lnW = tensor('diffusion_conditioning.layernorm_z.weight', [2 * cZ]);
+    const lnB = tensor('diffusion_conditioning.layernorm_z.bias', [2 * cZ]);
+    const linW = tensor('diffusion_conditioning.linear_no_bias_z.weight', [cZ, 2 * cZ]);
+    for (let i0 = 0; i0 < nToken; i0 += tokPerChunk) {
+      const i1 = Math.min(nToken, i0 + tokPerChunk);
+      const rows = (i1 - i0) * nToken;
+      pairInputs.concatRows(i0, i1, concat);
+      layerNorm(concat, rows, 2 * cZ, lnW, lnB, LAYERNORM_EPS, normed);
+      const zChunk = z.subarray(i0 * nToken * cZ, i1 * nToken * cZ);
+      linear(normed, rows, 2 * cZ, linW, cZ, null, zChunk);
+      const zTransition = transition('diffusion_conditioning.transition_z', zChunk, rows, cZ);
+      for (let i = 0; i < zChunk.length; i += 1) zChunk[i] += zTransition[i];
     }
-    return linear(
-      features,
-      nToken * nToken,
-      nFeatures,
-      tensor('diffusion_conditioning.relpos.embed_relpos_features.weight', [cZ, nFeatures]),
-      cZ,
-    );
+    return z;
+  }
+
+  /**
+   * Finish a `conditioningCache(features, { deferPair: true })` result on the
+   * host: fills in `cache.z` (once) and returns the cache.
+   */
+  function completeConditioningCache(cache) {
+    if (!cache.z) {
+      if (!cache.pairInputs) throw new Error('conditioning cache has neither z nor pairInputs');
+      cache.z = pairConditioning(cache.pairInputs);
+    }
+    return cache;
   }
 
   /**
    * `DiffusionConditioning.compute_cache`: everything that does not depend on
    * the timestep or the noisy coordinates, so it can be reused across all
    * sampling steps and all samples.
+   *
+   * `deferPair: true` skips the pair stack, by far the most expensive part
+   * (`n_token^2` rows through a 256 -> 128 linear and a transition), and
+   * returns `z: null` plus `pairInputs` instead. The WebGPU engine's
+   * `prepareConditioning()` runs that stack on the GPU from `pairInputs`;
+   * `completeConditioningCache()` (or any CPU forward given the cache) runs
+   * it on the host with identical results to the eager path.
    */
-  function conditioningCache(features, { capture = null, motifAugmentation = null } = {}) {
+  function conditioningCache(features, { capture = null, motifAugmentation = null, deferPair = false } = {}) {
     const f = prepareFeatures(features);
     const { nToken } = f;
 
@@ -552,29 +613,26 @@ export function createArtiosBackboneCPU({ weights, config = {} }) {
       CONDITIONING_BINS.rasa.nBins,
       'diffusion_conditioning.embed_rasa.weight',
     );
-    const relpos = relativePositionEncoding(f);
-
     // Pair: concat([z_atom + z_motif, relpos]) -> LN -> Linear -> + transition
-    const nPair = nToken * nToken;
-    const concat = new Float32Array(nPair * 2 * cZ);
-    for (let p = 0; p < nPair; p += 1) {
-      for (let c = 0; c < cZ; c += 1) {
-        concat[p * 2 * cZ + c] = atom.z[p * cZ + c] + motif.z[p * cZ + c];
-        concat[p * 2 * cZ + cZ + c] = relpos[p * cZ + c];
-      }
-    }
-    const normed = layerNorm(
-      concat, nPair, 2 * cZ,
-      tensor('diffusion_conditioning.layernorm_z.weight', [2 * cZ]),
-      tensor('diffusion_conditioning.layernorm_z.bias', [2 * cZ]),
-    );
-    const z = linear(
-      normed, nPair, 2 * cZ,
-      tensor('diffusion_conditioning.linear_no_bias_z.weight', [cZ, 2 * cZ]),
+    const atomZ = atom.z;
+    const motifZ = motif.z;
+    const pairInputs = {
+      nToken,
       cZ,
-    );
-    const zTransition = transition('diffusion_conditioning.transition_z', z, nPair, cZ);
-    for (let i = 0; i < z.length; i += 1) z[i] += zTransition[i];
+      /** Rows `[i0, i1)` of the `[n_token, n_token, 2 c_z]` concat. */
+      concatRows(i0, i1, out) {
+        const src = i0 * nToken * cZ;
+        const rows = (i1 - i0) * nToken;
+        for (let p = 0; p < rows; p += 1) {
+          for (let c = 0; c < cZ; c += 1) {
+            out[p * 2 * cZ + c] = atomZ[src + p * cZ + c] + motifZ[src + p * cZ + c];
+          }
+        }
+        relposRows(f, i0, i1, out, 2 * cZ, cZ);
+        return out;
+      },
+    };
+    const z = deferPair && !capture ? null : pairConditioning(pairInputs);
 
     // Single: atom + motif + depth + rasa + entity types
     const sBase = new Float32Array(nToken * cS);
@@ -605,11 +663,11 @@ export function createArtiosBackboneCPU({ weights, config = {} }) {
     if (capture) {
       capture.s_motif_depth = depth;
       capture.s_rasa = rasa;
-      capture.relpos = relpos;
+      capture.relpos = relativePositionEncoding(f);
       capture.s_base = sBase;
       capture.z_cache = z;
     }
-    return { sBase, z, nToken, features: f };
+    return z ? { sBase, z, nToken, features: f } : { sBase, z, pairInputs, nToken, features: f };
   }
 
   /**
@@ -617,7 +675,7 @@ export function createArtiosBackboneCPU({ weights, config = {} }) {
    * cached single conditioning and run the two transitions.
    */
   function conditioning({ features, noiseLevel, cache = null, capture = null, motifAugmentation = null }) {
-    const resolved = cache ?? conditioningCache(features, { capture, motifAugmentation });
+    const resolved = completeConditioningCache(cache ?? conditioningCache(features, { capture, motifAugmentation }));
     const { sBase, z } = resolved;
     const nToken = resolved.nToken;
 
@@ -1032,6 +1090,7 @@ export function createArtiosBackboneCPU({ weights, config = {} }) {
   return {
     config: { ...cfg, headDim },
     conditioningCache,
+    completeConditioningCache,
     conditioning,
     fForward,
     denoise,

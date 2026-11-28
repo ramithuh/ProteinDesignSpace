@@ -45,7 +45,7 @@ import {
 declare const self: DedicatedWorkerGlobalScope;
 
 const DEFAULT_BASE_URL = 'https://huggingface.co/ramithuh/artios-webgpu/resolve/main/backbone';
-const VENDOR_VERSION = 3;
+const VENDOR_VERSION = 4;
 /* eslint-disable @typescript-eslint/no-explicit-any */
 type AnyModule = any;
 
@@ -70,7 +70,7 @@ interface GpuEngine {
 }
 
 interface CpuModel {
-  conditioningCache(features: unknown, options?: { motifAugmentation?: unknown }): unknown;
+  conditioningCache(features: unknown, options?: { motifAugmentation?: unknown; deferPair?: boolean }): unknown;
   denoise(options: {
     features: unknown;
     rNoisy: Float32Array;
@@ -350,8 +350,11 @@ createWorkerHarness({
       config: weights.config,
     }) as CpuModel;
     // Timestep- and sample-independent, so it is computed once and shared by every design.
+    // With WebGPU the pair stack (n_token^2 rows, seconds of JS matmuls) is deferred to the engine's
+    // prepareConditioning(); the CPU denoiser completes a deferred cache itself on first use.
     const cache = cpuModel.conditioningCache(features, {
       motifAugmentation: { rng: shared.createRng(options.seed) },
+      deferPair: webGpuAvailable(),
     });
 
     // --- denoiser (WebGPU, falling back to CPU) -----------------------------

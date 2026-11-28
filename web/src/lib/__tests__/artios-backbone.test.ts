@@ -1495,6 +1495,27 @@ describe('artios-backbone end-to-end CPU EDM sampling (tiny config, synthetic we
     expect(artifact.provenance?.degradedFallback).toBe('cpu-js');
   });
 
+  it('defers the pair stack for the WebGPU engine and completes it identically on the CPU fallback', () => {
+    const { result } = featuresFor(buildUnconditionalPlan(14));
+    const features = cpu.prepareFeatures(result.features);
+    const model = cpu.createArtiosBackboneCPU({ weights, config: TINY_CONFIG });
+    const eager = model.conditioningCache(features, { motifAugmentation: { rng: shared.createRng(7) } });
+    const deferred = model.conditioningCache(features, {
+      motifAugmentation: { rng: shared.createRng(7) },
+      deferPair: true,
+    });
+    expect(deferred.z).toBeNull();
+    expect(deferred.pairInputs.nToken).toBe(features.nToken);
+    expect(Array.from(deferred.sBase)).toEqual(Array.from(eager.sBase));
+
+    const rNoisy = Float32Array.from({ length: features.nAtom * 3 }, (_, i) => Math.sin(i) * 9);
+    const fromEager = model.denoise({ features, rNoisy, noiseLevel: 4, cache: eager });
+    // The CPU denoiser fills in z on first use, bit-identically to the eager cache.
+    const fromDeferred = model.denoise({ features, rNoisy, noiseLevel: 4, cache: deferred });
+    expect(Array.from(deferred.z)).toEqual(Array.from(eager.z));
+    expect(Array.from(fromDeferred)).toEqual(Array.from(fromEager));
+  });
+
   it('feeds back Kabsch-aligned self-conditioning after the first step', async () => {
     const plan = buildUnconditionalPlan(12);
     const withSelfCond = run(plan, { selfConditioning: true });

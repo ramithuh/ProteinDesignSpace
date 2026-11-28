@@ -48,9 +48,12 @@ const u32Fields = (names) => names.map((n) => [n, 'u32']);
 //   * act 'sigmoid' on columns [sigFrom, sigTo), or 'swiglu': weight rows are
 //     interleaved (a0, b0, a1, b1, ...) so output col p = silu(y[2p]) * y[2p+1]
 //   * * gate[r, goff + c]                   (AdaLN-Zero gated residual)
+//     gate 'mod' reads gate[r % gMod, ...]: one gate row set shared by samples
 //   * + out[r, c] ('inplace') or + res[(r % resMod), roff + c] ('buffer')
 //   * * rowScale[r]                         (token mask)
 //   * store row-major, or transposed out[c * ldo + ooff + r]
+// xMod reads input row (r % xMod), broadcasting an [xMod, K] input over the
+// M output rows (conditioning shared by every sample of a batch).
 // ---------------------------------------------------------------------------
 export function matmulKernel({
   wfmt = 'f32',
@@ -60,15 +63,17 @@ export function matmulKernel({
   residual = 'none',
   rowScale = false,
   transposeOut = false,
+  xMod = false,
 } = {}) {
   if (!['f32', 'f16', 'i8'].includes(wfmt)) throw new Error(`matmul: bad wfmt ${wfmt}`);
   if (!['none', 'sigmoid', 'swiglu'].includes(act)) throw new Error(`matmul: bad act ${act}`);
   if (!['none', 'inplace', 'buffer'].includes(residual)) throw new Error(`matmul: bad residual ${residual}`);
   if (transposeOut && residual === 'inplace') throw new Error('matmul: transposed in-place residual unsupported');
-  const key = `matmul:${wfmt}:${bias ? 'b' : ''}:${act}:${gate ? 'g' : ''}:${residual}:${rowScale ? 'rs' : ''}:${transposeOut ? 't' : ''}`;
+  const gateMod = gate === 'mod';
+  const key = `matmul:${wfmt}:${bias ? 'b' : ''}:${act}:${gate ? (gateMod ? 'gm' : 'g') : ''}:${residual}:${rowScale ? 'rs' : ''}:${transposeOut ? 't' : ''}${xMod ? ':xm' : ''}`;
   const fields = u32Fields([
     'M', 'N', 'K', 'ldx', 'xoff', 'ldw', 'wrow', 'ldo', 'ooff',
-    'ldg', 'goff', 'ldr', 'roff', 'resMod', 'sigFrom', 'sigTo', 'scaleOff', 'biasOff',
+    'ldg', 'goff', 'ldr', 'roff', 'resMod', 'sigFrom', 'sigTo', 'scaleOff', 'biasOff', 'xMod', 'gMod',
   ]);
   const useAux = bias || wfmt === 'i8';
   const bindings = [
@@ -118,7 +123,7 @@ fn loadW(n: u32, k: u32) -> vec4<f32> {
   if (act === 'sigmoid') pre.push('if (n >= P.sigFrom && n < P.sigTo) { v = 1.0 / (1.0 + exp(-v)); }');
 
   const post = [];
-  if (gate) post.push('v = v * G[r * P.ldg + P.goff + c];');
+  if (gate) post.push(`v = v * G[${gateMod ? '(r % P.gMod)' : 'r'} * P.ldg + P.goff + c];`);
   if (residual === 'inplace') post.push('v = v + OUT[r * P.ldo + P.ooff + c];');
   if (residual === 'buffer') post.push('v = v + RES[(r % P.resMod) * P.ldr + P.roff + c];');
   if (rowScale) post.push('v = v * RS[r];');
@@ -179,7 +184,7 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>,
     for (var u = 0u; u < 4u; u++) {
       let gk = k0 + lk + u;
       var xv = 0.0;
-      if (gr < P.M && gk < P.K) { xv = X[gr * P.ldx + P.xoff + gk]; }
+      if (gr < P.M && gk < P.K) { xv = X[${xMod ? '(gr % P.xMod)' : 'gr'} * P.ldx + P.xoff + gk]; }
       As[(lk + u) * 64u + lr] = xv;
     }
     let wv = loadW(bn0 + lr, k0 + lk);
@@ -213,15 +218,16 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>,
 // LayerNorm over the last dim (biased variance, eps = 1e-5), one workgroup
 // per row. mode 'ln'   : y = LN(x * rowScale[r]) * gamma + beta
 //            'adaln': y = shift[r, soff + c] + scale[r, coff + c] * LN(x)
+//                     (rowMod: shift / scale rows are r % rowMod)
 // The 'adaln' form covers both AdaLN-Zero modulation (DiT blocks, scale/shift
 // precomputed by the fused modulation matmul) and AdaptiveLayerNorm
 // (scale = sigmoid(linear_s(s)), shift = linear_nobias_s(s)).
 // ---------------------------------------------------------------------------
-export function layerNormKernel({ mode = 'ln', affine = true, bias = false, rowScale = false } = {}) {
+export function layerNormKernel({ mode = 'ln', affine = true, bias = false, rowScale = false, rowMod = false } = {}) {
   if (mode !== 'ln' && mode !== 'adaln') throw new Error(`layerNorm: bad mode ${mode}`);
-  const key = `layernorm:${mode}:${affine ? 'a' : ''}:${bias ? 'b' : ''}:${rowScale ? 'rs' : ''}`;
+  const key = `layernorm:${mode}:${affine ? 'a' : ''}:${bias ? 'b' : ''}:${rowScale ? 'rs' : ''}${rowMod ? ':m' : ''}`;
   const fields = [
-    ...u32Fields(['M', 'D', 'ldx', 'ldo', 'ooff', 'lds', 'soff', 'ldc', 'coff', 'gridX']),
+    ...u32Fields(['M', 'D', 'ldx', 'ldo', 'ooff', 'lds', 'soff', 'ldc', 'coff', 'gridX', 'rowMod']),
     ['eps', 'f32'],
   ];
   const isLn = mode === 'ln';
@@ -237,7 +243,8 @@ export function layerNormKernel({ mode = 'ln', affine = true, bias = false, rowS
   let finish = 'var y = (x - mean) * rstd;';
   if (isLn && affine) finish += ' y = y * GAMMA[c];';
   if (isLn && bias) finish += ' y = y + BETA[c];';
-  if (!isLn) finish += ' y = SHIFT[r * P.lds + P.soff + c] + SCALE[r * P.ldc + P.coff + c] * y;';
+  const mr = rowMod ? '(r % P.rowMod)' : 'r';
+  if (!isLn) finish += ` y = SHIFT[${mr} * P.lds + P.soff + c] + SCALE[${mr} * P.ldc + P.coff + c] * y;`;
   const body = `
 const WG = ${LN_WG}u;
 var<workgroup> red: array<f32, WG>;

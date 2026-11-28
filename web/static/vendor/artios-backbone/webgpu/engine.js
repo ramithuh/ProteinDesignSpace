@@ -15,7 +15,10 @@
 //
 // Timestep-independent work (pair bias of every block from z, atom
 // reference-feature embedding, CSR atom->token tables) is computed once per
-// conditioning and reused across steps. Per-shape plans (scratch buffers,
+// conditioning and reused across steps. When the caller hands over the
+// deferred pair inputs of backbone/cpu conditioningCache({ deferPair: true })
+// instead of z, the pair conditioning stack (layernorm_z -> linear_no_bias_z
+// -> transition_z) runs here as well, in the same row chunks as the pair bias. Per-shape plans (scratch buffers,
 // uniforms, bind groups) are built once and replayed; each step only writes
 // x_noisy / t_hat scalars and submits the recorded dispatch list in paced
 // chunks.
@@ -32,8 +35,8 @@ import {
   matmulKernel,
   MATMUL_TILE,
   scatterMeanKernel,
-} from './shaders.js?v=3';
-import { linearFormat, packLinearF16, quantizeLinearInt8, roundUp } from './packing.js?v=3';
+} from './shaders.js?v=4';
+import { linearFormat, packLinearF16, quantizeLinearInt8, roundUp } from './packing.js?v=4';
 
 const BU = globalThis.GPUBufferUsage ?? {
   MAP_READ: 0x1, COPY_SRC: 0x4, COPY_DST: 0x8, UNIFORM: 0x40, STORAGE: 0x80,
@@ -132,7 +135,7 @@ export class GpuRuntime {
     this.scopes = new Set();
     this.submitBudgetFlops = opts.submitBudgetFlops ?? 16e9;
     this.maxDispatchesPerSubmit = opts.maxDispatchesPerSubmit ?? 64;
-    this.maxInFlight = Math.max(1, opts.maxInFlight ?? 2);
+    this.maxQueuedSubmits = Math.max(1, opts.maxQueuedSubmits ?? opts.maxInFlight ?? 32);
     this.counters = { submits: 0, dispatches: 0 };
   }
 
@@ -198,19 +201,22 @@ export class GpuRuntime {
 
   /**
    * Encode and submit `ops`, splitting into command buffers of at most
-   * submitBudgetFlops / maxDispatchesPerSubmit and keeping at most
-   * maxInFlight submissions queued, so no single submit can run long enough
-   * to trip a GPU watchdog (TDR) and the CPU never races far ahead.
+   * submitBudgetFlops / maxDispatchesPerSubmit so no single submit can run
+   * long enough to trip a GPU watchdog (TDR). Submits are not fenced one by
+   * one: the caller's readback (mapAsync) or onSubmittedWorkDone() is the
+   * synchronisation point. The CPU only waits for the queue to drain when
+   * more than maxQueuedSubmits command buffers have been queued since the
+   * last wait, which bounds how far it can race ahead on very large batches.
    */
   async run(ops, { readbacks = [] } = {}) {
     const dev = this.device;
     const queue = dev.queue;
-    const inflight = [];
+    let queued = 0;
     let enc = null;
     let pass = null;
     let cost = 0;
     let count = 0;
-    const flush = async (last) => {
+    const flush = (last) => {
       if (!enc) enc = dev.createCommandEncoder();
       if (pass) pass.end();
       if (last) for (const rb of readbacks) enc.copyBufferToBuffer(rb.src, 0, rb.dst, 0, rb.bytes);
@@ -220,8 +226,7 @@ export class GpuRuntime {
       pass = null;
       cost = 0;
       count = 0;
-      inflight.push(queue.onSubmittedWorkDone());
-      if (inflight.length >= this.maxInFlight) await inflight.shift();
+      queued++;
     };
     for (const op of ops) {
       if (!enc) {
@@ -234,10 +239,15 @@ export class GpuRuntime {
       this.counters.dispatches++;
       cost += op.cost;
       count++;
-      if (cost >= this.submitBudgetFlops || count >= this.maxDispatchesPerSubmit) await flush(false);
+      if (cost >= this.submitBudgetFlops || count >= this.maxDispatchesPerSubmit) {
+        flush(false);
+        if (queued >= this.maxQueuedSubmits) {
+          await queue.onSubmittedWorkDone();
+          queued = 0;
+        }
+      }
     }
-    if (enc || readbacks.length) await flush(true);
-    await Promise.all(inflight);
+    if (enc || readbacks.length) flush(true);
   }
 
   async read(buffer, nFloats, offsetFloats = 0) {
@@ -334,25 +344,26 @@ export function prepareLinear(rt, scope, { W, N, K, bias = null, precision = 'fp
 
 /**
  * Y = X . W^T over weight rows [wrow, wrow + n).
- * gate: { buf, ld, off }; residual: 'inplace' | { buf, ld, off, mod };
- * rowScale: GPUBuffer [M].
+ * gate: { buf, ld, off, mod }; residual: 'inplace' | { buf, ld, off, mod };
+ * rowScale: GPUBuffer [M]; xMod: input has xMod rows, read as r % xMod.
  */
 export function matmulOp(rt, scope, {
   lin, x, M, ldx, xoff = 0, out, ldo, ooff = 0, wrow = 0, n,
-  act = 'none', sigFrom = 0, sigTo, gate = null, residual = null, rowScale = null, transposeOut = false,
+  act = 'none', sigFrom = 0, sigTo, gate = null, residual = null, rowScale = null, transposeOut = false, xMod = 0,
 }) {
   const N = n ?? lin.N - wrow;
   const fusedAct = lin.swiglu ? 'swiglu' : act;
   const outCols = fusedAct === 'swiglu' ? N / 2 : N;
   const resMode = residual === 'inplace' ? 'inplace' : residual ? 'buffer' : 'none';
   const k = matmulKernel({
-    wfmt: lin.fmt, bias: lin.hasBias, act: fusedAct, gate: !!gate, residual: resMode, rowScale: !!rowScale, transposeOut,
+    wfmt: lin.fmt, bias: lin.hasBias, act: fusedAct, gate: gate ? (gate.mod ? 'mod' : true) : false, residual: resMode,
+    rowScale: !!rowScale, transposeOut, xMod: !!xMod,
   });
   const params = {
     M, N, K: lin.K, ldx: ldx ?? lin.K, xoff, ldw: lin.ldw, wrow, ldo: ldo ?? outCols, ooff,
     ldg: gate?.ld ?? 0, goff: gate?.off ?? 0,
     ldr: residual?.ld ?? 0, roff: residual?.off ?? 0, resMod: residual?.mod ?? M,
-    sigFrom, sigTo: sigTo ?? N, scaleOff: lin.scaleOff, biasOff: lin.biasOff,
+    sigFrom, sigTo: sigTo ?? N, scaleOff: lin.scaleOff, biasOff: lin.biasOff, xMod, gMod: gate?.mod ?? 0,
   };
   const buffers = { X: x, W: lin.w, AUX: lin.aux, OUT: out, G: gate?.buf, RES: residual?.buf, RS: rowScale };
   const wg = [Math.ceil(N / MATMUL_TILE), Math.ceil(M / MATMUL_TILE), 1];
@@ -371,12 +382,15 @@ export function layerNormOp(rt, scope, { x, out, M, D, ldx = D, ldo = D, ooff = 
   return rt.op(scope, k, params, { X: x, GAMMA: gamma, BETA: beta, RS: rowScale, OUT: out }, workgroups, 8 * M * D, label);
 }
 
-/** out = shift + scale * LN(x)   (AdaLN-Zero modulation / AdaptiveLayerNorm) */
-export function adaLNOp(rt, scope, { x, out, M, D, ldx = D, ldo = D, ooff = 0, shift, scale, eps = 1e-5, label = 'adaln' }) {
-  const k = layerNormKernel({ mode: 'adaln' });
+/**
+ * out = shift + scale * LN(x)   (AdaLN-Zero modulation / AdaptiveLayerNorm).
+ * rowMod: shift / scale hold rowMod rows shared by every sample (r % rowMod).
+ */
+export function adaLNOp(rt, scope, { x, out, M, D, ldx = D, ldo = D, ooff = 0, shift, scale, rowMod = 0, eps = 1e-5, label = 'adaln' }) {
+  const k = layerNormKernel({ mode: 'adaln', rowMod: !!rowMod });
   const { gridX, workgroups } = rowGrid(M);
   const params = {
-    M, D, ldx, ldo, ooff, gridX, eps,
+    M, D, ldx, ldo, ooff, gridX, eps, rowMod,
     lds: shift.ld ?? D, soff: shift.off ?? 0, ldc: scale.ld ?? D, coff: scale.off ?? 0,
   };
   return rt.op(scope, k, params, { X: x, SHIFT: shift.buf, SCALE: scale.buf, OUT: out }, workgroups, 10 * M * D, label);
@@ -628,18 +642,21 @@ function prepareDitBlock(rt, scope, get, prefix, C, precision) {
  * Record one AdaLN-Zero transformer block (DiTBlock / LocalAttnTransformerBlock):
  *   a += gate_attn * Attn(shift_attn + scale_attn * LN(a))
  *   a += gate_mlp  * MLP(shift_mlp + scale_mlp * LN(a))
+ * condRows < M: the conditioning (and so the modulation) has condRows rows
+ * shared by every sample; row r of `a` uses modulation row r % condRows.
  */
-function recordAdaLNBlock(rt, scope, ops, { blk, mod, cond, condLd, M, C, a, x, qkvg, attnO, hid, attention }) {
-  ops.push(matmulOp(rt, scope, { lin: mod, x: cond, ldx: condLd, M, out: x.mod, act: 'sigmoid', sigFrom: 0, sigTo: 4 * C }));
+function recordAdaLNBlock(rt, scope, ops, { blk, mod, cond, condLd, M, condRows = M, C, a, x, qkvg, attnO, hid, attention }) {
+  const rowMod = condRows < M ? condRows : 0;
+  ops.push(matmulOp(rt, scope, { lin: mod, x: cond, ldx: condLd, M: condRows, out: x.mod, act: 'sigmoid', sigFrom: 0, sigTo: 4 * C }));
   const m = x.mod;
   const ld = 6 * C;
-  ops.push(adaLNOp(rt, scope, { x: a, out: x.buf, M, D: C, scale: { buf: m, ld, off: 0 }, shift: { buf: m, ld, off: 4 * C } }));
+  ops.push(adaLNOp(rt, scope, { x: a, out: x.buf, M, D: C, rowMod, scale: { buf: m, ld, off: 0 }, shift: { buf: m, ld, off: 4 * C } }));
   ops.push(matmulOp(rt, scope, { lin: blk.qkvg, x: x.buf, M, out: qkvg, act: 'sigmoid', sigFrom: 3 * C, sigTo: 4 * C }));
   ops.push(attention());
-  ops.push(matmulOp(rt, scope, { lin: blk.out, x: attnO, M, out: a, gate: { buf: m, ld, off: C }, residual: 'inplace' }));
-  ops.push(adaLNOp(rt, scope, { x: a, out: x.buf, M, D: C, scale: { buf: m, ld, off: 2 * C }, shift: { buf: m, ld, off: 5 * C } }));
+  ops.push(matmulOp(rt, scope, { lin: blk.out, x: attnO, M, out: a, gate: { buf: m, ld, off: C, mod: rowMod }, residual: 'inplace' }));
+  ops.push(adaLNOp(rt, scope, { x: a, out: x.buf, M, D: C, rowMod, scale: { buf: m, ld, off: 2 * C }, shift: { buf: m, ld, off: 5 * C } }));
   ops.push(matmulOp(rt, scope, { lin: blk.mlp1, x: x.buf, M, out: hid }));
-  ops.push(matmulOp(rt, scope, { lin: blk.mlp2, x: hid, M, out: a, gate: { buf: m, ld, off: 3 * C }, residual: 'inplace' }));
+  ops.push(matmulOp(rt, scope, { lin: blk.mlp2, x: hid, M, out: a, gate: { buf: m, ld, off: 3 * C, mod: rowMod }, residual: 'inplace' }));
 }
 
 // ---------------------------------------------------------------------------
@@ -703,7 +720,10 @@ export function atomTokenTables(atomToTokenIdx, atomMask, nTok) {
 let nextId = 1;
 
 class ArtiosBackboneGpu {
-  constructor({ device, weights, config, precision = 'fp32', pacing = {}, maxCachedConditions = 2, condChunkBytes = 64 << 20, ownsDevice = false }) {
+  constructor({
+    device, weights, config, precision = 'fp32', pacing = {}, maxCachedConditions = 2, condChunkBytes = 64 << 20,
+    shareConditioning = true, ownsDevice = false,
+  }) {
     this.cfg = normalizeConfig(config);
     this.precision = precision;
     this.device = device;
@@ -711,11 +731,13 @@ class ArtiosBackboneGpu {
     this.rt = new GpuRuntime(device, pacing);
     this.maxCachedConditions = maxCachedConditions;
     this.condChunkBytes = condChunkBytes;
+    this.shareConditioning = shareConditioning;
     this.conds = [];
     this.condByFeatures = new WeakMap();
     this.plans = new Map();
     this.scratch = new Map();
     this.lastScratch = null;
+    this.lastShared = false;
     this.chain = Promise.resolve();
     this.destroyed = false;
     this.lastStepMs = null;
@@ -747,6 +769,18 @@ class ArtiosBackboneGpu {
     W.lnS = prepareLayerNorm(scope, get, 'layernorm_s', cS);
     W.linS = lin('linear_no_bias_s.weight', C, cS);
     W.condLn = prepareLayerNorm(scope, get, `${dt}condition_layernorm`, cS);
+    // Pair conditioning stack of DiffusionConditioning.compute_cache, used by
+    // prepareConditioning() for deferred pair inputs. It runs once per
+    // conditioning, so it stays FP32 whatever `precision` is and reproduces
+    // the host-side conditioningCache() z.
+    const pairW = get(`${dc}linear_no_bias_z.weight`, cZ * 2 * cZ, { optional: true });
+    if (pairW && get(`${dc}transition_z.swiglu.linear.weight`, 4 * cZ * cZ, { optional: true })) {
+      W.pair = {
+        ln: prepareLayerNorm(scope, get, `${dc}layernorm_z`, 2 * cZ),
+        lin: prepareLinear(rt, scope, { W: pairW, N: cZ, K: 2 * cZ, precision: 'fp32', label: `${dc}linear_no_bias_z` }),
+        tr: prepareTransition(scope, rt, get, `${dc}transition_z`, cZ, 'fp32'),
+      };
+    }
     W.zLn = prepareLayerNorm(scope, get, `${dt}z_layernorm`, cZ);
     W.zProj = lin(`${dt}z_proj.weight`, nh * nb, cZ);
     W.blocks = [];
@@ -779,25 +813,33 @@ class ArtiosBackboneGpu {
     return run;
   }
 
-  prepareConditioning(features) {
-    return this._serial(() => this._prepareConditioning(features));
+  prepareConditioning(features, options) {
+    return this._serial(() => this._prepareConditioning(features, options));
   }
 
-  async _prepareConditioning(features) {
+  async _prepareConditioning(features, { captureZ = false } = {}) {
     const { cS, cZ, cAtom: cA, numBlocks: nb, numHeads: nh } = this.cfg;
     const rt = this.rt;
     if (!features) throw new Error('condFeatures are required');
-    // A backbone/cpu conditioningCache() result: { sBase, z, features }.
+    // A backbone/cpu conditioningCache() result: { sBase, z, features }, or
+    // its deferred form { sBase, z: null, pairInputs, features }.
     const f = features.features ? { ...features.features, ...features } : features;
     const sBaseRaw = pick(f, 'sBase', 's_base');
     const zRaw = pick(f, 'z');
+    const pairInputs = zRaw ? null : pick(f, 'pairInputs', 'pair_inputs');
     const idxRaw = pick(f, 'atomToTokenIdx', 'atom_to_token_idx');
-    if (!sBaseRaw || !zRaw || !idxRaw) throw new Error('condFeatures needs sBase, z and atomToTokenIdx');
+    if (!sBaseRaw || (!zRaw && !pairInputs) || !idxRaw) throw new Error('condFeatures needs sBase, z (or pairInputs) and atomToTokenIdx');
     const sBase = toF32(sBaseRaw);
-    const z = toF32(zRaw);
+    const z = zRaw ? toF32(zRaw) : null;
     const N = sBase.length / cS;
     if (!Number.isInteger(N) || N < 1) throw new Error(`sBase must be [n_token, ${cS}]`);
-    if (z.length !== N * N * cZ) throw new Error(`z must be [${N}, ${N}, ${cZ}]`);
+    if (z && z.length !== N * N * cZ) throw new Error(`z must be [${N}, ${N}, ${cZ}]`);
+    if (!z) {
+      if (typeof pairInputs.concatRows !== 'function' || pairInputs.nToken !== N || pairInputs.cZ !== cZ) {
+        throw new Error(`pairInputs must be a conditioningCache({ deferPair: true }) pair block for [${N}, ${N}, ${cZ}]`);
+      }
+      if (!this.W.pair) throw new Error('pair conditioning weights (layernorm_z, linear_no_bias_z, transition_z) not loaded');
+    }
     const A = idxRaw.length;
     const tokenMask = Float32Array.from(pick(f, 'tokenMask', 'token_mask') ?? new Float32Array(N).fill(1), Number);
     const atomMask = pick(f, 'atomMask', 'atom_mask') ?? new Float32Array(A).fill(1);
@@ -825,26 +867,50 @@ class ArtiosBackboneGpu {
       await rt.run([matmulOp(rt, tmp, { lin: W.linF, x: refBuf, M: A, out: cond.atomFeat })]);
       // Pair bias for every block: z * pair_mask -> z_layernorm -> z_proj,
       // stored transposed as [heads, N, N] per block. Chunked by query token
-      // rows so huge N never needs one giant binding.
+      // rows so huge N never needs one giant binding. With deferred pair
+      // inputs, z itself is produced per chunk first:
+      //   concat([z_atom + z_motif, relpos]) -> layernorm_z -> linear_no_bias_z
+      //   z += transition_z(z)
+      // whose widest binding is the [rows, 2 c_z] concat / SwiGLU hidden.
       const maxBytes = Math.min(this.condChunkBytes, this.device.limits.maxStorageBufferBindingSize);
-      const tokPerChunk = Math.max(1, Math.min(N, Math.floor(maxBytes / (N * cZ * 4))));
+      const widest = z ? cZ : 2 * cZ;
+      const tokPerChunk = Math.max(1, Math.min(N, Math.floor(maxBytes / (N * widest * 4))));
       const zc = tmp.empty(tokPerChunk * N * cZ, 'zChunk');
       const zl = tmp.empty(tokPerChunk * N * cZ, 'zLn');
       const pm = tmp.empty(tokPerChunk * N, 'pairMask');
+      const cc = z ? null : tmp.empty(tokPerChunk * N * 2 * cZ, 'zConcat');
+      const cn = z ? null : tmp.empty(tokPerChunk * N * 2 * cZ, 'zConcatLn');
+      const concatHost = z ? null : new Float32Array(tokPerChunk * N * 2 * cZ);
+      if (captureZ && !z) cond.zHost = new Float32Array(N * N * cZ);
       for (let i0 = 0; i0 < N; i0 += tokPerChunk) {
         const i1 = Math.min(N, i0 + tokPerChunk);
         const rows = (i1 - i0) * N;
         const pmHost = new Float32Array(rows);
         for (let i = i0; i < i1; i++) for (let j = 0; j < N; j++) pmHost[(i - i0) * N + j] = tokenMask[i] * tokenMask[j];
-        this.device.queue.writeBuffer(zc, 0, z, i0 * N * cZ, rows * cZ);
+        const ops = [];
+        if (z) {
+          this.device.queue.writeBuffer(zc, 0, z, i0 * N * cZ, rows * cZ);
+        } else {
+          const P = W.pair;
+          pairInputs.concatRows(i0, i1, concatHost);
+          this.device.queue.writeBuffer(cc, 0, concatHost, 0, rows * 2 * cZ);
+          ops.push(layerNormOp(rt, tmp, { x: cc, out: cn, M: rows, D: 2 * cZ, ...P.ln }));
+          ops.push(matmulOp(rt, tmp, { lin: P.lin, x: cn, M: rows, out: zc }));
+          ops.push(layerNormOp(rt, tmp, { x: zc, out: zl, M: rows, D: cZ, ...P.tr.ln }));
+          ops.push(matmulOp(rt, tmp, { lin: P.tr.swiglu, x: zl, M: rows, out: cc }));
+          ops.push(matmulOp(rt, tmp, { lin: P.tr.out, x: cc, M: rows, out: zc, residual: 'inplace' }));
+        }
         this.device.queue.writeBuffer(pm, 0, pmHost);
-        const ops = [layerNormOp(rt, tmp, { x: zc, out: zl, M: rows, D: cZ, gamma: W.zLn.gamma, beta: W.zLn.beta, rowScale: pm })];
+        ops.push(layerNormOp(rt, tmp, { x: zc, out: zl, M: rows, D: cZ, gamma: W.zLn.gamma, beta: W.zLn.beta, rowScale: pm }));
         for (let b = 0; b < nb; b++) {
           ops.push(matmulOp(rt, tmp, {
             lin: W.zProj, x: zl, M: rows, wrow: b * nh, n: nh, out: cond.pairBias[b], transposeOut: true, ldo: N * N, ooff: i0 * N,
           }));
         }
         await rt.run(ops);
+        if (cond.zHost) cond.zHost.set(await rt.read(zc, rows * cZ), i0 * N * cZ);
+        // One fence per chunk keeps the staged uploads of big N bounded.
+        else if (i1 < N) await this.device.queue.onSubmittedWorkDone();
       }
       await this.device.queue.onSubmittedWorkDone();
     } finally {
@@ -925,18 +991,24 @@ class ArtiosBackboneGpu {
     return sc;
   }
 
-  _planFor(cond, S, withPrev) {
-    const key = `${cond.id}:${S}:${withPrev ? 1 : 0}`;
+  _planFor(cond, S, withPrev, shared) {
+    const key = `${cond.id}:${S}:${withPrev ? 1 : 0}:${shared ? 1 : 0}`;
     const sc = this._scratchFor(S, cond.A, cond.N);
     let plan = this.plans.get(key);
     if (!plan) {
-      plan = this._buildPlan(cond, S, withPrev, sc);
+      plan = this._buildPlan(cond, S, withPrev, sc, shared);
       this.plans.set(key, plan);
     }
     return plan;
   }
 
-  _buildPlan(cond, S, withPrev, sc) {
+  /**
+   * shared: every sample has the same t_hat, so the single-stream
+   * conditioning (s, its LayerNorms and the AdaLN modulation of every block)
+   * is identical across samples; it is computed on N rows instead of S * N
+   * and read back as row r % N.
+   */
+  _buildPlan(cond, S, withPrev, sc, shared = false) {
     const { cToken: C, cAtom: cA, cS, cTimestep: cT, numBlocks: nb, numHeads: nh, sigmaData } = this.cfg;
     const { N, A } = cond;
     const rt = this.rt;
@@ -946,6 +1018,12 @@ class ArtiosBackboneGpu {
     const SN = S * N;
     const D = C / nh;
     const b = sc.get;
+    // Conditioning rows: one stream when shared. Its buffers get their own
+    // names so shared and per-sample plans of one scratch never alias.
+    const Sc = shared ? 1 : S;
+    const CN = Sc * N;
+    const cb = shared ? (name, n) => b(`${name}@shared`, n) : b;
+    const xMod = shared ? N : 0;
     const io = {
       xIn: b('xIn', SA * 3),
       edm: b('edm', S * 4),
@@ -956,9 +1034,9 @@ class ArtiosBackboneGpu {
     const rUnit = b('rUnit', SA * 3);
     const qSkip = b('qSkip', SA * C);
     const aTok = b('aTok', SN * C);
-    const s = b('s', SN * cS);
-    const sLn = b('sLn', SN * cS);
-    const sHid = b('sHid', SN * 2 * cS);
+    const s = cb('s', CN * cS);
+    const sLn = cb('sLn', CN * cS);
+    const sHid = cb('sHid', CN * 2 * cS);
     const tmRows = new Float32Array(SN);
     for (let r = 0; r < SN; r++) tmRows[r] = cond.tokenMaskHost[r % N];
     const tm = scope.f32(tmRows, 'tokenMaskRows');
@@ -979,31 +1057,31 @@ class ArtiosBackboneGpu {
     ops.push(scatterMeanOp(rt, scope, { x: qSkip, out: aTok, C, nTok: N, nAtom: A, nSample: S, meta: cond.meta, denom: cond.denom }));
 
     // Timestep conditioning of the single stream
-    const four = b('fourier', S * cT);
-    const tLn = b('tLn', S * cT);
-    const tVec = b('tVec', S * cS);
-    ops.push(fourierOp(rt, scope, { edm: io.edm, w: W.fourierW, b: W.fourierB, out: four, nSample: S, C: cT }));
-    ops.push(layerNormOp(rt, scope, { x: four, out: tLn, M: S, D: cT, ...W.lnT }));
-    ops.push(matmulOp(rt, scope, { lin: W.linT, x: tLn, M: S, out: tVec }));
-    ops.push(broadcastAddOp(rt, scope, { base: cond.sBase, vec: tVec, out: s, nSample: S, nRows: N, C: cS }));
+    const four = cb('fourier', Sc * cT);
+    const tLn = cb('tLn', Sc * cT);
+    const tVec = cb('tVec', Sc * cS);
+    ops.push(fourierOp(rt, scope, { edm: io.edm, w: W.fourierW, b: W.fourierB, out: four, nSample: Sc, C: cT }));
+    ops.push(layerNormOp(rt, scope, { x: four, out: tLn, M: Sc, D: cT, ...W.lnT }));
+    ops.push(matmulOp(rt, scope, { lin: W.linT, x: tLn, M: Sc, out: tVec }));
+    ops.push(broadcastAddOp(rt, scope, { base: cond.sBase, vec: tVec, out: s, nSample: Sc, nRows: N, C: cS }));
     for (const tr of [W.trS1, W.trS2]) {
-      ops.push(layerNormOp(rt, scope, { x: s, out: sLn, M: SN, D: cS, ...tr.ln }));
-      ops.push(matmulOp(rt, scope, { lin: tr.swiglu, x: sLn, M: SN, out: sHid }));
-      ops.push(matmulOp(rt, scope, { lin: tr.out, x: sHid, M: SN, out: s, residual: 'inplace' }));
+      ops.push(layerNormOp(rt, scope, { x: s, out: sLn, M: CN, D: cS, ...tr.ln }));
+      ops.push(matmulOp(rt, scope, { lin: tr.swiglu, x: sLn, M: CN, out: sHid }));
+      ops.push(matmulOp(rt, scope, { lin: tr.out, x: sHid, M: CN, out: s, residual: 'inplace' }));
     }
-    ops.push(layerNormOp(rt, scope, { x: s, out: sLn, M: SN, D: cS, ...W.lnS }));
-    ops.push(matmulOp(rt, scope, { lin: W.linS, x: sLn, M: SN, out: aTok, residual: 'inplace', rowScale: tm }));
+    ops.push(layerNormOp(rt, scope, { x: s, out: sLn, M: CN, D: cS, ...W.lnS }));
+    ops.push(matmulOp(rt, scope, { lin: W.linS, x: sLn, xMod, M: SN, out: aTok, residual: 'inplace', rowScale: tm }));
 
     // Diffusion transformer
-    ops.push(layerNormOp(rt, scope, { x: s, out: sLn, M: SN, D: cS, ...W.condLn }));
-    const mod = b('mod', SN * 6 * C);
-    const xMod = b('xMod', SN * C);
+    ops.push(layerNormOp(rt, scope, { x: s, out: sLn, M: CN, D: cS, ...W.condLn }));
+    const mod = cb('mod', CN * 6 * C);
+    const xModBuf = b('xMod', SN * C);
     const qkvg = b('qkvg', SN * 4 * C);
     const attnO = b('attnO', SN * C);
     const hid = b('hid', SN * 2 * C);
     W.blocks.forEach((blk, i) => {
       recordAdaLNBlock(rt, scope, ops, {
-        blk, mod: blk.mod, cond: sLn, condLd: cS, M: SN, C, a: aTok, x: { buf: xMod, mod }, qkvg, attnO, hid,
+        blk, mod: blk.mod, cond: sLn, condLd: cS, M: SN, condRows: CN, C, a: aTok, x: { buf: xModBuf, mod }, qkvg, attnO, hid,
         attention: () => attentionOp(rt, scope, {
           qkv: qkvg, ld: 4 * C, offQ: 0, offK: C, offV: 2 * C, offG: 3 * C, out: attnO, ldo: C,
           nTok: N, nSample: S, numHeads: nh, headDim: D, bias: cond.pairBias[i], tokenMask: cond.tokenMask,
@@ -1028,7 +1106,7 @@ class ArtiosBackboneGpu {
     ops.push(matmulOp(rt, scope, { lin: W.readout, x: qLn, M: SA, out: F }));
     ops.push(edmCombineOp(rt, scope, { x: io.xIn, f: F, edm: io.edm, out: io.out, nSample: S, perSample: A * 3 }));
 
-    return { scope, ops, io, condId: cond.id, scratchKey: sc.key, S, A, N, withPrev };
+    return { scope, ops, io, condId: cond.id, scratchKey: sc.key, S, A, N, withPrev, shared };
   }
 
   denoiseStep(xNoisy, tHat, condFeatures, options = {}) {
@@ -1044,7 +1122,11 @@ class ArtiosBackboneGpu {
     if (typeof tHat !== 'number' && tHat.length !== S) throw new Error(`tHat must be a number or have ${S} entries`);
     if (prevPred && prevPred.length !== xNoisy.length) throw new Error('prevPred must match xNoisy shape');
     if (prevPred && !this.W.prevEmbed) throw new Error('self-conditioning weights not loaded');
-    const plan = this._planFor(cond, S, !!prevPred);
+    // Samples that share t_hat (every EDM sampler step) share the conditioning.
+    const t0Hat = typeof tHat === 'number' ? tHat : Math.fround(tHat[0]);
+    const shared = this.shareConditioning && S > 1
+      && (typeof tHat === 'number' || Array.prototype.every.call(tHat, (t) => Math.fround(t) === t0Hat));
+    const plan = this._planFor(cond, S, !!prevPred, shared);
     const q = this.device.queue;
     q.writeBuffer(plan.io.xIn, 0, toF32(xNoisy));
     if (prevPred) q.writeBuffer(plan.io.prevIn, 0, toF32(prevPred));
@@ -1055,6 +1137,7 @@ class ArtiosBackboneGpu {
     const result = new Float32Array(plan.io.staging.getMappedRange().slice(0, bytes));
     plan.io.staging.unmap();
     this.lastScratch = this.scratch.get(plan.scratchKey);
+    this.lastShared = shared;
     this.lastStepMs = performance.now() - t0;
     return result;
   }
@@ -1062,7 +1145,8 @@ class ArtiosBackboneGpu {
   /** Read a named scratch buffer of the most recent step (debugging / tests). */
   debugRead(name) {
     return this._serial(async () => {
-      const b = this.lastScratch?.bufs.get(name);
+      const bufs = this.lastScratch?.bufs;
+      const b = (this.lastShared ? bufs?.get(`${name}@shared`) : null) ?? bufs?.get(name);
       if (!b) throw new Error(`no scratch buffer "${name}" from the last step`);
       return this.rt.read(b, b.nFloats);
     });
@@ -1121,9 +1205,12 @@ async function requestBackboneDevice() {
  *                                    or a backbone/shared loadWeightBundle()
  * @param {object}   [opts.config]    DiffusionModuleConfig (snake or camel case)
  * @param {'fp32'|'fp16'|'int8'} [opts.precision='fp32']  linear weight storage
- * @param {object}   [opts.pacing]    { submitBudgetFlops, maxDispatchesPerSubmit, maxInFlight }
+ * @param {object}   [opts.pacing]    { submitBudgetFlops, maxDispatchesPerSubmit, maxQueuedSubmits }
  * @param {number}   [opts.maxCachedConditions=2]  conditionings kept on the GPU (LRU)
  * @param {number}   [opts.condChunkBytes=64 MiB]  z rows processed per pair-bias chunk
+ * @param {boolean}  [opts.shareConditioning=true]  compute the single-stream
+ *                                    conditioning / AdaLN modulation once per
+ *                                    step when every sample has the same t_hat
  *
  * denoiseStep(xNoisy [S*A*3], tHat (number | [S]), condFeatures, { prevPred })
  * returns the EDM denoised coordinates r_pred [S*A*3]. condFeatures holds the
@@ -1132,22 +1219,29 @@ async function requestBackboneDevice() {
  *   tokenMask [N], atomMask [A], refCharge [A], refElement [A*128],
  *   refAtomNameChars [A*256] (or refFeatures [A*385]); snake_case keys and a
  *   backbone/cpu conditioningCache() result ({ sBase, z, features }) work too.
+ *   A conditioningCache(features, { deferPair: true }) result carries
+ *   pairInputs instead of z; the pair stack then runs on the GPU here, which
+ *   replaces seconds of host matmuls by a few chunked dispatches.
  * The same features object (or a prepareConditioning() handle) reuses all
  * timestep-independent GPU work across steps.
  */
-export async function createArtiosBackboneGpu({ device, weights, config = {}, precision = 'fp32', pacing, maxCachedConditions, condChunkBytes } = {}) {
+export async function createArtiosBackboneGpu({
+  device, weights, config = {}, precision = 'fp32', pacing, maxCachedConditions, condChunkBytes, shareConditioning,
+} = {}) {
   let ownsDevice = false;
   if (!device) {
     device = await requestBackboneDevice();
     ownsDevice = true;
   }
-  const engine = new ArtiosBackboneGpu({ device, weights, config, precision, pacing, maxCachedConditions, condChunkBytes, ownsDevice });
+  const engine = new ArtiosBackboneGpu({
+    device, weights, config, precision, pacing, maxCachedConditions, condChunkBytes, shareConditioning, ownsDevice,
+  });
   return {
     config: engine.cfg,
     precision,
     device,
     denoiseStep: (xNoisy, tHat, condFeatures, options) => engine.denoiseStep(xNoisy, tHat, condFeatures, options),
-    prepareConditioning: (features) => engine.prepareConditioning(features),
+    prepareConditioning: (features, options) => engine.prepareConditioning(features, options),
     releaseConditioning: (handle) => engine.releaseConditioning(handle),
     debugRead: (name) => engine.debugRead(name),
     shaderMessages: () => engine.shaderMessages(),

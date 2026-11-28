@@ -31,7 +31,11 @@ gpu.destroy();
   `tokenMask [N]`, `atomMask [A]`, `refCharge [A]`, `refElement [A*128]`,
   `refAtomNameChars [A*256]` (or `refFeatures [A*385]` already concatenated).
   snake_case keys are accepted, so a `backbone/cpu` `conditioningCache()`
-  result (`{ sBase, z, features }`) can be passed directly.
+  result (`{ sBase, z, features }`) can be passed directly. A
+  `conditioningCache(features, { deferPair: true })` result carries
+  `pairInputs` instead of `z`; the pair stack (`layernorm_z ->
+  linear_no_bias_z -> transition_z`, always FP32) then runs on the GPU in the
+  same query-row chunks as the pair bias, instead of seconds of host matmuls.
 - `xNoisy [S*A*3]`, `tHat` (number or `[S]`), optional `prevPred [S*A*3]`
   (the aligned previous prediction, in Å, for self-conditioning).
 
@@ -48,7 +52,12 @@ augmentation and the alignment of `prevPred` stay on the caller's side.
 - Per shape: scratch buffers, uniforms and bind groups are built once; a step
   writes `x_noisy` and four per-sample EDM scalars, then replays the recorded
   dispatches (≈ 9 per DiT block) in paced submissions
-  (`pacing: { submitBudgetFlops, maxDispatchesPerSubmit, maxInFlight }`).
+  (`pacing: { submitBudgetFlops, maxDispatchesPerSubmit, maxQueuedSubmits }`).
+  Command buffers are bounded for the GPU watchdog but not fenced one by one;
+  the step's readback is the synchronisation point.
+- Samples that share `tHat` (every EDM sampler step) share the single-stream
+  conditioning: the transitions, LayerNorms and AdaLN modulations run on `N`
+  rows instead of `S * N` (`shareConditioning: false` disables this).
 - `destroy()` frees every buffer the engine created; the device is destroyed
   only if the engine requested it itself.
 
