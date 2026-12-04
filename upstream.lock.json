@@ -19,7 +19,7 @@
     {
       "id": "rfd4-proteina",
       "repo": "https://github.com/sokrypton/rfd4-proteina-webgpu.git",
-      "commit": "3d1fe03986",
+      "commit": "580da3043a",
       "license": "MIT (code only; NVIDIA RFD4-Proteina weights subject to model card terms)",
       "targetDir": "web/static/vendor/rfd4-proteina",
       "sparsePaths": [

@@ -210,7 +210,7 @@ export const MODEL_CARDS: Record<string, ModelCardSpec> = {
       },
     ],
     upstreamRepo: 'https://github.com/sokrypton/rfd4-proteina-webgpu',
-    upstreamCommit: '3d1fe0398653334e385f4fbc301efaf988e95b39',
+    upstreamCommit: '580da3043a44eaf7042d7804e179e3d05323c57a',
     weightsRepo: 'https://huggingface.co/nvidia/RFD4-Proteina',
     license: 'MIT (WebGPU runtime) · BSD-3-Clause (NVIDIA RFD4-Proteina weights)',
     citation:
