@@ -5,7 +5,7 @@
     {
       "id": "localfold",
       "repo": "https://github.com/sokrypton/localfold.git",
-      "commit": "f98fc0083d",
+      "commit": "a5b25a3ebe",
       "license": "Beerware (code only; model weights subject to upstream parameter licenses)",
       "targetDir": "web/static/vendor/localfold",
       "sparsePaths": [

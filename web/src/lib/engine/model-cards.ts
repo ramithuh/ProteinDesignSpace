@@ -347,7 +347,7 @@ export const MODEL_CARDS: Record<string, ModelCardSpec> = {
       },
     ],
     upstreamRepo: 'https://github.com/sokrypton/localfold',
-    upstreamCommit: 'f98fc0083d0fe9dc475180a176509d5e16b811f7',
+    upstreamCommit: 'a5b25a3ebefed2c373de54cb163c90d17de5d270',
     weightsRepo: 'https://huggingface.co/sokrypton/localfold',
     weightsRevision: '8a8aa55554b7',
     license:
