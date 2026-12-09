@@ -1,5 +1,13 @@
 <script lang="ts">
   import { ESMFOLD2_STEPS, LOCALFOLD_MODEL_OPTIONS } from '$lib/engine/registry';
+  import {
+    BIOEMU2_DEFAULT_RECYCLES,
+    BIOEMU2_DEFAULT_SAMPLES,
+    BIOEMU2_DEFAULT_STEPS,
+    BIOEMU2_MAX_RECYCLES,
+    BIOEMU2_STEPS,
+    BIOEMU2_UPSTREAM_STEPS,
+  } from '$lib/engine/bioemu2-constants';
   import { sanitizeParamsOnModeSwitch } from '$lib/engine/graph-utils';
   import { resolveSequenceCapMode, type NodeFlowInfo } from '$lib/engine/batch-flow';
   import { parseCandidateProteinChains } from '$lib/engine/localfold-msa';
@@ -74,10 +82,12 @@
   }
 
   function localFoldMaxRecycles(modelId: string, family: string): number {
+    if (family === 'bioemu2') return BIOEMU2_MAX_RECYCLES;
     return modelId === 'mol1' || family === 'af2-multimer' ? 20 : 10;
   }
 
   function localFoldDefaultRecyclesHint(modelId: string, family: string): string {
+    if (family === 'bioemu2') return 'Upstream default: 3 (4 trunk passes; max 3)';
     if (family === 'af2-multimer') return 'Upstream default: 20 (max 20)';
     if (modelId === 'mol1') return 'Upstream default: 10 (max 20)';
     if (family === 'af3') return 'Upstream default: 10 (max 10)';
@@ -150,7 +160,16 @@
   let lfHasHoloContext = $derived(
     Boolean(String(node.params.ligandCcdCodes ?? '').trim()) ||
       Boolean(String(node.params.dnaSequences ?? '').trim()) ||
-      Boolean(String(node.params.rnaSequences ?? '').trim()),
+      Boolean(String(node.params.rnaSequences ?? '').trim()) ||
+      (lfMeta.family === 'bioemu2' && Boolean(String(node.params.ligandSmiles ?? '').trim())),
+  );
+  let lfIsBioemu2 = $derived(lfMeta.family === 'bioemu2');
+  let lfBioemu2Steps = $derived(Number(node.params.diffusionSteps ?? BIOEMU2_DEFAULT_STEPS));
+  // Keep a hand-edited / imported step count selectable alongside the preset dial.
+  let lfBioemu2StepOptions = $derived(
+    (BIOEMU2_STEPS as readonly number[]).includes(lfBioemu2Steps)
+      ? [...BIOEMU2_STEPS]
+      : [...BIOEMU2_STEPS, lfBioemu2Steps].sort((a, b) => a - b),
   );
   let lfIsTemplateCapable = $derived(isLocalFoldTemplateCapable(lfModelId));
   let lfTemplateFamily = $derived(localFoldTemplateFamily(lfModelId));
@@ -298,11 +317,62 @@
         <option value={opt.id}>{opt.label}</option>
       {/each}
     </optgroup>
+    <optgroup label="BioEmu2 (Conformational Ensembles)">
+      {#each LOCALFOLD_MODEL_OPTIONS.filter((m) => m.family === 'bioemu2') as opt (opt.id)}
+        <option value={opt.id}>{opt.label}</option>
+      {/each}
+    </optgroup>
   </select>
   <span class="field-hint">
     {formatLocalFoldMsaBadge(lfMeta.family === 'esmfold2' ? 'single' : lfMsaMode)} · Weights: ~{lfMeta.approxMB} MB · License: {lfMeta.license}
   </span>
 </label>
+
+{#if lfIsBioemu2}
+  <label class="full">
+    Mode
+    <select
+      {disabled}
+      value={node.params.bioemu2Mode === 'structure' ? 'structure' : 'equilibrium'}
+      onchange={(e) => onSetParam('bioemu2Mode', e.currentTarget.value)}
+    >
+      <option value="equilibrium">Equilibrium ensemble</option>
+      <option value="structure">Structure prediction</option>
+    </select>
+    <span class="field-hint">
+      Equilibrium samples the conformational ensemble; Structure sharpens sampling toward one predicted fold. No confidence head (no pLDDT / PAE).
+    </span>
+  </label>
+  <label>
+    Samples (conformers)
+    <NumericInput
+      {disabled}
+      ariaLabel="BioEmu2 samples"
+      spec={NUMERIC_SPECS['localfold-af2'].numSamples}
+      value={Number(node.params.numSamples ?? BIOEMU2_DEFAULT_SAMPLES)}
+      onChange={(v) => onSetParam('numSamples', v)}
+    />
+    <span class="field-hint">Conformers per sequence (1–16); each becomes its own structure.</span>
+  </label>
+  <label>
+    Diffusion steps
+    <select
+      {disabled}
+      value={lfBioemu2Steps}
+      onchange={(e) => onSetParam('diffusionSteps', Number(e.currentTarget.value))}
+    >
+      {#each lfBioemu2StepOptions as steps (steps)}
+        <option value={steps}>
+          {steps} steps{steps === BIOEMU2_UPSTREAM_STEPS
+            ? ' (upstream default)'
+            : steps === BIOEMU2_DEFAULT_STEPS
+              ? ' (default)'
+              : ''}
+        </option>
+      {/each}
+    </select>
+  </label>
+{/if}
 
 {#if lfMeta.family === 'esmfold2'}
   <label>
@@ -395,7 +465,7 @@
       {disabled}
       ariaLabel="Recycles"
       spec={lfRecyclesSpec}
-      value={Number(node.params.recycles ?? 1)}
+      value={Number(node.params.recycles ?? (lfIsBioemu2 ? BIOEMU2_DEFAULT_RECYCLES : 1))}
       onChange={(v) => onSetParam('recycles', v)}
     />
     <span class="field-hint">{localFoldDefaultRecyclesHint(lfModelId, lfMeta.family)}</span>
@@ -555,6 +625,7 @@
   </div>
 {/if}
 
+{#if !lfIsBioemu2 || hasAnyTemplate}
 <details class="adv-details full" open={hasAnyTemplate}>
   <summary>
     Structural template (PDB / mmCIF)
@@ -711,11 +782,12 @@
     {/if}
   </div>
 </details>
+{/if}
 
-{#if lfMeta.family === 'af3' || lfMeta.family === 'esmfold2'}
+{#if lfMeta.family === 'af3' || lfMeta.family === 'esmfold2' || lfIsBioemu2}
   <details class="adv-details full" open={lfHasHoloContext}>
     <summary>
-      Holo co-folding (ligands / DNA / RNA)
+      {lfIsBioemu2 ? 'Ligands (CCD / SMILES) & nucleic acids' : 'Holo co-folding (ligands / DNA / RNA)'}
       {#if lfHasHoloContext}
         <span class="adv-badge">Active</span>
       {/if}
@@ -732,6 +804,20 @@
         />
         <span class="field-hint">Comma-separated PDB Chemical Component Dictionary (CCD) IDs.</span>
       </label>
+      {#if lfIsBioemu2}
+        <label class="full">
+          Ligand SMILES
+          <input
+            type="text"
+            spellcheck="false"
+            {disabled}
+            placeholder="e.g. CC(=O)Oc1ccccc1C(=O)O"
+            value={String(node.params.ligandSmiles ?? '')}
+            oninput={(e) => onSetParam('ligandSmiles', e.currentTarget.value)}
+          />
+          <span class="field-hint">Separate multiple ligands with ; , or a space. Each costs one token per heavy atom.</span>
+        </label>
+      {/if}
       <label class="full">
         DNA sequences
         <input

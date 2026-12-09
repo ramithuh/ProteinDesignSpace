@@ -47,7 +47,7 @@ describe('engine/flow-dsl', () => {
       }
     }
 
-    // All 20 LocalFold checkpoints resolve to localfold-af2 with matching model
+    // All 21 LocalFold checkpoints resolve to localfold-af2 with matching model
     for (const opt of LOCALFOLD_MODEL_OPTIONS) {
       const res = resolveFlowModelAlias(opt.id);
       expect(res?.adapterId).toBe('localfold-af2');

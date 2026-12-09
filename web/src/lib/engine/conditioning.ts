@@ -15,6 +15,14 @@ import {
 import { evaluateProteinOnlyStructurePolicy } from '$lib/protein-ops/hetatm-policy';
 import { getBenchmarkById } from './benchmarks';
 import {
+  BIOEMU2_DEFAULT_RECYCLES,
+  BIOEMU2_DEFAULT_SAMPLES,
+  BIOEMU2_DEFAULT_STEPS,
+  BIOEMU2_MAX_RECYCLES,
+  BIOEMU2_MAX_SAMPLES,
+  type Bioemu2Mode,
+} from './bioemu2-constants';
+import {
   isLocalFoldTemplateCapable,
   localFoldTemplateFamily,
   resolveLocalFoldTemplateSource,
@@ -3805,6 +3813,21 @@ export const LOCALFOLD_ESMFOLD2_MODELS: ReadonlySet<string> = new Set([
   'ef2-fast-600m',
 ]);
 
+export const LOCALFOLD_BIOEMU2_MODELS: ReadonlySet<string> = new Set(['bioemu2']);
+
+export type { Bioemu2Mode };
+
+/**
+ * Split a free-text SMILES list. SMILES never contain whitespace, commas, or semicolons,
+ * so those are safe separators (`:` and `.` are valid SMILES characters and are kept).
+ */
+export function parseLigandSmiles(raw: unknown): string[] {
+  const parts = Array.isArray(raw)
+    ? (raw as unknown[]).flatMap((s) => String(s ?? '').split(/[,;\s]+/))
+    : String(raw ?? '').split(/[,;\s]+/);
+  return parts.map((s) => s.trim()).filter((s) => s.length > 0);
+}
+
 export const LOCALFOLD_AF3_MODELS: ReadonlySet<string> = new Set([
   'rosettafold3',
   'boltz2',
@@ -3833,6 +3856,7 @@ export interface LocalFoldEffectiveConfig {
   isAf2Multi: boolean;
   isAf3: boolean;
   isEsmfold2: boolean;
+  isBioemu2: boolean;
   recycles: number;
   tolerance: number;
   diffusionSteps: number;
@@ -3841,6 +3865,12 @@ export interface LocalFoldEffectiveConfig {
   ligandCcdCodes: string[];
   dnaSeqs: string[];
   rnaSeqs: string[];
+  /** BioEmu2-only SMILES ligands (empty for every other family). */
+  ligandSmiles: string[];
+  /** BioEmu2 sampling mode (`equilibrium` ensemble vs sharpened `structure`). */
+  bioemu2Mode: Bioemu2Mode;
+  /** BioEmu2 conformers per sequence (1 for every other family). */
+  numSamples: number;
   hasHoloContext: boolean;
   requestedEsmfold2Steps: number;
   effectiveEsmfold2Steps: number;
@@ -3881,12 +3911,21 @@ export function resolveLocalFoldEffectiveConfig(
   const isAf2Multi = LOCALFOLD_AF2_MULTIMER_MODELS.has(modelKey);
   const isAf3 = LOCALFOLD_AF3_MODELS.has(modelKey);
   const isEsmfold2 = LOCALFOLD_ESMFOLD2_MODELS.has(modelKey);
+  const isBioemu2 = LOCALFOLD_BIOEMU2_MODELS.has(modelKey);
 
-  const maxRecycles = modelKey === 'mol1' || isAf2Multi ? 20 : 10;
-  const parsedRecycles = Number(p.recycles ?? 1);
+  const maxRecycles = isBioemu2
+    ? BIOEMU2_MAX_RECYCLES
+    : modelKey === 'mol1' || isAf2Multi
+      ? 20
+      : 10;
+  const defaultRecycles = isBioemu2 ? BIOEMU2_DEFAULT_RECYCLES : 1;
+  const parsedRecycles = Number(p.recycles ?? defaultRecycles);
   const recycles = Math.max(
     0,
-    Math.min(maxRecycles, Number.isFinite(parsedRecycles) ? Math.round(parsedRecycles) : 1),
+    Math.min(
+      maxRecycles,
+      Number.isFinite(parsedRecycles) ? Math.round(parsedRecycles) : defaultRecycles,
+    ),
   );
 
   const defaultTol = isAf2Multi ? 0.5 : 0;
@@ -3898,11 +3937,25 @@ export function resolveLocalFoldEffectiveConfig(
         ? Math.max(0, Math.min(5, Number(rawTol)))
         : defaultTol;
 
-  const parsedDiff = Number(p.diffusionSteps ?? 25);
+  const defaultDiff = isBioemu2 ? BIOEMU2_DEFAULT_STEPS : 25;
+  const parsedDiff = Number(p.diffusionSteps ?? defaultDiff);
   const diffusionSteps = Math.max(
     10,
-    Math.min(200, Number.isFinite(parsedDiff) ? Math.round(parsedDiff) : 25),
+    Math.min(200, Number.isFinite(parsedDiff) ? Math.round(parsedDiff) : defaultDiff),
   );
+
+  const bioemu2Mode: Bioemu2Mode = p.bioemu2Mode === 'structure' ? 'structure' : 'equilibrium';
+  const parsedSamples = Number(p.numSamples ?? BIOEMU2_DEFAULT_SAMPLES);
+  const numSamples = isBioemu2
+    ? Math.max(
+        1,
+        Math.min(
+          BIOEMU2_MAX_SAMPLES,
+          Number.isFinite(parsedSamples) ? Math.round(parsedSamples) : BIOEMU2_DEFAULT_SAMPLES,
+        ),
+      )
+    : 1;
+  const ligandSmiles = isBioemu2 ? parseLigandSmiles(p.ligandSmiles) : [];
 
   const rawMsaMode = isEsmfold2 ? 'single' : String(p.msaMode ?? 'single').trim();
   const msaMode: MsaMode =
@@ -3937,7 +3990,10 @@ export function resolveLocalFoldEffectiveConfig(
 
   const hasHoloContext =
     input.hasHoloContext ??
-    (ligandCcdCodes.length > 0 || dnaSeqs.length > 0 || rnaSeqs.length > 0);
+    (ligandCcdCodes.length > 0 ||
+      dnaSeqs.length > 0 ||
+      rnaSeqs.length > 0 ||
+      ligandSmiles.length > 0);
   const parsedEf2 = Number(p.esmfold2Steps ?? 15);
   const requestedEsmfold2Steps = Number.isFinite(parsedEf2) ? Math.round(parsedEf2) : 15;
   const effectiveEsmfold2Steps = resolveEsmfold2EffectiveSteps(requestedEsmfold2Steps, {
@@ -3968,6 +4024,7 @@ export function resolveLocalFoldEffectiveConfig(
     isAf2Multi,
     isAf3,
     isEsmfold2,
+    isBioemu2,
     recycles,
     tolerance,
     diffusionSteps,
@@ -3976,6 +4033,9 @@ export function resolveLocalFoldEffectiveConfig(
     ligandCcdCodes,
     dnaSeqs,
     rnaSeqs,
+    ligandSmiles,
+    bioemu2Mode,
+    numSamples,
     hasHoloContext,
     requestedEsmfold2Steps,
     effectiveEsmfold2Steps,

@@ -968,6 +968,8 @@ export async function resolveMsaForCandidate(opts: ResolveMsaOptions): Promise<R
 
 /** Max allowed recycle count per LocalFold model (`20` for `mol1` & `multimer*`, `10` otherwise). */
 export function maxRecyclesForLocalFoldModel(modelKey: string): number {
+  // BioEmu2's trunk runs `recycles + 1` passes; upstream caps at 4 passes.
+  if (modelKey === 'bioemu2') return 3;
   if (modelKey === 'mol1' || modelKey === 'multimer' || /^multimer-[2-5]$/.test(modelKey)) {
     return 20;
   }

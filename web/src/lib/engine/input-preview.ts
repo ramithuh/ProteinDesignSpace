@@ -2626,7 +2626,7 @@ export function compileNodeInputPreview(
       });
     }
     const nodeFoldLimit = foldLimitOpts?.resolveNodeFoldLimits?.(node) ?? foldLimitOpts;
-    const defaultFoldLimit = meta.family === 'af3' || meta.family === 'esmfold2' ? 512 : 768;
+    const defaultFoldLimit = meta.family === 'af3' || meta.family === 'esmfold2' || meta.family === 'bioemu2' ? 512 : 768;
     const resolvedFoldLimit =
       typeof nodeFoldLimit?.maxFoldResidues === 'number' &&
       Number.isFinite(nodeFoldLimit.maxFoldResidues) &&
@@ -2647,7 +2647,14 @@ export function compileNodeInputPreview(
     } else {
       foldSettings.recycles = recycles;
       foldSettings.tolerance = tolerance;
-      if (meta.family === 'af3') foldSettings.diffusionSteps = diffusionSteps;
+      if (meta.family === 'af3' || meta.family === 'bioemu2') {
+        foldSettings.diffusionSteps = diffusionSteps;
+      }
+      if (meta.family === 'bioemu2') {
+        foldSettings.bioemu2Mode = baseCfg.bioemu2Mode;
+        foldSettings.numSamples = baseCfg.numSamples;
+        if (baseCfg.ligandSmiles.length > 0) foldSettings.ligandSmiles = baseCfg.ligandSmiles;
+      }
     }
 
     if (!seqSet) {
@@ -2879,7 +2886,7 @@ export function compileNodeInputPreview(
         }
 
         const nucleicChainIds: string[] = [];
-        const supportsHolo = meta.family === 'af3' || meta.family === 'esmfold2';
+        const supportsHolo = meta.family === 'af3' || meta.family === 'esmfold2' || meta.family === 'bioemu2';
         if (supportsHolo) {
           const used = new Set(tracks.map((t) => t.chainId));
           for (const dSeq of dnaSeqs) {
@@ -2917,7 +2924,7 @@ export function compileNodeInputPreview(
             tracks.push({ chainId: chId, entityKind: 'rna', sequence: rSeq, residues });
           }
           entities = {
-            includedLigands: ligandCcdCodes,
+            includedLigands: [...ligandCcdCodes, ...baseCfg.ligandSmiles],
             filteredBuffers: [],
             nucleicChains: nucleicChainIds,
           };
@@ -2930,7 +2937,9 @@ export function compileNodeInputPreview(
           0,
         );
         designedResidues = totalResidues - fixedResidues;
-        estimatedTokens = totalResidues + (meta.family === 'af3' || meta.family === 'esmfold2' ? ligandCcdCodes.length : 0);
+        estimatedTokens =
+          totalResidues +
+          (supportsHolo ? ligandCcdCodes.length + baseCfg.ligandSmiles.length : 0);
       }
 
       let templateSummaryFields: CompiledModelPayloadView['compiledSummary'] = {};
@@ -3050,7 +3059,7 @@ export function compileNodeInputPreview(
           {
             ...foldSettings,
             ...templateSummaryFields,
-            ...(meta.family === 'af3' || meta.family === 'esmfold2'
+            ...(meta.family === 'af3' || meta.family === 'esmfold2' || meta.family === 'bioemu2'
               ? { ligandCcdCodes, dnaSequences: dnaSeqs, rnaSequences: rnaSeqs }
               : { af2Budgets }),
             maxSequences: work.maxSequences,

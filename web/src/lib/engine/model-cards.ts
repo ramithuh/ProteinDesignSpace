@@ -334,7 +334,7 @@ export const MODEL_CARDS: Record<string, ModelCardSpec> = {
         id: 'int5',
         label: 'INT5',
         quantizationDetail:
-          '5-bit weight quantization (INT5) for folding weights across 20 pinned checkpoints (74–612 MB; AF2/Multimer models 2–5 load as ~43–44 MB deltas on model 1; Mol-1 keeps trunk single transition2 in FP32)',
+          '5-bit weight quantization (INT5) for folding weights across 21 pinned checkpoints (74–612 MB; AF2/Multimer models 2–5 load as ~43–44 MB deltas on model 1; Mol-1 keeps trunk single transition2 in FP32)',
         approxSizeMB: 97,
         parityVsPytorchFp32: {
           metric: 'Upstream LocalFold INT5 port',
@@ -351,7 +351,7 @@ export const MODEL_CARDS: Record<string, ModelCardSpec> = {
     weightsRepo: 'https://huggingface.co/sokrypton/localfold',
     weightsRevision: '8a8aa55554b7',
     license:
-      'Beer-Ware (runtime); per-checkpoint weights (AF2/Multimer CC-BY-4.0, RF3 BSD-3-Clause, Boltz-2 MIT, OpenBind-0/Protenix-v2/OpenDDE/Mol-1/IntelliFold-2 Apache-2.0, AF3 Non-Commercial)',
+      'Beer-Ware (runtime); per-checkpoint weights (AF2/Multimer CC-BY-4.0, RF3 BSD-3-Clause, Boltz-2 MIT, OpenBind-0/Protenix-v2/OpenDDE/Mol-1/IntelliFold-2 Apache-2.0, BioEmu2 MIT, AF3 Non-Commercial)',
     citation:
       'Ovchinnikov, S. (sokrypton/localfold); Jumper et al. (2021) AlphaFold2, Nature; Abramson et al. (2024) AlphaFold 3, Nature; Passaro et al. (2025) Boltz-2; Baker Lab RoseTTAFold3; OpenFold3 / OpenBind-0.',
     limitations: [
@@ -1840,6 +1840,28 @@ export function getLegacyModelCardForAdapter(
         resolved.limitations = [
           'Folds single/multi-chain proteins and holo complexes (DNA, RNA, and CCD ligands) directly from sequence with no MSA; holo or >2,048-aa inputs automatically raise diffusion to >=64 scheduled steps.',
           'The bundled Synthyra head estimates pLDDT, PAE, and pTM, with ipTM for multichain predictions.',
+        ];
+        return resolved;
+      }
+      if (opt.family === 'bioemu2') {
+        resolved.weightsRevision = '22aeab93c72c';
+        resolved.citation =
+          'Microsoft Research BioEmu2 (bioemu2-preview, MIT), converted through af3-any-model and ported to WebGPU by Ovchinnikov, S. (sokrypton/localfold).';
+        resolved.precisions = [{
+          id: 'int5',
+          label: 'INT5 · FP16 GPU',
+          approxSizeMB: opt.approxMB,
+          quantizationDetail:
+            'INT5 little-endian (int5-le) quantized BioEmu2 trunk and dual-stream denoiser (~371 MB download; ~815 MiB resident as FP16 on WebGPU).',
+          parityVsPytorchFp32: null,
+        }];
+        resolved.limitations = [
+          'Samples conformational ensembles rather than one best structure: Equilibrium mode draws from the conformational equilibrium distribution, Structure mode sharpens sampling toward a single predicted structure. Every sample is returned as its own conformer.',
+          'Inputs: single/multi-chain proteins with optional CCD or SMILES ligands, folded from an MSA (MMseqs2, target-only, or custom .a3m) or single-sequence.',
+          'No confidence head: BioEmu2 reports no pLDDT, PAE, pTM, or ipTM, so conformers are unranked and B-factors are written as 0.',
+          'Diffusion sampling is stochastic; conformers vary with the seed. denovo.run defaults to 50 diffusion steps (upstream default: 200) and 4 trunk passes (3 recycles).',
+          'Default single-sequence mode runs 100% locally; enabling MMseqs2 or Target-Only MSA queries api.colabfold.com with your sequence, and non-standard CCD ligand codes are fetched from files.rcsb.org.',
+          'No custom relRMS benchmark against PyTorch FP32 is recorded in-repo; numerical fidelity relies on the upstream sokrypton/localfold INT5 bundle.',
         ];
         return resolved;
       }

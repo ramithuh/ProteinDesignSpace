@@ -3,6 +3,12 @@
 import type { AdapterManifest, AdapterParamOption, CampaignState, WorkflowGraph } from './types';
 import { validateResidueMappingSyntax } from './param-schema';
 import {
+  BIOEMU2_DEFAULT_SAMPLES,
+  BIOEMU2_MAX_RECYCLES,
+  BIOEMU2_MAX_SAMPLES,
+  BIOEMU2_MODES,
+} from './bioemu2-constants';
+import {
   hasInlineTemplateOrExpectation,
   isLocalFoldTemplateCapable,
   LocalFoldTemplateError,
@@ -96,11 +102,22 @@ export const MPNN_CHECKPOINTS_BY_FAMILY: Record<string, AdapterParamOption[]> = 
 
 export const ESMFOLD2_STEPS = [15, 32, 64, 200] as const;
 
+export {
+  BIOEMU2_STEPS,
+  BIOEMU2_UPSTREAM_STEPS,
+  BIOEMU2_DEFAULT_STEPS,
+  BIOEMU2_DEFAULT_RECYCLES,
+  BIOEMU2_MAX_RECYCLES,
+  BIOEMU2_DEFAULT_SAMPLES,
+  BIOEMU2_MAX_SAMPLES,
+  BIOEMU2_MODES,
+} from './bioemu2-constants';
+
 export interface LocalFoldModelMeta {
   id: string;
   label: string;
   shortLabel: string;
-  family: 'af2' | 'af2-multimer' | 'af3' | 'esmfold2';
+  family: 'af2' | 'af2-multimer' | 'af3' | 'esmfold2' | 'bioemu2';
   approxMB: number;
   license: string;
   nonCommercial?: boolean;
@@ -131,6 +148,7 @@ export const LOCALFOLD_MODEL_OPTIONS: LocalFoldModelMeta[] = [
   { id: 'af3', label: 'AlphaFold 3 (Non-Commercial)', shortLabel: 'AlphaFold 3', family: 'af3', approxMB: 265, license: 'AF3 Non-Commercial', nonCommercial: true, pairChannels: 128 },
   { id: 'ef2-fast-300m', label: 'ESMFold2 Experimental Fast · ESM-C 300M', shortLabel: 'EF2 Fast 300M', family: 'esmfold2', approxMB: 270, license: 'Biohub / Synthyra model terms', pairChannels: 256 },
   { id: 'ef2-fast-600m', label: 'ESMFold2 Experimental Fast · ESM-C 600M', shortLabel: 'EF2 Fast 600M', family: 'esmfold2', approxMB: 368, license: 'Biohub / Synthyra model terms', pairChannels: 256 },
+  { id: 'bioemu2', label: 'BioEmu2 (Ensemble)', shortLabel: 'BioEmu2', family: 'bioemu2', approxMB: 371, license: 'MIT', pairChannels: 256 },
 ];
 
 export const ADAPTER_REGISTRY: Record<string, AdapterManifest> = {
@@ -3018,9 +3036,9 @@ export const ADAPTER_REGISTRY: Record<string, AdapterManifest> = {
     runtime: 'wgsl-custom',
     estimatedVramMB: 1400,
     approxWeightsMB: 97,
-    licenseNote: 'Beerware engine (sokrypton/localfold); model weights fetched per-checkpoint from Hugging Face (AF2 & AF2-Multimer CC-BY-4.0, RF3 BSD-3, Boltz-2 MIT, OpenBind-0/Protenix-2/OpenDDE/Mol-1/IF2 Apache-2.0, AF3 Non-Commercial)',
+    licenseNote: 'Beerware engine (sokrypton/localfold); model weights fetched per-checkpoint from Hugging Face (AF2 & AF2-Multimer CC-BY-4.0, RF3 BSD-3, Boltz-2 MIT, OpenBind-0/Protenix-2/OpenDDE/Mol-1/IF2 Apache-2.0, AF3 Non-Commercial, BioEmu2 MIT)',
     description:
-      'In-browser protein structure prediction supporting AlphaFold2 Monomer (models 1–5), AlphaFold2-Multimer v3 (models 1–5), RoseTTAFold3, Boltz-2, OpenBind-0, Protenix-v2, OpenDDE, Mol-1, IntelliFold-2, AlphaFold 3, and ESMFold2 Experimental Fast (300M and 600M).',
+      'In-browser protein structure prediction supporting AlphaFold2 Monomer (models 1–5), AlphaFold2-Multimer v3 (models 1–5), RoseTTAFold3, Boltz-2, OpenBind-0, Protenix-v2, OpenDDE, Mol-1, IntelliFold-2, AlphaFold 3, ESMFold2 Experimental Fast (300M and 600M), and BioEmu2 conformational-ensemble sampling.',
     inputs: {
       sequences: { type: 'SequenceSet' },
       template: { type: 'StructureArtifact', required: false },
@@ -3102,7 +3120,7 @@ export const ADAPTER_REGISTRY: Record<string, AdapterManifest> = {
         min: 0,
         max: 20,
         step: 1,
-        upstreamDefaultHint: 'AF2: 3 · AF3: 10 · Multimer: 20',
+        upstreamDefaultHint: 'AF2: 3 · AF3: 10 · Multimer: 20 · BioEmu2: 3',
         description: 'Number of structure trunk recycling iterations.',
       },
       {
@@ -3123,8 +3141,34 @@ export const ADAPTER_REGISTRY: Record<string, AdapterManifest> = {
         min: 10,
         max: 200,
         step: 5,
-        upstreamDefaultHint: 'AF3-class only (default: 25)',
-        description: 'All-atom diffusion steps for AF3-lineage models (RF3, Boltz-2, OpenBind-0, AF3, etc.).',
+        upstreamDefaultHint: 'AF3-class: 25 · BioEmu2: 200 (denovo.run default 50)',
+        description:
+          'All-atom diffusion steps for AF3-lineage models (RF3, Boltz-2, OpenBind-0, AF3, etc.) and BioEmu2.',
+      },
+      {
+        key: 'bioemu2Mode',
+        label: 'BioEmu2 mode',
+        kind: 'select',
+        tier: 'primary',
+        defaultValue: 'equilibrium',
+        options: [
+          { value: 'equilibrium', label: 'Equilibrium ensemble' },
+          { value: 'structure', label: 'Structure prediction' },
+        ],
+        description:
+          'BioEmu2 only: sample the conformational equilibrium ensemble, or sharpen sampling toward a single predicted structure.',
+      },
+      {
+        key: 'numSamples',
+        label: 'Samples (conformers)',
+        kind: 'integer',
+        tier: 'primary',
+        defaultValue: BIOEMU2_DEFAULT_SAMPLES,
+        min: 1,
+        max: BIOEMU2_MAX_SAMPLES,
+        step: 1,
+        upstreamDefaultHint: 'BioEmu2 only (default: 5)',
+        description: 'BioEmu2 only: number of conformers sampled per input sequence.',
       },
       {
         key: 'capMode',
@@ -3156,7 +3200,18 @@ export const ADAPTER_REGISTRY: Record<string, AdapterManifest> = {
         tier: 'advanced',
         defaultValue: '',
         placeholder: 'e.g. SAM, ZN, ATP',
-        description: 'Comma-separated PDB Chemical Component Dictionary (CCD) IDs for AF3-class holo co-folding.',
+        description:
+          'Comma-separated PDB Chemical Component Dictionary (CCD) IDs for AF3-class and BioEmu2 holo co-folding.',
+      },
+      {
+        key: 'ligandSmiles',
+        label: 'Ligand SMILES',
+        kind: 'text',
+        tier: 'advanced',
+        defaultValue: '',
+        placeholder: 'e.g. CC(=O)Oc1ccccc1C(=O)O',
+        description:
+          'BioEmu2 only: ligand SMILES strings (separate multiple ligands with ; , or whitespace).',
       },
       {
         key: 'dnaSequences',
@@ -3287,12 +3342,25 @@ export const ADAPTER_REGISTRY: Record<string, AdapterManifest> = {
         }
         return errs;
       }
-      const maxRecycles = modelId === 'mol1' || modelId.startsWith('multimer') ? 20 : 10;
+      if (foldModel?.family === 'bioemu2') {
+        const mode = p.bioemu2Mode;
+        if (mode !== undefined && !BIOEMU2_MODES.some((m) => m === mode)) {
+          errs.push(`BioEmu2 mode must be one of ${BIOEMU2_MODES.join(', ')}.`);
+        }
+      }
+      const maxRecycles =
+        foldModel?.family === 'bioemu2'
+          ? BIOEMU2_MAX_RECYCLES
+          : modelId === 'mol1' || modelId.startsWith('multimer')
+            ? 20
+            : 10;
       if (p.recycles !== undefined) {
         const rec = Number(p.recycles);
         if (Number.isFinite(rec) && Number.isInteger(rec) && rec > maxRecycles && rec <= 20) {
           errs.push(
-            `recycles must be <= ${maxRecycles} for "${modelId}" (up to 20 allowed for mol1 and AF2-Multimer).`,
+            foldModel?.family === 'bioemu2'
+              ? `recycles must be <= ${maxRecycles} for "${modelId}" (BioEmu2 runs at most ${maxRecycles + 1} trunk passes).`
+              : `recycles must be <= ${maxRecycles} for "${modelId}" (up to 20 allowed for mol1 and AF2-Multimer).`,
           );
         }
       }

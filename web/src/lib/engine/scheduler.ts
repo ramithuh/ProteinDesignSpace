@@ -1282,12 +1282,14 @@ export class ExecutionScheduler {
     await this.waitForPendingGpuDisposal();
 
     const plugin = (this.pluginRegistry ?? getActivePluginRegistry())?.getPlugin(node.adapterId);
-    // Worker isolation key: plugin hook first, legacy LocalFold ESMFold2 fallback otherwise
+    // Worker isolation key: plugin hook first, legacy LocalFold ESMFold2 / BioEmu2 fallback otherwise
     const isolatedCheckpoint = plugin?.execution.getWorkerIsolationKey
       ? plugin.execution.getWorkerIsolationKey(node.params)
       : node.adapterId === 'localfold-af2'
         ? LOCALFOLD_MODEL_OPTIONS.find(
-            (m) => m.id === String(node.params.model ?? '').trim() && m.family === 'esmfold2',
+            (m) =>
+              m.id === String(node.params.model ?? '').trim() &&
+              (m.family === 'esmfold2' || m.family === 'bioemu2'),
           )?.id
         : undefined;
     if (this.activeGpu && (this.activeGpu.adapterId !== node.adapterId ||

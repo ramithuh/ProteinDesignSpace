@@ -2,6 +2,11 @@
 // for the `/` and `+ Add Block` workflow block picker.
 
 import {
+  BIOEMU2_DEFAULT_RECYCLES,
+  BIOEMU2_DEFAULT_SAMPLES,
+  BIOEMU2_DEFAULT_STEPS,
+} from './bioemu2-constants';
+import {
   ADAPTER_REGISTRY,
   LOCALFOLD_MODEL_OPTIONS,
   MPNN_VARIANT_OPTIONS,
@@ -219,6 +224,27 @@ function buildSubGroupsForAdapter(adapterId: string): {
       searchBlob: `${opt.id} ${opt.label} ${opt.shortLabel} esmfold2 esm-c protein multimer single sequence`.toLowerCase(),
     }));
 
+    const bioemu2Items: CatalogSubItem[] = LOCALFOLD_MODEL_OPTIONS.filter(
+      (m) => m.family === 'bioemu2',
+    ).map((opt) => ({
+      key: opt.id,
+      label: opt.label,
+      meta: `~${opt.approxMB} MB · ${opt.license}`,
+      insert: {
+        adapterId: 'localfold-af2',
+        params: {
+          model: opt.id,
+          bioemu2Mode: 'equilibrium',
+          numSamples: BIOEMU2_DEFAULT_SAMPLES,
+          diffusionSteps: BIOEMU2_DEFAULT_STEPS,
+          recycles: BIOEMU2_DEFAULT_RECYCLES,
+        },
+        label: opt.shortLabel,
+      },
+      searchBlob:
+        `${opt.id} ${opt.label} ${opt.shortLabel} ${opt.license} bioemu bioemu2 microsoft ensemble conformational equilibrium conformers sampling ligand smiles`.toLowerCase(),
+    }));
+
     return {
       subCountLabel: `${LOCALFOLD_MODEL_OPTIONS.length} models`,
       subGroups: [
@@ -226,6 +252,7 @@ function buildSubGroupsForAdapter(adapterId: string): {
         { title: 'AF2-Multimer v3 (Complexes)', items: af2MultimerItems },
         { title: 'AF3-Class (All-Atom)', items: af3Items },
         { title: 'ESMFold2 Experimental Fast', items: esmfold2Items },
+        { title: 'BioEmu2 (Conformational Ensembles)', items: bioemu2Items },
       ],
     };
   }

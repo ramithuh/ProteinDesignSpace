@@ -204,13 +204,13 @@ function makeStructureArtifact(opts: { pdbText?: string; cifText?: string }): St
 // ---------------------------------------------------------------------------
 
 describe('LocalFold Template Support (M1)', () => {
-  it('classifies all 20 LocalFold models accurately and matches vendored AF3 dialect templatePolicyFor', async () => {
+  it('classifies all 21 LocalFold models accurately and matches vendored AF3 dialect templatePolicyFor', async () => {
     const [dialectMod, manifestsMod] = await Promise.all([
       importVendor('shared/af3/dialect.js'),
       importVendor('shared/bundles/manifests/index.js'),
     ]);
 
-    expect(LOCALFOLD_MODEL_OPTIONS).toHaveLength(20);
+    expect(LOCALFOLD_MODEL_OPTIONS).toHaveLength(21);
 
     const expectedFamily: Record<string, ReturnType<typeof localFoldTemplateFamily>> = {
       monomer: 'af2-monomer',
@@ -233,6 +233,7 @@ describe('LocalFold Template Support (M1)', () => {
       af3: 'af3',
       'ef2-fast-300m': 'none',
       'ef2-fast-600m': 'none',
+      bioemu2: 'none',
     };
 
     for (const opt of LOCALFOLD_MODEL_OPTIONS) {

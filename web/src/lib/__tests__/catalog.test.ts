@@ -26,12 +26,13 @@ import { validateNodeParams } from '$lib/engine/param-validation';
 import type { WorkflowGraph } from '$lib/engine/types';
 
 describe('engine/catalog & biologist terminology', () => {
-  it('exposes complete registry metadata for all 20 LocalFold models, 3 MPNN variants, 9 RFD4 tasks, and 7 presets', () => {
-    expect(LOCALFOLD_MODEL_OPTIONS).toHaveLength(20);
+  it('exposes complete registry metadata for all 21 LocalFold models, 3 MPNN variants, 9 RFD4 tasks, and 7 presets', () => {
+    expect(LOCALFOLD_MODEL_OPTIONS).toHaveLength(21);
     expect(LOCALFOLD_MODEL_OPTIONS.filter((m) => m.family === 'af2')).toHaveLength(5);
     expect(LOCALFOLD_MODEL_OPTIONS.filter((m) => m.family === 'af2-multimer')).toHaveLength(5);
     expect(LOCALFOLD_MODEL_OPTIONS.filter((m) => m.family === 'af3')).toHaveLength(8);
-    expect(new Set(LOCALFOLD_MODEL_OPTIONS.map((m) => m.id)).size).toBe(20);
+    expect(LOCALFOLD_MODEL_OPTIONS.filter((m) => m.family === 'bioemu2').map((m) => m.id)).toEqual(['bioemu2']);
+    expect(new Set(LOCALFOLD_MODEL_OPTIONS.map((m) => m.id)).size).toBe(21);
     for (const m of LOCALFOLD_MODEL_OPTIONS) {
       expect(m.approxMB).toBeGreaterThan(0);
       expect(m.license.length).toBeGreaterThan(0);
@@ -88,7 +89,9 @@ describe('engine/catalog & biologist terminology', () => {
       'AF2-Multimer v3 (Complexes)',
       'AF3-Class (All-Atom)',
       'ESMFold2 Experimental Fast',
+      'BioEmu2 (Conformational Ensembles)',
     ]);
+    expect(lf.subGroups[4].items.map((m) => m.key)).toEqual(['bioemu2']);
     expect(lf.subGroups[0].items).toHaveLength(5);
     expect(lf.subGroups[1].items).toHaveLength(5);
     expect(lf.subGroups[2].items).toHaveLength(8);
@@ -191,7 +194,7 @@ describe('engine/catalog & biologist terminology', () => {
 
     const pred = CATALOG_CATEGORIES.find((c) => c.id === 'prediction')!;
     expect(pred.footnote).toContain('LocalFold');
-    expect(pred.subGroups.flatMap((g) => g.items)).toHaveLength(20);
+    expect(pred.subGroups.flatMap((g) => g.items)).toHaveLength(21);
 
     const boltz = filterCatalogCategories('boltz');
     expect(boltz.map((b) => b.category.id).sort()).toEqual(['generation', 'prediction']);

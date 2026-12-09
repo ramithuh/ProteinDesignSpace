@@ -277,6 +277,10 @@ export function computeSafeBrowserFoldCeiling(
   if (meta.family === 'esmfold2') {
     return 512;
   }
+  if (meta.family === 'bioemu2') {
+    // 256-ch pair track plus a batched all-atom denoiser: never above the AF3-class 512 ceiling.
+    return Math.max(64, Math.min(512, bindingCeiling));
+  }
 
   const hasCapableRam =
     (hardwareCaps.deviceMemoryGiB !== null && hardwareCaps.deviceMemoryGiB >= 8) ||

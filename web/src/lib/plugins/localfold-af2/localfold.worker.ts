@@ -2,8 +2,9 @@
 // Layer 3 Plugin Worker — localfold-af2 (sokrypton/localfold)
 // Wrapped in Layer 1 `createWorkerHarness()` for standardized lifecycle, progress, and disposal.
 // Supports AlphaFold2 monomer (models 1–5), AlphaFold2-Multimer v3 (models 1–5),
-// ESMFold2 Experimental Fast (300M / 600M), and all AF3-lineage models (RoseTTAFold3, Boltz-2,
-// OpenBind-0, Protenix-v2, OpenDDE, Mol-1, IntelliFold-2, AF3) loaded directly from /vendor/localfold/.
+// ESMFold2 Experimental Fast (300M / 600M), BioEmu2 (conformational ensembles), and all AF3-lineage
+// models (RoseTTAFold3, Boltz-2, OpenBind-0, Protenix-v2, OpenDDE, Mol-1, IntelliFold-2, AF3) loaded
+// directly from /vendor/localfold/.
 
 import { atom37ToPdb, chainIdsFromLengths, parsePdbBackbone } from '$lib/protein-ops/pdb';
 import { computeGeometryStats } from '$lib/protein-ops/kabsch';
@@ -26,6 +27,7 @@ import {
 } from '$lib/engine/localfold-template';
 import { esmfold2Chains, esmfold2ParamIssue } from '$lib/engine/localfold-esmfold2';
 import { computeCandidateIpsae, loadEsmfold2 } from './localfold-esmfold2';
+import { estimateBioemu2Tokens, loadBioemu2, type LoadedBioemu2 } from './localfold-bioemu2';
 import { LOCALFOLD_MODEL_OPTIONS } from '$lib/engine/registry';
 import { selectFoldWorkItems } from '$lib/engine/bio-capabilities';
 import {
@@ -65,6 +67,7 @@ const AF2_MULTIMER_MODELS = new Set([
   'multimer-5',
 ]);
 const ESMFOLD2_MODELS = new Set(['ef2-fast-300m', 'ef2-fast-600m']);
+const BIOEMU2_MODELS = new Set(['bioemu2']);
 const AF3_MODELS = new Set([
   'rosettafold3',
   'boltz2',
@@ -142,6 +145,7 @@ let loadedAf2: any = null;
 let loadedAf3: any = null;
 let predictEsmfold2: Awaited<ReturnType<typeof loadEsmfold2>> | null = null;
 let esmfold2Abort: AbortController | null = null;
+let loadedBioemu2: LoadedBioemu2 | null = null;
 
 async function importVendor(relPath: string) {
   const url = `${self.location.origin}/vendor/localfold/${relPath}`;
@@ -255,6 +259,13 @@ function releaseCurrentModel() {
   } catch {
     /* ignore */
   }
+  try {
+    // BioEmu2 keeps its network (~815 MiB FP16 weights) resident per device; give it back here.
+    loadedBioemu2?.release(gpuDevice);
+  } catch {
+    /* ignore */
+  }
+  loadedBioemu2 = null;
   esmfold2Abort?.abort();
   esmfold2Abort = null;
   predictEsmfold2 = null;
@@ -314,7 +325,7 @@ async function ensureModelLoaded(ctx: WorkerRunContext, modelKey: string, maxTar
     }
   }
 
-  if (loadedModelKey === modelKey && (loadedAf2 || loadedAf3 || predictEsmfold2)) {
+  if (loadedModelKey === modelKey && (loadedAf2 || loadedAf3 || predictEsmfold2 || loadedBioemu2)) {
     return;
   }
 
@@ -413,6 +424,12 @@ async function ensureModelLoaded(ctx: WorkerRunContext, modelKey: string, maxTar
     return;
   }
 
+  if (BIOEMU2_MODELS.has(modelKey)) {
+    loadedBioemu2 = await loadBioemu2(importVendor, makeWeightProgress('BioEmu2'));
+    loadedModelKey = modelKey;
+    return;
+  }
+
   if (AF3_MODELS.has(modelKey)) {
     await ensureAf3Modules(ctx);
     const manifest = await lfCore.loadManifest(modelKey);
@@ -487,6 +504,9 @@ createWorkerHarness({
         dnaSequences: p.dnaSequences,
         rnaSequences: p.rnaSequences,
         esmfold2Steps: p.esmfold2Steps,
+        bioemu2Mode: p.bioemu2Mode,
+        numSamples: p.numSamples,
+        ligandSmiles: p.ligandSmiles,
         templatePdbText: p.templatePdbText,
         templateFilename: p.templateFilename,
         templateSpanChains: p.templateSpanChains,
@@ -497,20 +517,24 @@ createWorkerHarness({
       isAf2Multi,
       isAf3,
       isEsmfold2,
+      isBioemu2,
       diffusionSteps,
       msaMode,
       msaA3mText,
       ligandCcdCodes,
       dnaSeqs,
       rnaSeqs,
+      ligandSmiles,
+      bioemu2Mode,
+      numSamples,
       templateSpanChains,
       templateSource,
       templateSourceError,
     } = baseConfig;
     const effectiveTemplateSpanChains = isAf2Multi || isAf3 ? templateSpanChains : true;
-    const recycles = clampLocalFoldRecycles(modelKey, baseConfig.recycles, 1);
+    const recycles = clampLocalFoldRecycles(modelKey, baseConfig.recycles, isBioemu2 ? 3 : 1);
     const tolerance = resolveAf2Tolerance(modelKey, baseConfig.tolerance);
-    if (!isAf2Mono && !isAf2Multi && !isAf3 && !isEsmfold2) {
+    if (!isAf2Mono && !isAf2Multi && !isAf3 && !isEsmfold2 && !isBioemu2) {
       throw new Error(`Unsupported LocalFold model "${modelKey}"`);
     }
     const hasRawTemplate = hasTemplatePortInput || hasInlineTemplateOrExpectation(p);
@@ -533,7 +557,7 @@ createWorkerHarness({
         })
       : null;
     // Reject non-canonical DNA/RNA letters explicitly instead of silently stripping them (e.g. ACNGT -> ACGT)
-    if (isAf3 || isEsmfold2) {
+    if (isAf3 || isEsmfold2 || isBioemu2) {
       const rawDnaTokens = Array.isArray(p.dnaSequences)
         ? (p.dnaSequences as unknown[]).map((s) => String(s ?? '').trim()).filter(Boolean)
         : String(p.dnaSequences ?? '')
@@ -711,8 +735,9 @@ createWorkerHarness({
       Number.isFinite(rawMaxFoldResidues) && rawMaxFoldResidues >= 64
         ? Math.round(rawMaxFoldResidues)
         : defaultMaxFoldResidues;
-    const extraPolymerTokens =
-      isAf3 || isEsmfold2
+    const extraPolymerTokens = isBioemu2
+      ? estimateBioemu2Tokens({ proteinChains: [], dnaSeqs, rnaSeqs, ligandCcdCodes, ligandSmiles })
+      : isAf3 || isEsmfold2
         ? dnaSeqs.reduce((sum, s) => sum + s.length, 0) +
           rnaSeqs.reduce((sum, s) => sum + s.length, 0) +
           ligandCcdCodes.length
@@ -794,7 +819,113 @@ createWorkerHarness({
       graphFamily: lfCore.graphFamily,
     };
 
-    if (isEsmfold2) {
+    if (isBioemu2) {
+      if (!gpuDevice || !loadedBioemu2) throw new Error('BioEmu2 was not initialized');
+      const totalConformers = targets.length * numSamples;
+      for (let i = 0; i < targets.length; i++) {
+        const target = targets[i];
+        const cand = target.cand;
+        const parsedCand = parsedCandsByTarget[i];
+        const { chainSeqs } = parsedCand;
+        const msaChainInfo = resolveMsaChainIdsSafely({
+          chainCount: chainSeqs.length,
+          candidateChainIds: cand.chainIds,
+          lockedChains,
+          chainRoles,
+        });
+        const msa = await resolveMsaForCandidate({
+          msaMode,
+          modelKey,
+          chainSeqs,
+          chainIds: msaChainInfo.chainIds,
+          lockedChains: msaChainInfo.ambiguous ? undefined : lockedChains,
+          chainRoles: msaChainInfo.ambiguous ? undefined : chainRoles,
+          msaA3mText,
+          mmseqsApi,
+          cache: msaCache,
+          signal: ctx.signal,
+          onProgress: (ev) => {
+            ctx.progress('msa', i / targets.length, `${cand.id}: ${ev.detail}`);
+          },
+        });
+        const foldStart = performance.now();
+        const holoTag = `${ligandCcdCodes.length ? ` + ${ligandCcdCodes.join(',')}` : ''}${ligandSmiles.length ? ` + ${ligandSmiles.length} SMILES` : ''}${dnaSeqs.length ? ` + ${dnaSeqs.length} DNA` : ''}${rnaSeqs.length ? ` + ${rnaSeqs.length} RNA` : ''}`;
+        ctx.progress(
+          'fold',
+          i / targets.length,
+          `Sampling ${numSamples} BioEmu2 ${bioemu2Mode} conformer${numSamples === 1 ? '' : 's'} for ${cand.id} (${parsedCand.cleanSeq.length} aa${holoTag}, ${recycles} rec, ${diffusionSteps} steps${msa.msaDepth > 1 ? `, MSA ${msa.msaDepth}` : ''})...`,
+        );
+        const result = await loadedBioemu2.predict(
+          gpuDevice,
+          {
+            proteinChains: chainSeqs,
+            dnaSeqs,
+            rnaSeqs,
+            ligandCcdCodes,
+            ligandSmiles,
+            alignment: msa.af3Alignment,
+            name: cand.id,
+          },
+          {
+            samples: numSamples,
+            steps: diffusionSteps,
+            recycles,
+            seed: target.seed,
+            mode: bioemu2Mode,
+            signal: ctx.signal,
+            maxTokens: maxFoldResidues,
+            onProgress: (frac, stage) =>
+              ctx.progress('fold', (i + frac) / targets.length, `BioEmu2 ${cand.id}: ${stage}`),
+          },
+        );
+        const elapsedMs = (performance.now() - foldStart) / result.conformers.length;
+        const baseFoldKey = target.foldKey ?? target.sequenceKey ?? cand.key ?? cand.id;
+        for (const conformer of result.conformers) {
+          folds.push({
+            sequenceId: cand.id,
+            key: target.sequenceKey ?? cand.key ?? cand.id,
+            ...(target.designKey ? { designKey: target.designKey } : {}),
+            ...(target.designIndex !== undefined ? { designIndex: target.designIndex } : {}),
+            ...(target.sequenceKey ? { sequenceKey: target.sequenceKey } : {}),
+            // One fold per conformer: a distinct foldKey keeps every sample addressable downstream.
+            foldKey: `${baseFoldKey}::bioemu2-s${conformer.sampleIndex + 1}`,
+            seed: target.seed,
+            sequence: result.sequence,
+            foldModelId: `localfold-${modelKey}-int5`,
+            sourceStructureId: cand.sourceStructureId ?? sourceStructureId,
+            sampleIndex: conformer.sampleIndex,
+            pdbText: conformer.pdbText,
+            caCoords: conformer.caCoords,
+            // BioEmu2 has no confidence head: no pLDDT / PAE / pTM.
+            plddt: new Float32Array(result.sequence.length),
+            meanPlddt: 0,
+            confidence: null,
+            confidenceAvailable: false,
+            ptm: null,
+            chainLengths: result.chainLengths,
+            chainIds: conformer.chainIds,
+            resNums: conformer.resNums,
+            msaMode,
+            msaDepth: msa.msaDepth,
+            provenance: {
+              quantization: 'int5',
+              gpuWeightPrecision: 'fp16',
+              diffusionStepsScheduled: diffusionSteps,
+              diffusionStepsRun: diffusionSteps,
+              recyclesRun: recycles,
+              msaMode,
+              msaDepth: msa.msaDepth,
+            },
+            elapsedMs,
+          });
+        }
+        ctx.progress(
+          'fold',
+          (i + 1) / targets.length,
+          `BioEmu2 ${cand.id}: ${folds.length}/${totalConformers} conformers`,
+        );
+      }
+    } else if (isEsmfold2) {
       if (!gpuDevice || !predictEsmfold2) throw new Error('ESMFold2 was not initialized');
       const parsedLigands: unknown[] = [];
       if (ligandCcdCodes.length > 0) {
@@ -1343,16 +1474,17 @@ createWorkerHarness({
         modelKey,
         recycles: isEsmfold2 ? null : recycles,
         ...(isEsmfold2 ? { esmfold2Steps: effectiveEsmfold2Steps } : {}),
-        tolerance: isAf3 || isEsmfold2 ? null : tolerance,
-        diffusionSteps: isAf3 ? diffusionSteps : null,
+        tolerance: isAf3 || isEsmfold2 || isBioemu2 ? null : tolerance,
+        diffusionSteps: isAf3 || isBioemu2 ? diffusionSteps : null,
+        ...(isBioemu2 ? { bioemu2Mode, numSamples, ligandSmiles } : {}),
         maxSequences: maxSeqs,
         ...(isMultiBackbone ? { maxTotalFolds } : {}),
         seed,
         msaMode,
         msaA3mHash: msaMode === 'a3m' ? fnv1a(msaA3mText) : null,
-        ligandCcdCodes: isAf3 || isEsmfold2 ? ligandCcdCodes : [],
-        dnaSeqs: isAf3 || isEsmfold2 ? dnaSeqs : [],
-        rnaSeqs: isAf3 || isEsmfold2 ? rnaSeqs : [],
+        ligandCcdCodes: isAf3 || isEsmfold2 || isBioemu2 ? ligandCcdCodes : [],
+        dnaSeqs: isAf3 || isEsmfold2 || isBioemu2 ? dnaSeqs : [],
+        rnaSeqs: isAf3 || isEsmfold2 || isBioemu2 ? rnaSeqs : [],
         ...(templateSource
           ? {
               templateDigest: templateSource.digest,
@@ -1381,7 +1513,7 @@ createWorkerHarness({
 
     const out: FoldedStructure = {
       kind: 'FoldedStructure',
-      id: `folds-${modelKey}-${seqSet.id}-${isEsmfold2 ? `d${effectiveEsmfold2Steps}` : `r${recycles}`}-${runHash}`,
+      id: `folds-${modelKey}-${seqSet.id}-${isEsmfold2 ? `d${effectiveEsmfold2Steps}` : isBioemu2 ? `n${numSamples}-d${diffusionSteps}-r${recycles}` : `r${recycles}`}-${runHash}`,
       parentStructureId: seqSet.parentStructureId,
       sourceStructureId,
       collectionKind,
@@ -1417,16 +1549,25 @@ createWorkerHarness({
             ? `score ${scoreVal.toFixed(2)}`
             : `pLDDT ${scoreVal.toFixed(1)}`
           : 'no confidence';
+      // BioEmu2 emits one conformer per sample: keep ids unique and label each "Sample k/N".
+      const sampleNo = (fold.sampleIndex ?? 0) + 1;
       return {
         kind: 'StructureArtifact',
-        id: `foldstruct-${modelKey}-${fold.sequenceId}-${runHash}`,
-        label: `${fold.sequenceId} (${modelKey}, ${confTag})`,
+        id: isBioemu2
+          ? `foldstruct-${modelKey}-${fold.sequenceId}-s${sampleNo}-${runHash}`
+          : `foldstruct-${modelKey}-${fold.sequenceId}-${runHash}`,
+        label: isBioemu2
+          ? `${fold.sequenceId} · BioEmu2 · Sample ${sampleNo}/${numSamples}`
+          : `${fold.sequenceId} (${modelKey}, ${confTag})`,
         sourceModelId: 'localfold-af2',
         parentStructureId: fold.sourceStructureId ?? sourceStructureId,
         designKey: fold.foldKey ?? fold.designKey ?? fold.key ?? fold.sequenceId,
         designIndex: fold.designIndex ?? idx,
         ...(selection ? { representativeSelection: selection } : {}),
-        bfactorSemantics: 'plddt-0-100',
+        // BioEmu2 has no confidence head, so its B-factor column carries nothing.
+        ...(isBioemu2
+          ? { bfactorSemantics: 'none' as const }
+          : { bfactorSemantics: 'plddt-0-100' as const }),
         atomGranularity: 'all-atom',
         ...(fold.provenance ? { provenance: fold.provenance } : {}),
         length: parsedFold.nResidues,

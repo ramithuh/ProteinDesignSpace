@@ -1742,7 +1742,7 @@ function inferNodeOutputProfile(
     const seq = upstreamProfileForPort('sequences');
     const modelId = String(node.params.model ?? 'monomer').trim();
     const meta = LOCALFOLD_MODEL_OPTIONS.find((m) => m.id === modelId) ?? LOCALFOLD_MODEL_OPTIONS[0];
-    const supportsHolo = meta.family === 'af3' || meta.family === 'esmfold2';
+    const supportsHolo = meta.family === 'af3' || meta.family === 'esmfold2' || meta.family === 'bioemu2';
     const liveStruct = outputsByNode?.[node.id]?.structure as StructureArtifact | undefined;
 
     if (liveStruct && liveStruct.kind === 'StructureArtifact' && liveStruct.diagnostics) {
@@ -1792,9 +1792,9 @@ function inferNodeOutputProfile(
       let estimatedTokens = seq?.estimatedTokens ?? 80;
       if (supportsHolo) {
         const cfg = resolveLocalFoldEffectiveConfig({ modelKey: modelId, params: node.params });
-        if (cfg.ligandCcdCodes.length > 0) {
+        if (cfg.ligandCcdCodes.length > 0 || cfg.ligandSmiles.length > 0) {
           entities.add('ligand');
-          estimatedTokens += cfg.ligandCcdCodes.length;
+          estimatedTokens += cfg.ligandCcdCodes.length + cfg.ligandSmiles.length;
         }
         if (cfg.dnaSeqs.length > 0) {
           entities.add('dna');
@@ -3376,7 +3376,7 @@ export function validateBioCapabilities(
             const modelId = String(src.params.model ?? 'monomer').trim();
             const meta =
               LOCALFOLD_MODEL_OPTIONS.find((m) => m.id === modelId) ?? LOCALFOLD_MODEL_OPTIONS[0];
-            const supportsHolo = meta.family === 'af3' || meta.family === 'esmfold2';
+            const supportsHolo = meta.family === 'af3' || meta.family === 'esmfold2' || meta.family === 'bioemu2';
             ligandNames = supportsHolo
               ? resolveLocalFoldEffectiveConfig({ modelKey: modelId, params: src.params }).ligandCcdCodes
               : [];
@@ -3492,7 +3492,7 @@ export function validateBioCapabilities(
       const modelDisplay = nodeName.toLowerCase().includes(meta.shortLabel.toLowerCase())
         ? nodeName
         : `${nodeName} (${meta.shortLabel})`;
-      const supportsHolo = meta.family === 'af3' || meta.family === 'esmfold2';
+      const supportsHolo = meta.family === 'af3' || meta.family === 'esmfold2' || meta.family === 'bioemu2';
       const lfCfg = supportsHolo
         ? resolveLocalFoldEffectiveConfig({ modelKey: modelId, params: node.params })
         : null;
@@ -3840,7 +3840,7 @@ export function validateBioCapabilities(
           ? Math.round(nodeLimit.maxFoldResidues)
           : null;
       const isHostGpu = Boolean(nodeLimit?.isHostGpu);
-      const defaultTokenLimit = meta.family === 'af3' || meta.family === 'esmfold2' ? 384 : 512;
+      const defaultTokenLimit = meta.family === 'af3' || meta.family === 'esmfold2' || meta.family === 'bioemu2' ? 384 : 512;
       const tokenLimit =
         customMax !== null
           ? isHostGpu
@@ -3907,7 +3907,7 @@ export function validateRuntimeNodeInputs(
     }
     const modelId = String(node.params.model ?? 'monomer').trim();
     const meta = LOCALFOLD_MODEL_OPTIONS.find((m) => m.id === modelId) ?? LOCALFOLD_MODEL_OPTIONS[0];
-    const defaultHardLimit = meta.family === 'af3' || meta.family === 'esmfold2' ? 512 : 768;
+    const defaultHardLimit = meta.family === 'af3' || meta.family === 'esmfold2' || meta.family === 'bioemu2' ? 512 : 768;
     const nodeLimit = foldLimitOpts?.resolveNodeFoldLimits?.(node) ?? foldLimitOpts;
     const customMax =
       typeof nodeLimit?.maxFoldResidues === 'number' &&
@@ -3933,7 +3933,7 @@ export function validateRuntimeNodeInputs(
     }
 
     const extraPolymerTokens =
-      meta.family === 'af3' || meta.family === 'esmfold2'
+      meta.family === 'af3' || meta.family === 'esmfold2' || meta.family === 'bioemu2'
         ? (Array.isArray(node.params.dnaSequences)
             ? (node.params.dnaSequences as unknown[]).map((s) => String(s ?? ''))
             : String(node.params.dnaSequences ?? '').split(/[:,;\s]+/)

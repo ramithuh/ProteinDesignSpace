@@ -1,6 +1,12 @@
-// Layer 3 Native ModelPlugin — localfold-af2 (AlphaFold2, AF2-Multimer, RF3, Boltz-2, AF3, ESMFold2)
+// Layer 3 Native ModelPlugin — localfold-af2 (AlphaFold2, AF2-Multimer, RF3, Boltz-2, AF3, ESMFold2, BioEmu2)
 
 import { ADAPTER_REGISTRY, LOCALFOLD_MODEL_OPTIONS } from '$lib/engine/registry';
+import {
+  BIOEMU2_DEFAULT_RECYCLES,
+  BIOEMU2_DEFAULT_SAMPLES,
+  BIOEMU2_DEFAULT_STEPS,
+  BIOEMU2_MAX_SAMPLES,
+} from '$lib/engine/bioemu2-constants';
 import { getLegacyModelCardForAdapter } from '$lib/engine/model-cards';
 import { computeUploadDigest, isValidSha256Hex } from '$lib/engine/param-validation';
 import { PROTEIN_DOMAIN_ID } from '$lib/domains/protein-biopolymer';
@@ -13,6 +19,14 @@ const TEMPLATE_UPLOAD_META_KEYS = new Set([
   'expectedTemplateFilename',
 ]);
 const INLINE_TEMPLATE_SHARE_LIMIT = 1500;
+
+/** BioEmu2 conformers per sequence (1 for every other LocalFold family). */
+function bioemu2Samples(params: Record<string, unknown>): number {
+  return Math.max(
+    1,
+    Math.min(BIOEMU2_MAX_SAMPLES, Math.round(numOr(params.numSamples, BIOEMU2_DEFAULT_SAMPLES))),
+  );
+}
 
 function numOr(val: unknown, fallback: number): number {
   if (val === undefined || val === null || typeof val === 'boolean') return fallback;
@@ -32,7 +46,10 @@ export const localfoldAf2Plugin: ModelPlugin = {
     vramLeaseMode: 'shared-if-fits',
     getWorkerIsolationKey: (params) => {
       const modelId = String(params.model ?? '').trim();
-      return LOCALFOLD_MODEL_OPTIONS.find((m) => m.id === modelId && m.family === 'esmfold2')?.id;
+      // ESMFold2 and BioEmu2 (~815 MiB resident FP16 weights) each get a dedicated worker.
+      return LOCALFOLD_MODEL_OPTIONS.find(
+        (m) => m.id === modelId && (m.family === 'esmfold2' || m.family === 'bioemu2'),
+      )?.id;
     },
   },
   cachePolicy: {
@@ -174,6 +191,9 @@ export const localfoldAf2Plugin: ModelPlugin = {
       'mol1',
       'intellifold2',
       'esmfold2',
+      'bioemu2',
+      'ensemble',
+      'conformational',
       'fold',
     ],
     buildSubGroups: () =>
@@ -181,7 +201,17 @@ export const localfoldAf2Plugin: ModelPlugin = {
         id: opt.id,
         label: opt.label,
         paramsPatch:
-          opt.family === 'esmfold2' ? { model: opt.id, msaMode: 'single' } : { model: opt.id },
+          opt.family === 'esmfold2'
+            ? { model: opt.id, msaMode: 'single' }
+            : opt.family === 'bioemu2'
+              ? {
+                  model: opt.id,
+                  bioemu2Mode: 'equilibrium',
+                  numSamples: BIOEMU2_DEFAULT_SAMPLES,
+                  diffusionSteps: BIOEMU2_DEFAULT_STEPS,
+                  recycles: BIOEMU2_DEFAULT_RECYCLES,
+                }
+              : { model: opt.id },
         nodeLabel: opt.shortLabel,
         approxMB: opt.approxMB,
         ...(opt.nonCommercial ? { badge: 'Non-Commercial' } : {}),
@@ -209,6 +239,13 @@ export const localfoldAf2Plugin: ModelPlugin = {
       if (meta.family === 'esmfold2') {
         return `${meta.shortLabel} · single-seq · ${numOr(params.esmfold2Steps, 15)} scheduled steps`;
       }
+      if (meta.family === 'bioemu2') {
+        const samples = bioemu2Samples(params);
+        const mode = params.bioemu2Mode === 'structure' ? 'structure' : 'equilibrium';
+        const steps = numOr(params.diffusionSteps, BIOEMU2_DEFAULT_STEPS);
+        const bioRec = numOr(params.recycles, BIOEMU2_DEFAULT_RECYCLES);
+        return `${meta.shortLabel} · ${mode} · ${samples} sample${samples === 1 ? '' : 's'} · ${steps} steps · ${bioRec} rec · ${msaTag}`;
+      }
       if (meta.family === 'af3') {
         const steps = numOr(params.diffusionSteps, 25);
         return `LocalFold · ${msaTag} · ${steps} steps · ${rec} rec`;
@@ -231,11 +268,13 @@ export const localfoldAf2Plugin: ModelPlugin = {
     const msaMode = String(ctx.params.msaMode ?? 'single');
     const usesColabFold =
       meta.family !== 'esmfold2' && (msaMode === 'mmseqs2' || msaMode === 'target-only');
+    // BioEmu2 emits one fold + structure per sampled conformer of every folded sequence.
+    const conformers = meta.family === 'bioemu2' ? bioemu2Samples(ctx.params) : 1;
     return {
       estimatedVramMB: manifest.estimatedVramMB,
       estimatedDownloadMB: meta.approxMB,
       workItems,
-      outputCardinality: { folds: workItems, structure: workItems },
+      outputCardinality: { folds: workItems * conformers, structure: workItems * conformers },
       stageBreakdown: { fold: workItems },
       ...(usesColabFold
         ? {

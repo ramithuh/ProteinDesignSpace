@@ -124,6 +124,8 @@ export const LOCALFOLD_MODEL_ALIASES: Record<string, string> = {
   ef2: 'ef2-fast-300m',
   'ef2-300m': 'ef2-fast-300m',
   'ef2-600m': 'ef2-fast-600m',
+  bioemu: 'bioemu2',
+  'bioemu-2': 'bioemu2',
 };
 
 export interface FlowAliasResolution {

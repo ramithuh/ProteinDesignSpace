@@ -485,7 +485,7 @@ export function estimateRunRequirements(
           label: meta.label,
           approxMB,
           estimatedVramMB:
-            meta.family === 'af3'
+            meta.family === 'af3' || meta.family === 'bioemu2'
               ? 1800
               : meta.family === 'af2-multimer'
                 ? 1500

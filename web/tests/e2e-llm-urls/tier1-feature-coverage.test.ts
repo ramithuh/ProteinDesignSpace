@@ -422,10 +422,10 @@ describe('Tier 1 — Core Feature Coverage (55 cases across F1–F10)', () => {
       }
     });
 
-    it('T1-F6-02: /llms.txt documents all 20 LOCALFOLD_MODEL_OPTIONS and all 3 MPNN_VARIANT_OPTIONS', async () => {
+    it('T1-F6-02: /llms.txt documents all 21 LOCALFOLD_MODEL_OPTIONS and all 3 MPNN_VARIANT_OPTIONS', async () => {
       const { implemented, text } = await generateLiveLlmsTxt();
       expect(implemented).toBe(true);
-      expect(registryNs.LOCALFOLD_MODEL_OPTIONS).toHaveLength(20);
+      expect(registryNs.LOCALFOLD_MODEL_OPTIONS).toHaveLength(21);
       for (const opt of registryNs.LOCALFOLD_MODEL_OPTIONS) {
         expect(text!, `Missing LocalFold model ${opt.id}`).toContain(opt.id);
       }

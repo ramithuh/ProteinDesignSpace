@@ -2,6 +2,12 @@
 // for the model-agnostic denovo.run node-graph canvas.
 
 import { ADAPTER_REGISTRY, LOCALFOLD_MODEL_OPTIONS } from './registry';
+import {
+  BIOEMU2_DEFAULT_RECYCLES,
+  BIOEMU2_DEFAULT_SAMPLES,
+  BIOEMU2_DEFAULT_STEPS,
+  BIOEMU2_MAX_RECYCLES,
+} from './bioemu2-constants';
 import { getDefaultParamsFromSchema } from './param-schema';
 import { validateNodeParams } from './param-validation';
 import { getActivePluginRegistry } from '$lib/kernel/active-registry';
@@ -115,6 +121,15 @@ export function sanitizeParamsOnModeSwitch(
     const nextMeta = LOCALFOLD_MODEL_OPTIONS.find((m) => m.id === normalizedNextMode);
     next.model = normalizedNextMode;
 
+    if (prevMeta?.family === 'bioemu2' && nextMeta?.family !== 'bioemu2') {
+      // Leaving BioEmu2: drop its private params and its family defaults.
+      delete next.bioemu2Mode;
+      delete next.numSamples;
+      delete next.ligandSmiles;
+      if (Number(next.diffusionSteps) === BIOEMU2_DEFAULT_STEPS) delete next.diffusionSteps;
+      if (Number(next.recycles) === BIOEMU2_DEFAULT_RECYCLES) delete next.recycles;
+    }
+
     if (nextMeta?.family === 'esmfold2') {
       next.msaMode = 'single';
       delete next.msaA3mText;
@@ -124,6 +139,22 @@ export function sanitizeParamsOnModeSwitch(
     }
 
     delete next.esmfold2Steps;
+
+    if (nextMeta?.family === 'bioemu2') {
+      delete next.tolerance;
+      if (prevMeta?.family !== 'bioemu2') {
+        // BioEmu2 has its own dials: 50 steps (upstream 200), 4 trunk passes, 5 conformers.
+        next.diffusionSteps = BIOEMU2_DEFAULT_STEPS;
+        next.recycles = BIOEMU2_DEFAULT_RECYCLES;
+        next.numSamples = next.numSamples ?? BIOEMU2_DEFAULT_SAMPLES;
+        next.bioemu2Mode = next.bioemu2Mode ?? 'equilibrium';
+      }
+      const bioRec = Number(next.recycles ?? BIOEMU2_DEFAULT_RECYCLES);
+      if (Number.isFinite(bioRec) && bioRec > BIOEMU2_MAX_RECYCLES) {
+        next.recycles = BIOEMU2_MAX_RECYCLES;
+      }
+      return next;
+    }
     const nextMaxRec =
       nextMeta && (normalizedNextMode === 'mol1' || nextMeta.family === 'af2-multimer') ? 20 : 10;
     const curRec = Number(next.recycles ?? 1);

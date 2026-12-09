@@ -525,6 +525,11 @@ export function formatNodeParamSummary(
       if (meta.family === 'esmfold2') {
         return `${meta.shortLabel} · ${num(p.esmfold2Steps, 15)} steps · ${capTag}`;
       }
+      if (meta.family === 'bioemu2') {
+        const samples = num(p.numSamples, 5);
+        const mode = p.bioemu2Mode === 'structure' ? 'structure' : 'equilibrium';
+        return `BioEmu2 ${mode} · ${samples} sample${samples === 1 ? '' : 's'} · ${num(p.diffusionSteps, 50)}st · ${msaTag} · ${capTag}`;
+      }
       if (meta.family === 'af3') {
         const steps = num(p.diffusionSteps, 25);
         return `${msaTag} · ${steps}st · ${rec} rec · ${capTag}`;
