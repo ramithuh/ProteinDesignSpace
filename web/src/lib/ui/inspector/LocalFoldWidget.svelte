@@ -1,14 +1,22 @@
 <script lang="ts">
   import { ESMFOLD2_STEPS, LOCALFOLD_MODEL_OPTIONS } from '$lib/engine/registry';
   import {
+    BIOEMU2_DEFAULT_LAG_NS,
+    BIOEMU2_DEFAULT_PROPAGATION_STEPS,
     BIOEMU2_DEFAULT_RECYCLES,
     BIOEMU2_DEFAULT_SAMPLES,
     BIOEMU2_DEFAULT_STEPS,
+    BIOEMU2_DEFAULT_TRAJECTORIES,
+    BIOEMU2_LAG_PRESETS_NS,
+    BIOEMU2_MAX_PROPAGATION_STEPS,
     BIOEMU2_MAX_RECYCLES,
+    BIOEMU2_MAX_TRAJECTORIES,
     BIOEMU2_STEPS,
     BIOEMU2_UPSTREAM_STEPS,
+    formatBioemu2LagNs,
+    type Bioemu2Mode,
   } from '$lib/engine/bioemu2-constants';
-  import { sanitizeParamsOnModeSwitch } from '$lib/engine/graph-utils';
+  import { sanitizeParamsOnModeSwitch, switchBioemu2Mode } from '$lib/engine/graph-utils';
   import { resolveSequenceCapMode, type NodeFlowInfo } from '$lib/engine/batch-flow';
   import { parseCandidateProteinChains } from '$lib/engine/localfold-msa';
   import {
@@ -171,6 +179,23 @@
       ? [...BIOEMU2_STEPS]
       : [...BIOEMU2_STEPS, lfBioemu2Steps].sort((a, b) => a - b),
   );
+  let lfBioemu2Mode = $derived<Bioemu2Mode>(
+    node.params.bioemu2Mode === 'structure' || node.params.bioemu2Mode === 'propagation'
+      ? node.params.bioemu2Mode
+      : 'equilibrium',
+  );
+  // MD propagation reads the template port / inline upload as its starting structure x0.
+  let lfIsPropagation = $derived(lfIsBioemu2 && lfBioemu2Mode === 'propagation');
+  let lfTrajectoriesSpec = $derived({
+    ...NUMERIC_SPECS['localfold-af2'].numSamples,
+    max: BIOEMU2_MAX_TRAJECTORIES,
+    defaultValue: BIOEMU2_DEFAULT_TRAJECTORIES,
+  });
+  let lfTrajectories = $derived(Number(node.params.numSamples ?? BIOEMU2_DEFAULT_TRAJECTORIES));
+  let lfPropagationSteps = $derived(
+    Number(node.params.propagationSteps ?? BIOEMU2_DEFAULT_PROPAGATION_STEPS),
+  );
+  let lfLagNs = $derived(Number(node.params.propagationLagNs ?? BIOEMU2_DEFAULT_LAG_NS));
   let lfIsTemplateCapable = $derived(isLocalFoldTemplateCapable(lfModelId));
   let lfTemplateFamily = $derived(localFoldTemplateFamily(lfModelId));
   let hasConnectedTemplatePort = $derived(Boolean(hasTemplatePort));
@@ -228,6 +253,29 @@
         },
       });
       if (!src) return { kind: 'none' };
+      if (lfIsPropagation) {
+        // x0 is matched atom-by-atom when the node runs; here only the cheap checks.
+        const granularity = hasConnectedTemplatePort ? upstreamTemplate?.atomGranularity : undefined;
+        if (granularity && granularity !== 'all-atom') {
+          return {
+            kind: 'error',
+            message: `MD propagation needs an all-atom starting structure, but the connected structure is ${granularity}. Rebuild side chains with PULCHRA or cg2all first.`,
+          };
+        }
+        const x0 = parseTemplateStructure(src.text);
+        return {
+          kind: 'ready',
+          sourceKind: src.sourceKind,
+          format: x0.format,
+          chainCount: x0.chains.length,
+          totalResidues: x0.totalResidues,
+          bothProvided: src.bothProvided,
+          matchedResidues: null,
+          totalQueryResidues: null,
+          coveragePct: null,
+          warnings: [...src.warnings],
+        };
+      }
       const policy = getLocalFoldTemplateDialectPolicy(lfModelId);
       const parsed = parseTemplateStructure(src.text, {
         altlocFirst: policy.altlocFirst,
@@ -333,27 +381,90 @@
     Mode
     <select
       {disabled}
-      value={node.params.bioemu2Mode === 'structure' ? 'structure' : 'equilibrium'}
-      onchange={(e) => onSetParam('bioemu2Mode', e.currentTarget.value)}
+      value={lfBioemu2Mode}
+      onchange={(e) => {
+        const flushed = onFlushPendingTextCommit();
+        const baseParams = flushed && flushed.nodeId === node.id ? flushed.params : node.params;
+        onUpdate(node.id, switchBioemu2Mode(baseParams, e.currentTarget.value as Bioemu2Mode));
+      }}
     >
       <option value="equilibrium">Equilibrium ensemble</option>
       <option value="structure">Structure prediction</option>
+      <option value="propagation">MD Propagation</option>
     </select>
     <span class="field-hint">
-      Equilibrium samples the conformational ensemble; Structure sharpens sampling toward one predicted fold. No confidence head (no pLDDT / PAE).
+      {#if lfIsPropagation}
+        MD Propagation steps forward in time from an all-atom starting structure (x₀): each frame is one lag time after the previous. No confidence head (no pLDDT / PAE).
+      {:else}
+        Equilibrium samples the conformational ensemble; Structure sharpens sampling toward one predicted fold. No confidence head (no pLDDT / PAE).
+      {/if}
     </span>
   </label>
-  <label>
-    Samples (conformers)
-    <NumericInput
-      {disabled}
-      ariaLabel="BioEmu2 samples"
-      spec={NUMERIC_SPECS['localfold-af2'].numSamples}
-      value={Number(node.params.numSamples ?? BIOEMU2_DEFAULT_SAMPLES)}
-      onChange={(v) => onSetParam('numSamples', v)}
-    />
-    <span class="field-hint">Conformers per sequence (1–16); each becomes its own structure.</span>
-  </label>
+  {#if lfIsPropagation}
+    <label>
+      Trajectories
+      <NumericInput
+        {disabled}
+        ariaLabel="BioEmu2 trajectories"
+        spec={lfTrajectoriesSpec}
+        value={lfTrajectories}
+        onChange={(v) => onSetParam('numSamples', v)}
+      />
+      <span class="field-hint">Independent trajectories from x₀ (1–{BIOEMU2_MAX_TRAJECTORIES}).</span>
+    </label>
+    <label>
+      Trajectory steps
+      <NumericInput
+        {disabled}
+        ariaLabel="BioEmu2 trajectory steps"
+        spec={NUMERIC_SPECS['localfold-af2'].propagationSteps}
+        value={lfPropagationSteps}
+        onChange={(v) => onSetParam('propagationSteps', v)}
+      />
+      <span class="field-hint">
+        Frames per trajectory (1–{BIOEMU2_MAX_PROPAGATION_STEPS}); {lfTrajectories} × {lfPropagationSteps} = {lfTrajectories * lfPropagationSteps} structures.
+      </span>
+    </label>
+    <label class="full">
+      Lag time (ns)
+      <NumericInput
+        {disabled}
+        ariaLabel="BioEmu2 lag time in nanoseconds"
+        spec={NUMERIC_SPECS['localfold-af2'].propagationLagNs}
+        value={lfLagNs}
+        onChange={(v) => onSetParam('propagationLagNs', v)}
+      />
+      <span class="field-hint">
+        Simulated time between frames; the last frame is {formatBioemu2LagNs(lfLagNs * lfPropagationSteps)} after x₀.
+      </span>
+    </label>
+    <div class="full lag-presets" role="group" aria-label="Lag time presets">
+      {#each BIOEMU2_LAG_PRESETS_NS as preset (preset)}
+        <button
+          type="button"
+          class="mini-btn"
+          class:is-active={lfLagNs === preset}
+          aria-pressed={lfLagNs === preset}
+          {disabled}
+          onclick={() => onSetParam('propagationLagNs', preset)}
+        >
+          {formatBioemu2LagNs(preset)}
+        </button>
+      {/each}
+    </div>
+  {:else}
+    <label>
+      Samples (conformers)
+      <NumericInput
+        {disabled}
+        ariaLabel="BioEmu2 samples"
+        spec={NUMERIC_SPECS['localfold-af2'].numSamples}
+        value={Number(node.params.numSamples ?? BIOEMU2_DEFAULT_SAMPLES)}
+        onChange={(v) => onSetParam('numSamples', v)}
+      />
+      <span class="field-hint">Conformers per sequence (1–16); each becomes its own structure.</span>
+    </label>
+  {/if}
   <label>
     Diffusion steps
     <select
@@ -594,11 +705,25 @@
   </div>
 {/if}
 
-{#if hasAnyTemplate && !lfIsTemplateCapable}
+{#if hasAnyTemplate && !lfIsTemplateCapable && !lfIsPropagation}
   <div class="full lf-err-banner" role="alert">
     <span>
       <b>{lfMeta.shortLabel}</b> is template-free and cannot use structural templates.
     </span>
+    {#if lfIsBioemu2}
+      <button
+        type="button"
+        class="mini-btn"
+        {disabled}
+        onclick={() => {
+          const flushed = onFlushPendingTextCommit();
+          const baseParams = flushed && flushed.nodeId === node.id ? flushed.params : node.params;
+          onUpdate(node.id, switchBioemu2Mode(baseParams, 'propagation'));
+        }}
+      >
+        Use as MD starting structure
+      </button>
+    {/if}
     <button
       type="button"
       class="mini-btn"
@@ -625,10 +750,10 @@
   </div>
 {/if}
 
-{#if !lfIsBioemu2 || hasAnyTemplate}
-<details class="adv-details full" open={hasAnyTemplate}>
+{#if !lfIsBioemu2 || hasAnyTemplate || lfIsPropagation}
+<details class="adv-details full" open={hasAnyTemplate || lfIsPropagation}>
   <summary>
-    Structural template (PDB / mmCIF)
+    {lfIsPropagation ? 'Starting structure (x₀)' : 'Structural template (PDB / mmCIF)'}
     {#if hasConnectedTemplatePort}
       <span class="adv-badge">Port</span>
     {:else if hasMissingTemplateUpload}
@@ -638,6 +763,17 @@
     {/if}
   </summary>
   <div class="adv-fields tpl-fields">
+    {#if lfIsPropagation}
+      {#if hasAnyTemplate}
+        <span class="field-hint full">
+          Trajectories start from this structure. It must be all-atom and match the sequence (and any ligands) of this node.
+        </span>
+      {:else}
+        <span class="field-hint warn full" role="alert">
+          No starting structure yet: connect a Fold, PULCHRA, cg2all, or PDB node to the <code>template</code> port, or upload a PDB / mmCIF below. It must be all-atom and match the sequence.
+        </span>
+      {/if}
+    {/if}
     {#if hasConnectedTemplatePort}
       <div class="full tpl-port-banner" role="status">
         <span>
@@ -736,7 +872,9 @@
         spellcheck="false"
         class:input-error={templatePreview.kind === 'error' || Boolean(templateUploadError)}
         {disabled}
-        placeholder="Optional inline PDB ATOM or mmCIF _atom_site template (used when no template port is wired)…"
+        placeholder={lfIsPropagation
+          ? 'All-atom PDB ATOM or mmCIF _atom_site starting structure (used when no template port is wired)…'
+          : 'Optional inline PDB ATOM or mmCIF _atom_site template (used when no template port is wired)…'}
         value={templatePdbTextDraft}
         oninput={(e) => onScheduleTextParam('templatePdbText', e.currentTarget.value)}
         onblur={onFlushPendingTextCommit}
@@ -749,7 +887,9 @@
       {#if templatePreview.kind === 'error'}
         <span class="field-hint err" role="alert">{templatePreview.message}</span>
       {:else if templatePreview.kind === 'pending-port'}
-        <span class="field-hint">Template will be resolved when the upstream structure runs.</span>
+        <span class="field-hint">
+          {lfIsPropagation ? 'Starting structure' : 'Template'} will be resolved when the upstream structure runs.
+        </span>
       {:else if templatePreview.kind === 'ready'}
         <span class="field-hint ok">
           ✓ {templatePreview.format.toUpperCase()} ({templatePreview.sourceKind}) ·
@@ -1103,6 +1243,15 @@
     border: 1px solid var(--warn-border);
     padding: 6px 8px;
     border-radius: 5px;
+  }
+  .lag-presets {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+  .lag-presets .mini-btn.is-active {
+    border-color: var(--accent, var(--text-primary));
+    font-weight: 600;
   }
   .mini-btn {
     background: var(--bg-surface);

@@ -20,6 +20,13 @@ import {
   BIOEMU2_DEFAULT_STEPS,
   BIOEMU2_MAX_RECYCLES,
   BIOEMU2_MAX_SAMPLES,
+  BIOEMU2_DEFAULT_LAG_NS,
+  BIOEMU2_DEFAULT_PROPAGATION_STEPS,
+  BIOEMU2_DEFAULT_TRAJECTORIES,
+  BIOEMU2_MAX_LAG_NS,
+  BIOEMU2_MAX_PROPAGATION_STEPS,
+  BIOEMU2_MAX_TRAJECTORIES,
+  BIOEMU2_MIN_LAG_NS,
   type Bioemu2Mode,
 } from './bioemu2-constants';
 import {
@@ -3869,8 +3876,14 @@ export interface LocalFoldEffectiveConfig {
   ligandSmiles: string[];
   /** BioEmu2 sampling mode (`equilibrium` ensemble vs sharpened `structure`). */
   bioemu2Mode: Bioemu2Mode;
-  /** BioEmu2 conformers per sequence (1 for every other family). */
+  /** BioEmu2 conformers per sequence (1 for every other family); trajectories in propagation mode. */
   numSamples: number;
+  /** True for BioEmu2 MD propagation: the template source is the starting structure x0, not a template. */
+  isBioemu2Propagation: boolean;
+  /** Frames per BioEmu2 propagation trajectory (1 outside propagation mode). */
+  propagationSteps: number;
+  /** Lag time between consecutive BioEmu2 propagation frames, in ns. */
+  propagationLagNs: number;
   hasHoloContext: boolean;
   requestedEsmfold2Steps: number;
   effectiveEsmfold2Steps: number;
@@ -3944,17 +3957,34 @@ export function resolveLocalFoldEffectiveConfig(
     Math.min(200, Number.isFinite(parsedDiff) ? Math.round(parsedDiff) : defaultDiff),
   );
 
-  const bioemu2Mode: Bioemu2Mode = p.bioemu2Mode === 'structure' ? 'structure' : 'equilibrium';
-  const parsedSamples = Number(p.numSamples ?? BIOEMU2_DEFAULT_SAMPLES);
+  const bioemu2Mode: Bioemu2Mode =
+    p.bioemu2Mode === 'structure' || p.bioemu2Mode === 'propagation' ? p.bioemu2Mode : 'equilibrium';
+  const isBioemu2Propagation = isBioemu2 && bioemu2Mode === 'propagation';
+  // In propagation mode `numSamples` counts trajectories (default 1, at most 8).
+  const defaultSamples = isBioemu2Propagation ? BIOEMU2_DEFAULT_TRAJECTORIES : BIOEMU2_DEFAULT_SAMPLES;
+  const maxSamples = isBioemu2Propagation ? BIOEMU2_MAX_TRAJECTORIES : BIOEMU2_MAX_SAMPLES;
+  const parsedSamples = Number(p.numSamples ?? defaultSamples);
   const numSamples = isBioemu2
     ? Math.max(
         1,
+        Math.min(maxSamples, Number.isFinite(parsedSamples) ? Math.round(parsedSamples) : defaultSamples),
+      )
+    : 1;
+  const parsedPropSteps = Number(p.propagationSteps ?? BIOEMU2_DEFAULT_PROPAGATION_STEPS);
+  const propagationSteps = isBioemu2Propagation
+    ? Math.max(
+        1,
         Math.min(
-          BIOEMU2_MAX_SAMPLES,
-          Number.isFinite(parsedSamples) ? Math.round(parsedSamples) : BIOEMU2_DEFAULT_SAMPLES,
+          BIOEMU2_MAX_PROPAGATION_STEPS,
+          Number.isFinite(parsedPropSteps) ? Math.round(parsedPropSteps) : BIOEMU2_DEFAULT_PROPAGATION_STEPS,
         ),
       )
     : 1;
+  const parsedLag = Number(p.propagationLagNs ?? BIOEMU2_DEFAULT_LAG_NS);
+  const propagationLagNs =
+    Number.isFinite(parsedLag) && parsedLag > 0
+      ? Math.max(BIOEMU2_MIN_LAG_NS, Math.min(BIOEMU2_MAX_LAG_NS, parsedLag))
+      : BIOEMU2_DEFAULT_LAG_NS;
   const ligandSmiles = isBioemu2 ? parseLigandSmiles(p.ligandSmiles) : [];
 
   const rawMsaMode = isEsmfold2 ? 'single' : String(p.msaMode ?? 'single').trim();
@@ -4036,6 +4066,9 @@ export function resolveLocalFoldEffectiveConfig(
     ligandSmiles,
     bioemu2Mode,
     numSamples,
+    isBioemu2Propagation,
+    propagationSteps,
+    propagationLagNs,
     hasHoloContext,
     requestedEsmfold2Steps,
     effectiveEsmfold2Steps,

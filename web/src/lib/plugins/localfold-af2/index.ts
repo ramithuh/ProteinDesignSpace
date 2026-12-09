@@ -2,10 +2,18 @@
 
 import { ADAPTER_REGISTRY, LOCALFOLD_MODEL_OPTIONS } from '$lib/engine/registry';
 import {
+  BIOEMU2_DEFAULT_LAG_NS,
+  BIOEMU2_DEFAULT_PROPAGATION_STEPS,
   BIOEMU2_DEFAULT_RECYCLES,
   BIOEMU2_DEFAULT_SAMPLES,
   BIOEMU2_DEFAULT_STEPS,
+  BIOEMU2_DEFAULT_TRAJECTORIES,
+  BIOEMU2_MAX_LAG_NS,
+  BIOEMU2_MAX_PROPAGATION_STEPS,
   BIOEMU2_MAX_SAMPLES,
+  BIOEMU2_MAX_TRAJECTORIES,
+  BIOEMU2_MIN_LAG_NS,
+  formatBioemu2LagNs,
 } from '$lib/engine/bioemu2-constants';
 import { getLegacyModelCardForAdapter } from '$lib/engine/model-cards';
 import { computeUploadDigest, isValidSha256Hex } from '$lib/engine/param-validation';
@@ -20,12 +28,32 @@ const TEMPLATE_UPLOAD_META_KEYS = new Set([
 ]);
 const INLINE_TEMPLATE_SHARE_LIMIT = 1500;
 
-/** BioEmu2 conformers per sequence (1 for every other LocalFold family). */
+/**
+ * BioEmu2 conformers per sequence (1 for every other LocalFold family). In MD propagation
+ * mode the same param counts trajectories (default 1, at most 8).
+ */
 function bioemu2Samples(params: Record<string, unknown>): number {
+  const propagation = params.bioemu2Mode === 'propagation';
+  const fallback = propagation ? BIOEMU2_DEFAULT_TRAJECTORIES : BIOEMU2_DEFAULT_SAMPLES;
+  const max = propagation ? BIOEMU2_MAX_TRAJECTORIES : BIOEMU2_MAX_SAMPLES;
+  return Math.max(1, Math.min(max, Math.round(numOr(params.numSamples, fallback))));
+}
+
+/** Frames per BioEmu2 propagation trajectory (frames 1..steps; the start x0 is not re-emitted). */
+function bioemu2PropagationSteps(params: Record<string, unknown>): number {
+  if (params.bioemu2Mode !== 'propagation') return 1;
   return Math.max(
     1,
-    Math.min(BIOEMU2_MAX_SAMPLES, Math.round(numOr(params.numSamples, BIOEMU2_DEFAULT_SAMPLES))),
+    Math.min(
+      BIOEMU2_MAX_PROPAGATION_STEPS,
+      Math.round(numOr(params.propagationSteps, BIOEMU2_DEFAULT_PROPAGATION_STEPS)),
+    ),
   );
+}
+
+function bioemu2LagNs(params: Record<string, unknown>): number {
+  const lag = numOr(params.propagationLagNs, BIOEMU2_DEFAULT_LAG_NS);
+  return lag > 0 ? Math.max(BIOEMU2_MIN_LAG_NS, Math.min(BIOEMU2_MAX_LAG_NS, lag)) : BIOEMU2_DEFAULT_LAG_NS;
 }
 
 function numOr(val: unknown, fallback: number): number {
@@ -194,6 +222,10 @@ export const localfoldAf2Plugin: ModelPlugin = {
       'bioemu2',
       'ensemble',
       'conformational',
+      'md',
+      'dynamics',
+      'trajectory',
+      'propagation',
       'fold',
     ],
     buildSubGroups: () =>
@@ -241,8 +273,13 @@ export const localfoldAf2Plugin: ModelPlugin = {
       }
       if (meta.family === 'bioemu2') {
         const samples = bioemu2Samples(params);
-        const mode = params.bioemu2Mode === 'structure' ? 'structure' : 'equilibrium';
         const steps = numOr(params.diffusionSteps, BIOEMU2_DEFAULT_STEPS);
+        if (params.bioemu2Mode === 'propagation') {
+          // e.g. `BioEmu2 MD · 5×10ns · 50 steps` (frames × lag, then diffusion steps per frame)
+          const trajTag = samples === 1 ? '' : ` · ${samples} traj`;
+          return `${meta.shortLabel} MD${trajTag} · ${bioemu2PropagationSteps(params)}×${formatBioemu2LagNs(bioemu2LagNs(params))} · ${steps} steps`;
+        }
+        const mode = params.bioemu2Mode === 'structure' ? 'structure' : 'equilibrium';
         const bioRec = numOr(params.recycles, BIOEMU2_DEFAULT_RECYCLES);
         return `${meta.shortLabel} · ${mode} · ${samples} sample${samples === 1 ? '' : 's'} · ${steps} steps · ${bioRec} rec · ${msaTag}`;
       }
@@ -268,8 +305,10 @@ export const localfoldAf2Plugin: ModelPlugin = {
     const msaMode = String(ctx.params.msaMode ?? 'single');
     const usesColabFold =
       meta.family !== 'esmfold2' && (msaMode === 'mmseqs2' || msaMode === 'target-only');
-    // BioEmu2 emits one fold + structure per sampled conformer of every folded sequence.
-    const conformers = meta.family === 'bioemu2' ? bioemu2Samples(ctx.params) : 1;
+    // BioEmu2 emits one fold + structure per sampled conformer of every folded sequence; MD
+    // propagation emits `propagationSteps` frames for each of its `numSamples` trajectories.
+    const conformers =
+      meta.family === 'bioemu2' ? bioemu2Samples(ctx.params) * bioemu2PropagationSteps(ctx.params) : 1;
     return {
       estimatedVramMB: manifest.estimatedVramMB,
       estimatedDownloadMB: meta.approxMB,

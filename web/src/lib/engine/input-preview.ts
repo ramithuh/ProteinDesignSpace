@@ -2617,6 +2617,8 @@ export function compileNodeInputPreview(
       dnaSeqs,
       rnaSeqs,
     } = baseCfg;
+    // BioEmu2 MD propagation reads the template source as its starting structure x0.
+    const templateUsable = baseCfg.isTemplateCapable || baseCfg.isBioemu2Propagation;
     if (baseCfg.templateSourceError && (templateInput || !hasWiredTemplatePort)) {
       availability = 'error';
       pushIssue({
@@ -2653,6 +2655,10 @@ export function compileNodeInputPreview(
       if (meta.family === 'bioemu2') {
         foldSettings.bioemu2Mode = baseCfg.bioemu2Mode;
         foldSettings.numSamples = baseCfg.numSamples;
+        if (baseCfg.isBioemu2Propagation) {
+          foldSettings.propagationSteps = baseCfg.propagationSteps;
+          foldSettings.propagationLagNs = baseCfg.propagationLagNs;
+        }
         if (baseCfg.ligandSmiles.length > 0) foldSettings.ligandSmiles = baseCfg.ligandSmiles;
       }
     }
@@ -2663,7 +2669,7 @@ export function compileNodeInputPreview(
       const hasBlockingError =
         availability === 'error' ||
         issues.some((i) => i.severity === 'error') ||
-        (!baseCfg.isTemplateCapable && (Boolean(missingTplUp) || hasWiredTemplatePort));
+        (!templateUsable && (Boolean(missingTplUp) || hasWiredTemplatePort));
       if (missingUp && !hasBlockingError) {
         availability = 'pending-upstream';
         missingUpstreamNodeIds = missingIds;
@@ -2731,7 +2737,7 @@ export function compileNodeInputPreview(
           availability = 'partial';
         }
       }
-      if (!baseCfg.isTemplateCapable && (missingTplUp || hasWiredTemplatePort)) {
+      if (!templateUsable && (missingTplUp || hasWiredTemplatePort)) {
         availability = 'error';
       }
       const work = selectFoldWorkItems(seqSet, node.params);
@@ -2954,8 +2960,12 @@ export function compileNodeInputPreview(
             : {}),
           templateSpanChains: baseCfg.templateSpanChains,
         };
-        if (!baseCfg.isTemplateCapable) {
+        if (!templateUsable) {
           availability = 'error';
+        } else if (baseCfg.isBioemu2Propagation) {
+          // x0 is matched atom-by-atom against the featurised job in the worker.
+          const x0Label = baseCfg.templateSource.filename || baseCfg.templateSource.format.toUpperCase();
+          templateHeadlinePart = ` · x₀: ${x0Label}`;
         } else if (rep) {
           try {
             const tplPolicy = getLocalFoldTemplateDialectPolicy(modelKey);

@@ -1857,6 +1857,7 @@ export function getLegacyModelCardForAdapter(
         }];
         resolved.limitations = [
           'Samples conformational ensembles rather than one best structure: Equilibrium mode draws from the conformational equilibrium distribution, Structure mode sharpens sampling toward a single predicted structure. Every sample is returned as its own conformer.',
+          'MD propagation mode starts from a supplied all-atom structure (template port or uploaded PDB/mmCIF whose atoms match the sequence and ligands) and chains frames one lag time apart: Trajectories × Trajectory steps frames, each superposed onto the starting structure. Lag times from 1 ps to 1 ms are accepted (the span of the bundled lag-time embedding); frames are generative samples of the learned propagator, not an integrated physical MD simulation, and no kinetics validation is recorded in-repo.',
           'Inputs: single/multi-chain proteins with optional CCD or SMILES ligands, folded from an MSA (MMseqs2, target-only, or custom .a3m) or single-sequence.',
           'No confidence head: BioEmu2 reports no pLDDT, PAE, pTM, or ipTM, so conformers are unranked and B-factors are written as 0.',
           'Diffusion sampling is stochastic; conformers vary with the seed. denovo.run defaults to 50 diffusion steps (upstream default: 200) and 4 trunk passes (3 recycles).',

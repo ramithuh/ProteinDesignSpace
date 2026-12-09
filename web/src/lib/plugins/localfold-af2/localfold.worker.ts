@@ -27,7 +27,13 @@ import {
 } from '$lib/engine/localfold-template';
 import { esmfold2Chains, esmfold2ParamIssue } from '$lib/engine/localfold-esmfold2';
 import { computeCandidateIpsae, loadEsmfold2 } from './localfold-esmfold2';
-import { estimateBioemu2Tokens, loadBioemu2, type LoadedBioemu2 } from './localfold-bioemu2';
+import {
+  bioemu2PropagationFrameLabel,
+  estimateBioemu2Tokens,
+  loadBioemu2,
+  type LoadedBioemu2,
+} from './localfold-bioemu2';
+import { formatBioemu2LagNs } from '$lib/engine/bioemu2-constants';
 import { LOCALFOLD_MODEL_OPTIONS } from '$lib/engine/registry';
 import { selectFoldWorkItems } from '$lib/engine/bio-capabilities';
 import {
@@ -506,6 +512,8 @@ createWorkerHarness({
         esmfold2Steps: p.esmfold2Steps,
         bioemu2Mode: p.bioemu2Mode,
         numSamples: p.numSamples,
+        propagationSteps: p.propagationSteps,
+        propagationLagNs: p.propagationLagNs,
         ligandSmiles: p.ligandSmiles,
         templatePdbText: p.templatePdbText,
         templateFilename: p.templateFilename,
@@ -527,6 +535,9 @@ createWorkerHarness({
       ligandSmiles,
       bioemu2Mode,
       numSamples,
+      isBioemu2Propagation,
+      propagationSteps,
+      propagationLagNs,
       templateSpanChains,
       templateSource,
       templateSourceError,
@@ -538,19 +549,28 @@ createWorkerHarness({
       throw new Error(`Unsupported LocalFold model "${modelKey}"`);
     }
     const hasRawTemplate = hasTemplatePortInput || hasInlineTemplateOrExpectation(p);
-    if (hasRawTemplate && !baseConfig.isTemplateCapable) {
+    // BioEmu2 MD propagation takes the template port / inline upload as its starting structure
+    // x0 (matched atom-by-atom in the runner); every other BioEmu2 mode stays template-free.
+    if (isBioemu2Propagation && !hasRawTemplate) {
+      throw new Error(
+        'BioEmu2 MD propagation requires an all-atom starting structure. Connect a Fold, PULCHRA, cg2all, or PDB node to the template port, or upload a PDB/mmCIF.',
+      );
+    }
+    if (hasRawTemplate && !isBioemu2Propagation && !baseConfig.isTemplateCapable) {
       const modelShort =
         LOCALFOLD_MODEL_OPTIONS.find((m) => m.id === modelKey)?.shortLabel ?? modelKey;
       throw new LocalFoldTemplateError(
         'TEMPLATE_FREE_MODEL',
-        `Structural templates are not supported by "${modelKey}" (${modelShort} is template-free). Switch to AF2 Model 1–2, AF2-Multimer, or an AF3-family model, or remove the template.`,
+        isBioemu2
+          ? `Structural templates are not supported by "${modelKey}" (${modelShort} is template-free). Switch BioEmu2 to MD propagation mode to start from this structure, or remove the template.`
+          : `Structural templates are not supported by "${modelKey}" (${modelShort} is template-free). Switch to AF2 Model 1–2, AF2-Multimer, or an AF3-family model, or remove the template.`,
       );
     }
     assertInlineTemplateIntegrity(p, hasTemplatePortInput);
     if (templateSourceError) {
       throw new Error(templateSourceError);
     }
-    const parsedTemplate: ParsedTemplateStructure | null = templateSource
+    const parsedTemplate: ParsedTemplateStructure | null = templateSource && !isBioemu2Propagation
       ? parseTemplateStructure(templateSource.text, {
           altlocFirst: getLocalFoldTemplateDialectPolicy(modelKey).altlocFirst,
           arginines: baseConfig.templateFamily === 'af3',
@@ -821,7 +841,11 @@ createWorkerHarness({
 
     if (isBioemu2) {
       if (!gpuDevice || !loadedBioemu2) throw new Error('BioEmu2 was not initialized');
-      const totalConformers = targets.length * numSamples;
+      // MD propagation emits `propagationSteps` frames for each of its `numSamples` trajectories.
+      const totalConformers = targets.length * numSamples * propagationSteps;
+      if (isBioemu2Propagation && !templateSource) {
+        throw new Error('BioEmu2 MD propagation requires an all-atom starting structure.');
+      }
       for (let i = 0; i < targets.length; i++) {
         const target = targets[i];
         const cand = target.cand;
@@ -853,7 +877,9 @@ createWorkerHarness({
         ctx.progress(
           'fold',
           i / targets.length,
-          `Sampling ${numSamples} BioEmu2 ${bioemu2Mode} conformer${numSamples === 1 ? '' : 's'} for ${cand.id} (${parsedCand.cleanSeq.length} aa${holoTag}, ${recycles} rec, ${diffusionSteps} steps${msa.msaDepth > 1 ? `, MSA ${msa.msaDepth}` : ''})...`,
+          isBioemu2Propagation
+            ? `Propagating ${numSamples} BioEmu2 MD trajector${numSamples === 1 ? 'y' : 'ies'} × ${propagationSteps} frame${propagationSteps === 1 ? '' : 's'} (lag ${formatBioemu2LagNs(propagationLagNs)}) for ${cand.id} (${parsedCand.cleanSeq.length} aa${holoTag}, ${recycles} rec, ${diffusionSteps} steps${msa.msaDepth > 1 ? `, MSA ${msa.msaDepth}` : ''})...`
+            : `Sampling ${numSamples} BioEmu2 ${bioemu2Mode} conformer${numSamples === 1 ? '' : 's'} for ${cand.id} (${parsedCand.cleanSeq.length} aa${holoTag}, ${recycles} rec, ${diffusionSteps} steps${msa.msaDepth > 1 ? `, MSA ${msa.msaDepth}` : ''})...`,
         );
         const result = await loadedBioemu2.predict(
           gpuDevice,
@@ -872,6 +898,15 @@ createWorkerHarness({
             recycles,
             seed: target.seed,
             mode: bioemu2Mode,
+            ...(isBioemu2Propagation && templateSource
+              ? {
+                  propagation: {
+                    structureText: templateSource.text,
+                    lagNs: propagationLagNs,
+                    steps: propagationSteps,
+                  },
+                }
+              : {}),
             signal: ctx.signal,
             maxTokens: maxFoldResidues,
             onProgress: (frac, stage) =>
@@ -880,6 +915,9 @@ createWorkerHarness({
         );
         const elapsedMs = (performance.now() - foldStart) / result.conformers.length;
         const baseFoldKey = target.foldKey ?? target.sequenceKey ?? cand.key ?? cand.id;
+        const x0Warnings = result.propagation
+          ? [...(templateSource?.warnings ?? []), ...result.propagation.warnings]
+          : [];
         for (const conformer of result.conformers) {
           folds.push({
             sequenceId: cand.id,
@@ -888,7 +926,10 @@ createWorkerHarness({
             ...(target.designIndex !== undefined ? { designIndex: target.designIndex } : {}),
             ...(target.sequenceKey ? { sequenceKey: target.sequenceKey } : {}),
             // One fold per conformer: a distinct foldKey keeps every sample addressable downstream.
-            foldKey: `${baseFoldKey}::bioemu2-s${conformer.sampleIndex + 1}`,
+            foldKey:
+              conformer.trajectoryIndex !== undefined && conformer.frameIndex !== undefined
+                ? `${baseFoldKey}::bioemu2-t${conformer.trajectoryIndex + 1}-f${conformer.frameIndex + 1}`
+                : `${baseFoldKey}::bioemu2-s${conformer.sampleIndex + 1}`,
             seed: target.seed,
             sequence: result.sequence,
             foldModelId: `localfold-${modelKey}-int5`,
@@ -915,6 +956,7 @@ createWorkerHarness({
               recyclesRun: recycles,
               msaMode,
               msaDepth: msa.msaDepth,
+              ...(x0Warnings.length > 0 ? { warnings: x0Warnings } : {}),
             },
             elapsedMs,
           });
@@ -922,7 +964,7 @@ createWorkerHarness({
         ctx.progress(
           'fold',
           (i + 1) / targets.length,
-          `BioEmu2 ${cand.id}: ${folds.length}/${totalConformers} conformers`,
+          `BioEmu2 ${cand.id}: ${folds.length}/${totalConformers} ${isBioemu2Propagation ? 'frames' : 'conformers'}`,
         );
       }
     } else if (isEsmfold2) {
@@ -1477,6 +1519,7 @@ createWorkerHarness({
         tolerance: isAf3 || isEsmfold2 || isBioemu2 ? null : tolerance,
         diffusionSteps: isAf3 || isBioemu2 ? diffusionSteps : null,
         ...(isBioemu2 ? { bioemu2Mode, numSamples, ligandSmiles } : {}),
+        ...(isBioemu2Propagation ? { propagationSteps, propagationLagNs } : {}),
         maxSequences: maxSeqs,
         ...(isMultiBackbone ? { maxTotalFolds } : {}),
         seed,
@@ -1513,7 +1556,7 @@ createWorkerHarness({
 
     const out: FoldedStructure = {
       kind: 'FoldedStructure',
-      id: `folds-${modelKey}-${seqSet.id}-${isEsmfold2 ? `d${effectiveEsmfold2Steps}` : isBioemu2 ? `n${numSamples}-d${diffusionSteps}-r${recycles}` : `r${recycles}`}-${runHash}`,
+      id: `folds-${modelKey}-${seqSet.id}-${isEsmfold2 ? `d${effectiveEsmfold2Steps}` : isBioemu2 ? `n${numSamples}${isBioemu2Propagation ? `x${propagationSteps}` : ''}-d${diffusionSteps}-r${recycles}` : `r${recycles}`}-${runHash}`,
       parentStructureId: seqSet.parentStructureId,
       sourceStructureId,
       collectionKind,
@@ -1550,14 +1593,25 @@ createWorkerHarness({
             : `pLDDT ${scoreVal.toFixed(1)}`
           : 'no confidence';
       // BioEmu2 emits one conformer per sample: keep ids unique and label each "Sample k/N".
+      // MD propagation frames are laid out trajectory by trajectory and labelled by simulated time.
       const sampleNo = (fold.sampleIndex ?? 0) + 1;
+      const bioemu2Label = isBioemu2Propagation
+        ? bioemu2PropagationFrameLabel(
+            fold.sequenceId,
+            {
+              trajectoryIndex: Math.floor((fold.sampleIndex ?? 0) / propagationSteps),
+              frameIndex: (fold.sampleIndex ?? 0) % propagationSteps,
+            },
+            { trajectories: numSamples, steps: propagationSteps, lagNs: propagationLagNs },
+          )
+        : `${fold.sequenceId} · BioEmu2 · Sample ${sampleNo}/${numSamples}`;
       return {
         kind: 'StructureArtifact',
         id: isBioemu2
           ? `foldstruct-${modelKey}-${fold.sequenceId}-s${sampleNo}-${runHash}`
           : `foldstruct-${modelKey}-${fold.sequenceId}-${runHash}`,
         label: isBioemu2
-          ? `${fold.sequenceId} · BioEmu2 · Sample ${sampleNo}/${numSamples}`
+          ? bioemu2Label
           : `${fold.sequenceId} (${modelKey}, ${confTag})`,
         sourceModelId: 'localfold-af2',
         parentStructureId: fold.sourceStructureId ?? sourceStructureId,

@@ -3,10 +3,17 @@
 import type { AdapterManifest, AdapterParamOption, CampaignState, WorkflowGraph } from './types';
 import { validateResidueMappingSyntax } from './param-schema';
 import {
+  BIOEMU2_DEFAULT_LAG_NS,
+  BIOEMU2_DEFAULT_PROPAGATION_STEPS,
   BIOEMU2_DEFAULT_SAMPLES,
+  BIOEMU2_MAX_LAG_NS,
+  BIOEMU2_MAX_PROPAGATION_STEPS,
   BIOEMU2_MAX_RECYCLES,
   BIOEMU2_MAX_SAMPLES,
+  BIOEMU2_MAX_TRAJECTORIES,
+  BIOEMU2_MIN_LAG_NS,
   BIOEMU2_MODES,
+  isBioemu2PropagationParams,
 } from './bioemu2-constants';
 import {
   hasInlineTemplateOrExpectation,
@@ -111,6 +118,14 @@ export {
   BIOEMU2_DEFAULT_SAMPLES,
   BIOEMU2_MAX_SAMPLES,
   BIOEMU2_MODES,
+  BIOEMU2_DEFAULT_TRAJECTORIES,
+  BIOEMU2_MAX_TRAJECTORIES,
+  BIOEMU2_DEFAULT_PROPAGATION_STEPS,
+  BIOEMU2_MAX_PROPAGATION_STEPS,
+  BIOEMU2_DEFAULT_LAG_NS,
+  BIOEMU2_LAG_PRESETS_NS,
+  BIOEMU2_MIN_LAG_NS,
+  BIOEMU2_MAX_LAG_NS,
 } from './bioemu2-constants';
 
 export interface LocalFoldModelMeta {
@@ -3154,9 +3169,10 @@ export const ADAPTER_REGISTRY: Record<string, AdapterManifest> = {
         options: [
           { value: 'equilibrium', label: 'Equilibrium ensemble' },
           { value: 'structure', label: 'Structure prediction' },
+          { value: 'propagation', label: 'MD propagation' },
         ],
         description:
-          'BioEmu2 only: sample the conformational equilibrium ensemble, or sharpen sampling toward a single predicted structure.',
+          'BioEmu2 only: sample the conformational equilibrium ensemble, sharpen sampling toward a single predicted structure, or propagate MD-like trajectories forward in time from an all-atom starting structure (template port or uploaded PDB).',
       },
       {
         key: 'numSamples',
@@ -3167,8 +3183,35 @@ export const ADAPTER_REGISTRY: Record<string, AdapterManifest> = {
         min: 1,
         max: BIOEMU2_MAX_SAMPLES,
         step: 1,
-        upstreamDefaultHint: 'BioEmu2 only (default: 5)',
-        description: 'BioEmu2 only: number of conformers sampled per input sequence.',
+        upstreamDefaultHint: 'BioEmu2 only (default: 5; MD propagation: 1 trajectory)',
+        description:
+          'BioEmu2 only: number of conformers sampled per input sequence. In MD propagation mode this is the number of independent trajectories (1–8).',
+      },
+      {
+        key: 'propagationSteps',
+        label: 'Trajectory steps',
+        kind: 'integer',
+        tier: 'primary',
+        defaultValue: BIOEMU2_DEFAULT_PROPAGATION_STEPS,
+        min: 1,
+        max: BIOEMU2_MAX_PROPAGATION_STEPS,
+        step: 1,
+        upstreamDefaultHint: 'BioEmu2 MD propagation only (default: 5)',
+        description:
+          'BioEmu2 MD propagation only: frames per trajectory; each frame is one lag time after the previous one.',
+      },
+      {
+        key: 'propagationLagNs',
+        label: 'Lag time',
+        kind: 'number',
+        tier: 'primary',
+        defaultValue: BIOEMU2_DEFAULT_LAG_NS,
+        min: BIOEMU2_MIN_LAG_NS,
+        max: BIOEMU2_MAX_LAG_NS,
+        unit: 'ns',
+        upstreamDefaultHint: 'BioEmu2 MD propagation only (upstream page: 1 ns; denovo.run: 10 ns)',
+        description:
+          'BioEmu2 MD propagation only: simulated time between consecutive trajectory frames, in nanoseconds.',
       },
       {
         key: 'capMode',
@@ -3273,7 +3316,7 @@ export const ADAPTER_REGISTRY: Record<string, AdapterManifest> = {
         defaultValue: '',
         placeholder: 'ATOM      1  N   ALA A   1 ...',
         description:
-          'Optional inline PDB or mmCIF structural template (used when no "template" port edge is wired). Supported by AF2 Models 1–2, AF2-Multimer, and AF3-lineage models.',
+          'Optional inline PDB or mmCIF structural template (used when no "template" port edge is wired). Supported by AF2 Models 1–2, AF2-Multimer, and AF3-lineage models. In BioEmu2 MD propagation mode this is the all-atom starting structure (x0) instead.',
       },
       {
         key: 'templateFilename',
@@ -3304,12 +3347,27 @@ export const ADAPTER_REGISTRY: Record<string, AdapterManifest> = {
       const missingTplUpload = Boolean(p.missingTemplateUpload) && !inlineTplText && !hasTemplatePort;
       const hasAnyTemplate = hasTemplatePort || hasInlineTemplateOrExpectation(p);
 
-      if (hasAnyTemplate && !isLocalFoldTemplateCapable(modelId)) {
+      // BioEmu2 MD propagation reads the template port / inline upload as its starting structure
+      // (x0), not as a template; it is matched against the featurised atoms at run time.
+      const isPropagation = isBioemu2PropagationParams(p);
+      if (isPropagation) {
+        if (!hasAnyTemplate) {
+          errs.push(
+            'BioEmu2 MD propagation requires an all-atom starting structure: connect a Fold, PULCHRA, cg2all, or PDB node to the template port, or upload a PDB/mmCIF.',
+          );
+        }
+        const trajectories = Number(p.numSamples);
+        if (p.numSamples !== undefined && Number.isFinite(trajectories) && trajectories > BIOEMU2_MAX_TRAJECTORIES) {
+          errs.push(`BioEmu2 MD propagation runs at most ${BIOEMU2_MAX_TRAJECTORIES} trajectories (numSamples).`);
+        }
+      } else if (hasAnyTemplate && !isLocalFoldTemplateCapable(modelId)) {
         errs.push(
-          `Structural templates are not supported by "${modelId}" (${foldModel?.shortLabel ?? modelId} is template-free). Switch to AF2 Model 1–2, AF2-Multimer, or an AF3-family model, or remove the template.`,
+          foldModel?.family === 'bioemu2'
+            ? `Structural templates are not supported by "${modelId}" (${foldModel.shortLabel} is template-free). Switch BioEmu2 to MD propagation mode to use the structure as the starting point, or remove the template.`
+            : `Structural templates are not supported by "${modelId}" (${foldModel?.shortLabel ?? modelId} is template-free). Switch to AF2 Model 1–2, AF2-Multimer, or an AF3-family model, or remove the template.`,
         );
       }
-      if (!hasTemplatePort && inlineTplText.length > 0) {
+      if (!isPropagation && !hasTemplatePort && inlineTplText.length > 0) {
         try {
           parseTemplateStructure(inlineTplText);
         } catch (err) {

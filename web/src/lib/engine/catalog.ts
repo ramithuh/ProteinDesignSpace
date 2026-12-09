@@ -242,7 +242,7 @@ function buildSubGroupsForAdapter(adapterId: string): {
         label: opt.shortLabel,
       },
       searchBlob:
-        `${opt.id} ${opt.label} ${opt.shortLabel} ${opt.license} bioemu bioemu2 microsoft ensemble conformational equilibrium conformers sampling ligand smiles`.toLowerCase(),
+        `${opt.id} ${opt.label} ${opt.shortLabel} ${opt.license} bioemu bioemu2 microsoft ensemble conformational equilibrium conformers sampling ligand smiles md dynamics trajectory propagation`.toLowerCase(),
     }));
 
     return {

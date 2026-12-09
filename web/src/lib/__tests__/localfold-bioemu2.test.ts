@@ -2,12 +2,20 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { resolveLocalFoldEffectiveConfig } from '$lib/engine/conditioning';
-import { sanitizeParamsOnModeSwitch } from '$lib/engine/graph-utils';
+import { validateBioCapabilities, validateRuntimeNodeInputs } from '$lib/engine/bio-capabilities';
+import { formatBioemu2LagNs } from '$lib/engine/bioemu2-constants';
+import { sanitizeParamsOnModeSwitch, switchBioemu2Mode } from '$lib/engine/graph-utils';
 import { getLegacyModelCardForAdapter } from '$lib/engine/model-cards';
 import { maxRecyclesForLocalFoldModel } from '$lib/engine/localfold-msa';
 import { validateNodeParams } from '$lib/engine/param-validation';
 import { parsePdbBackbone } from '$lib/protein-ops/pdb';
-import type { WorkflowNode } from '$lib/engine/types';
+import type {
+  CanonicalArtifact,
+  SequenceSet,
+  StructureArtifact,
+  WorkflowGraph,
+  WorkflowNode,
+} from '$lib/engine/types';
 import {
   ADAPTER_REGISTRY,
   BIOEMU2_DEFAULT_RECYCLES,
@@ -21,11 +29,15 @@ import {
 import { localFoldTemplateFamily } from '$lib/engine/localfold-template';
 import { localfoldAf2Plugin } from '$lib/plugins/localfold-af2';
 import {
+  Bioemu2StartStructureError,
   bioemu2AtomOrder,
+  bioemu2LayoutChainIds,
+  bioemu2PropagationFrameLabel,
   bioemu2ProteinCaAtoms,
   bioemu2SampleToPdb,
   buildBioemu2JobJson,
   estimateBioemu2Tokens,
+  extractBioemu2X0,
   featuriseBioemu2Job,
   superposeBioemu2Sample,
   type Bioemu2Featurised,
@@ -506,5 +518,391 @@ describe('LocalFold BioEmu2 — vendored job, featuriser, and PDB writer', () =>
     let worst = 0;
     for (let i = 0; i < reference.length; i++) worst = Math.max(worst, Math.abs(fitted[i] - reference[i]));
     expect(worst).toBeLessThan(1e-2);
+  });
+});
+
+describe('LocalFold BioEmu2 — MD propagation wiring', () => {
+  const plugin = localfoldAf2Plugin;
+  const check = (params: Record<string, unknown>) =>
+    validateNodeParams({ id: 'lf', adapterId: 'localfold-af2', params } as WorkflowNode);
+  const X0_PDB = 'ATOM      1  N   MET A   1       0.000   0.000   0.000  1.00  0.00           N\nEND\n';
+
+  it('validates propagation params and their ranges', () => {
+    const base = { model: 'bioemu2', bioemu2Mode: 'propagation', templatePdbText: X0_PDB };
+    expect(check(base)).toEqual([]);
+    expect(
+      check({ ...base, numSamples: 8, propagationSteps: 20, propagationLagNs: 1000 }),
+    ).toEqual([]);
+    expect(check({ ...base, propagationLagNs: 0.001 })).toEqual([]);
+
+    expect(check({ ...base, propagationSteps: 0 }).length).toBeGreaterThan(0);
+    expect(check({ ...base, propagationSteps: 21 }).length).toBeGreaterThan(0);
+    expect(check({ ...base, propagationSteps: 2.5 }).length).toBeGreaterThan(0);
+    expect(check({ ...base, propagationLagNs: 0 }).length).toBeGreaterThan(0);
+    expect(check({ ...base, propagationLagNs: 1e7 }).length).toBeGreaterThan(0);
+    expect(check({ ...base, numSamples: 9 }).join(' ')).toMatch(/at most 8 trajectories/);
+    expect(check({ ...base, bioemu2Mode: 'dynamics' }).length).toBeGreaterThan(0);
+  });
+
+  it('accepts a starting structure in propagation and refuses templates in other modes', () => {
+    // Propagation needs the structure...
+    expect(check({ model: 'bioemu2', bioemu2Mode: 'propagation' }).join(' ')).toMatch(
+      /requires an all-atom starting structure/,
+    );
+    expect(
+      check({ model: 'bioemu2', bioemu2Mode: 'propagation', templatePdbText: X0_PDB }),
+    ).toEqual([]);
+    // ...while equilibrium / structure sampling stays template-free.
+    for (const bioemu2Mode of ['equilibrium', 'structure']) {
+      const errs = check({ model: 'bioemu2', bioemu2Mode, templatePdbText: X0_PDB }).join(' ');
+      expect(errs).toMatch(/template-free/);
+      expect(errs).toMatch(/MD propagation/);
+    }
+  });
+
+  it('gates the template port on the BioEmu2 mode statically and at run time', () => {
+    const graph = (params: Record<string, unknown>, wired: boolean): WorkflowGraph =>
+      ({
+        nodes: [
+          { id: 'pdb1', adapterId: 'pdb-input', params: { mode: 'demo-bundle' } },
+          { id: 'seq1', adapterId: 'sequence-input', params: { sequence: SEQ_A } },
+          { id: 'lf1', adapterId: 'localfold-af2', params },
+        ],
+        edges: [
+          { fromNode: 'seq1', fromPort: 'sequences', toNode: 'lf1', toPort: 'sequences' },
+          ...(wired
+            ? [{ fromNode: 'pdb1', fromPort: 'structure', toNode: 'lf1', toPort: 'template' }]
+            : []),
+        ],
+      }) as WorkflowGraph;
+    const codes = (g: WorkflowGraph) => validateBioCapabilities(g).map((i) => i.code);
+
+    const prop = { model: 'bioemu2', bioemu2Mode: 'propagation' };
+    expect(codes(graph(prop, true))).not.toContain('localfold-template-unsupported-model');
+    expect(codes(graph(prop, true))).not.toContain('bioemu2-propagation-missing-structure');
+    expect(codes(graph(prop, false))).toContain('bioemu2-propagation-missing-structure');
+    expect(codes(graph({ model: 'bioemu2' }, true))).toContain(
+      'localfold-template-unsupported-model',
+    );
+    expect(codes(graph({ model: 'bioemu2', bioemu2Mode: 'structure' }, true))).toContain(
+      'localfold-template-unsupported-model',
+    );
+
+    const seqSet: SequenceSet = {
+      kind: 'SequenceSet',
+      id: 'seqset_1',
+      parentStructureId: 'struct_src',
+      sourceModelId: 'sequence-input',
+      candidates: [
+        { id: 'c1', sequence: SEQ_A, sourceModelId: 'sequence-input', score: null, globalScore: null },
+      ],
+    };
+    const structure: StructureArtifact = {
+      kind: 'StructureArtifact',
+      id: 'struct_x0',
+      label: 'Start',
+      sequence: SEQ_A,
+      length: SEQ_A.length,
+      caCoords: new Float32Array(SEQ_A.length * 3),
+      backbone4Coords: new Float32Array(SEQ_A.length * 12),
+      pdbText: X0_PDB,
+      sourceModelId: 'pdb-input',
+      geometry: {
+        length: SEQ_A.length,
+        rg: 10,
+        meanCaDist: 3.8,
+        chainBreaks: 0,
+        clashes: 0,
+        helixPct: 50,
+        sheetPct: 0,
+        coilPct: 50,
+      },
+    };
+    const run = (params: Record<string, unknown>, withTemplate: boolean) =>
+      validateRuntimeNodeInputs(
+        { id: 'lf1', adapterId: 'localfold-af2', params },
+        (withTemplate
+          ? { sequences: seqSet, template: structure }
+          : { sequences: seqSet }) as Record<string, CanonicalArtifact>,
+      );
+    expect(() => run(prop, true)).not.toThrow();
+    expect(() => run(prop, false)).toThrow(/without a starting structure/);
+    expect(() => run({ model: 'bioemu2' }, true)).toThrow(/template-free/);
+    expect(() => run({ model: 'bioemu2', bioemu2Mode: 'structure' }, true)).toThrow(
+      /MD propagation/,
+    );
+  });
+
+  it('resolves the effective config for propagation', () => {
+    const def = resolveLocalFoldEffectiveConfig({
+      params: { model: 'bioemu2', bioemu2Mode: 'propagation' },
+    });
+    expect(def.isBioemu2Propagation).toBe(true);
+    expect(def.bioemu2Mode).toBe('propagation');
+    expect(def.numSamples).toBe(1);
+    expect(def.propagationSteps).toBe(5);
+    expect(def.propagationLagNs).toBe(10);
+
+    const clamped = resolveLocalFoldEffectiveConfig({
+      params: {
+        model: 'bioemu2',
+        bioemu2Mode: 'propagation',
+        numSamples: 99,
+        propagationSteps: 400,
+        propagationLagNs: 1e9,
+      },
+    });
+    expect(clamped.numSamples).toBe(8);
+    expect(clamped.propagationSteps).toBe(20);
+    expect(clamped.propagationLagNs).toBe(1e6);
+
+    // Outside propagation a stale step count never multiplies the ensemble.
+    const eq = resolveLocalFoldEffectiveConfig({
+      params: { model: 'bioemu2', propagationSteps: 12 },
+    });
+    expect(eq.isBioemu2Propagation).toBe(false);
+    expect(eq.propagationSteps).toBe(1);
+    expect(eq.numSamples).toBe(5);
+  });
+
+  it('swaps sample and trajectory defaults when the BioEmu2 mode changes', () => {
+    const into = switchBioemu2Mode({ model: 'bioemu2', numSamples: 5 }, 'propagation');
+    expect(into).toMatchObject({
+      bioemu2Mode: 'propagation',
+      numSamples: 1,
+      propagationSteps: 5,
+      propagationLagNs: 10,
+    });
+    expect(switchBioemu2Mode({ model: 'bioemu2', numSamples: 12 }, 'propagation').numSamples).toBe(8);
+    expect(switchBioemu2Mode({ model: 'bioemu2', numSamples: 3 }, 'propagation').numSamples).toBe(3);
+
+    const out = switchBioemu2Mode(into, 'equilibrium');
+    expect(out.bioemu2Mode).toBe('equilibrium');
+    expect(out.numSamples).toBe(5);
+    expect(out.propagationSteps).toBeUndefined();
+    expect(out.propagationLagNs).toBeUndefined();
+
+    const left = sanitizeParamsOnModeSwitch('localfold-af2', into, 'monomer');
+    expect(left.propagationSteps).toBeUndefined();
+    expect(left.propagationLagNs).toBeUndefined();
+  });
+
+  it('formats lag times, the canvas summary, and frame labels', () => {
+    expect(formatBioemu2LagNs(0.5)).toBe('500ps');
+    expect(formatBioemu2LagNs(10)).toBe('10ns');
+    expect(formatBioemu2LagNs(1000)).toBe('1µs');
+    expect(formatBioemu2LagNs(1e6)).toBe('1ms');
+
+    const fmt = plugin.display!.formatCanvasSummary!;
+    expect(fmt({ model: 'bioemu2', bioemu2Mode: 'propagation' })).toBe(
+      'BioEmu2 MD · 5×10ns · 50 steps',
+    );
+    expect(
+      fmt({
+        model: 'bioemu2',
+        bioemu2Mode: 'propagation',
+        numSamples: 3,
+        propagationSteps: 8,
+        propagationLagNs: 1000,
+        diffusionSteps: 100,
+      }),
+    ).toBe('BioEmu2 MD · 3 traj · 8×1µs · 100 steps');
+
+    const one = { trajectories: 1, steps: 5, lagNs: 10 };
+    expect(bioemu2PropagationFrameLabel('seq1', { trajectoryIndex: 0, frameIndex: 0 }, one)).toBe(
+      'seq1 · BioEmu2 MD · t=10ns (1/5)',
+    );
+    expect(bioemu2PropagationFrameLabel('seq1', { trajectoryIndex: 0, frameIndex: 4 }, one)).toBe(
+      'seq1 · BioEmu2 MD · t=50ns (5/5)',
+    );
+    const many = { trajectories: 2, steps: 5, lagNs: 10 };
+    expect(bioemu2PropagationFrameLabel('seq1', { trajectoryIndex: 0, frameIndex: 0 }, many)).toBe(
+      'seq1 · BioEmu2 MD · Traj 1 · t=10ns (1/5)',
+    );
+    expect(bioemu2PropagationFrameLabel('seq1', { trajectoryIndex: 1, frameIndex: 2 }, many)).toBe(
+      'seq1 · BioEmu2 MD · Traj 2 · t=30ns (3/5)',
+    );
+  });
+
+  it('counts trajectories × steps frames in preflight and surfaces MD search keywords', () => {
+    const ctx = (params: Record<string, unknown>, itemCount = 1) => ({
+      params,
+      upstreamProfiles: {
+        sequences: { portName: 'sequences', typeId: 'SequenceSet', itemCount },
+      },
+      connectedInputs: new Set(['sequences', 'template']),
+    });
+    const prop = { model: 'bioemu2', bioemu2Mode: 'propagation' };
+    expect(plugin.preflight!(ctx(prop) as never).outputCardinality).toEqual({
+      folds: 5,
+      structure: 5,
+    });
+    expect(
+      plugin.preflight!(ctx({ ...prop, numSamples: 3, propagationSteps: 4 }, 2) as never)
+        .outputCardinality,
+    ).toEqual({ folds: 24, structure: 24 });
+    // Clamped like the worker: 8 trajectories × 20 steps.
+    expect(
+      plugin.preflight!(ctx({ ...prop, numSamples: 99, propagationSteps: 99 }) as never)
+        .outputCardinality,
+    ).toEqual({ folds: 160, structure: 160 });
+
+    const keywords = plugin.catalog!.searchKeywords!;
+    for (const kw of ['md', 'dynamics', 'trajectory', 'propagation']) expect(keywords).toContain(kw);
+    const card = getLegacyModelCardForAdapter('localfold-af2', { model: 'bioemu2' })!;
+    expect(JSON.stringify(card)).toMatch(/propagation/i);
+  });
+});
+
+describe('LocalFold BioEmu2 — MD propagation starting structure (x0)', () => {
+  /** Rewrites chain id / residue number / insertion code of every coordinate record. */
+  const rewriteAtoms = (
+    pdb: string,
+    edit: (rec: { chain: string; resSeq: number; line: string }) =>
+      | { chain?: string; resSeq?: number; iCode?: string }
+      | null,
+  ): string =>
+    pdb
+      .split('\n')
+      .flatMap((line) => {
+        if (!line.startsWith('ATOM') && !line.startsWith('HETATM')) return [line];
+        const next = edit({ chain: line[21], resSeq: Number(line.slice(22, 26)), line });
+        if (next === null) return [];
+        const chain = next.chain ?? line[21];
+        const resSeq = String(next.resSeq ?? Number(line.slice(22, 26))).padStart(4);
+        return [`${line.slice(0, 21)}${chain}${resSeq}${next.iCode ?? line[26]}${line.slice(27)}`];
+      })
+      .join('\n');
+
+  const expectClose = (got: Float32Array, want: Float32Array) => {
+    expect(got).toHaveLength(want.length);
+    let worst = 0;
+    for (let i = 0; i < want.length; i++) worst = Math.max(worst, Math.abs(got[i] - want[i]));
+    // PDB coordinates carry three decimals.
+    expect(worst).toBeLessThan(2e-3);
+  };
+
+  const setup = async (input: Parameters<typeof featuriseBioemu2Job>[1]) => {
+    const { featurise, inputs, structure } = await loadMods();
+    const feat = await featuriseBioemu2Job({ featurise, inputs }, input, {
+      mode: 'equilibrium',
+      ccd: noCcd,
+    });
+    const coords = fakeCoords(feat.atoms);
+    return { feat, coords, pdb: bioemu2SampleToPdb(structure, feat, coords) };
+  };
+
+  it('extracts x0 exactly from a BioEmu2-written PDB, in featuriser atom order', async () => {
+    // A, B, A': the featuriser groups the two copies of A, the PDB keeps job chain order.
+    const { feat, coords, pdb } = await setup({ proteinChains: [SEQ_A, SEQ_B, SEQ_A] });
+    const layout = bioemu2LayoutChainIds(feat.job);
+    expect(layout).toEqual(['A', 'C', 'B']);
+    expect([...new Set(feat.atomKeys.map(([chain]) => chain))]).toEqual(layout);
+
+    const got = extractBioemu2X0(pdb, feat.topology, feat.job);
+    expectClose(got.x0, coords);
+    expect(got.warnings).toEqual([]);
+    expect(got.chains.map((c) => [c.chainId, c.structureChainId, c.method, c.residues])).toEqual([
+      ['A', 'A', 'exact', SEQ_A.length],
+      ['C', 'C', 'exact', SEQ_A.length],
+      ['B', 'B', 'exact', SEQ_B.length],
+    ]);
+  });
+
+  it('falls back to sequential matching for RCSB-style numbering and insertion codes', async () => {
+    const { feat, coords, pdb } = await setup({ proteinChains: [SEQ_A] });
+
+    // Author numbering starting at 27.
+    const offset = rewriteAtoms(pdb, ({ resSeq }) => ({ resSeq: resSeq + 26 }));
+    const shifted = extractBioemu2X0(offset, feat.topology, feat.job);
+    expectClose(shifted.x0, coords);
+    expect(shifted.chains[0]).toMatchObject({ method: 'sequential', residues: SEQ_A.length });
+
+    // Insertion codes: residues 5 and 6 become 4A and 4B, the rest shift down.
+    const inserted = rewriteAtoms(pdb, ({ resSeq }) =>
+      resSeq === 5
+        ? { resSeq: 4, iCode: 'A' }
+        : resSeq === 6
+          ? { resSeq: 4, iCode: 'B' }
+          : resSeq > 6
+            ? { resSeq: resSeq - 2 }
+            : {},
+    );
+    const withICodes = extractBioemu2X0(inserted, feat.topology, feat.job);
+    expectClose(withICodes.x0, coords);
+    expect(withICodes.chains[0].method).toBe('sequential');
+
+    // A differently named chain with the same residues is still found.
+    const renamed = rewriteAtoms(pdb, ({ resSeq }) => ({ chain: 'X', resSeq: resSeq + 100 }));
+    const other = extractBioemu2X0(renamed, feat.topology, feat.job);
+    expectClose(other.x0, coords);
+    expect(other.chains[0]).toMatchObject({ chainId: 'A', structureChainId: 'X', method: 'sequential' });
+  });
+
+  it('extracts a multichain complex with a ligand', async () => {
+    const smiles = 'CC(=O)Oc1ccccc1C(=O)O';
+    const { feat, coords, pdb } = await setup({
+      proteinChains: [SEQ_A, SEQ_B],
+      ligandSmiles: [smiles],
+    });
+    expect(feat.chainIds).toEqual(['A', 'B', 'C']);
+    const got = extractBioemu2X0(pdb, feat.topology, feat.job);
+    expectClose(got.x0, coords);
+    expect(got.chains.map((c) => [c.chainId, c.kind])).toEqual([
+      ['A', 'polymer'],
+      ['B', 'polymer'],
+      ['C', 'ligand'],
+    ]);
+
+    // Renumbered proteins and a ligand moved to another chain / residue number still line up.
+    const moved = rewriteAtoms(pdb, ({ chain, resSeq }) =>
+      chain === 'C' ? { chain: 'L', resSeq: 501 } : { resSeq: resSeq + 10 },
+    );
+    const refit = extractBioemu2X0(moved, feat.topology, feat.job);
+    expectClose(refit.x0, coords);
+    expect(refit.chains.find((c) => c.kind === 'ligand')).toMatchObject({
+      chainId: 'C',
+      structureChainId: 'L',
+      method: 'sequential',
+    });
+
+    // Without the ligand the structure no longer covers the job.
+    const apo = rewriteAtoms(pdb, ({ chain }) => (chain === 'C' ? null : {}));
+    expect(() => extractBioemu2X0(apo, feat.topology, feat.job)).toThrow(Bioemu2StartStructureError);
+  });
+
+  it('rejects Cα-only, mismatched, and empty starting structures with an actionable error', async () => {
+    const { feat, pdb } = await setup({ proteinChains: [SEQ_A] });
+    const hint = 'Connect a Fold, PULCHRA, cg2all, or PDB node to the template/structure port.';
+
+    const caOnly = rewriteAtoms(pdb, ({ line }) => (line.slice(12, 16).trim() === 'CA' ? {} : null));
+    let message = '';
+    try {
+      extractBioemu2X0(caOnly, feat.topology, feat.job);
+    } catch (err) {
+      expect(err).toBeInstanceOf(Bioemu2StartStructureError);
+      message = (err as Error).message;
+    }
+    expect(message).toContain(
+      'Propagation requires an all-atom starting structure matching this sequence (missing ',
+    );
+    expect(message).toMatch(/missing \d+ atoms, e\.g\. A:MET1:/);
+    expect(message).toMatch(/PULCHRA or cg2all/);
+    expect(message.endsWith(hint)).toBe(true);
+
+    // A structure of a different protein.
+    const other = await setup({ proteinChains: [SEQ_B] });
+    expect(() => extractBioemu2X0(other.pdb, feat.topology, feat.job)).toThrow(
+      /Propagation requires an all-atom starting structure matching this sequence/,
+    );
+    // Same length, one residue's side chain missing.
+    const trimmed = rewriteAtoms(pdb, ({ resSeq, line }) =>
+      resSeq === 2 && !['N', 'CA', 'C', 'O'].includes(line.slice(12, 16).trim()) ? null : {},
+    );
+    expect(() => extractBioemu2X0(trimmed, feat.topology, feat.job)).toThrow(/A:LYS2:CB/);
+    expect(() => extractBioemu2X0('', feat.topology, feat.job)).toThrow(Bioemu2StartStructureError);
+    expect(() => extractBioemu2X0('not a structure', feat.topology, feat.job)).toThrow(
+      Bioemu2StartStructureError,
+    );
   });
 });

@@ -7,6 +7,7 @@ import { resolveEffectiveMaxSequences } from './batch-flow';
 import { resolveGninaLigandSource } from '$lib/protein-ops/gnina-prep';
 import { esmfold2Chains, esmfold2ParamIssue } from './localfold-esmfold2';
 import { parseCandidateProteinChains } from './localfold-msa';
+import { isBioemu2PropagationParams } from './bioemu2-constants';
 import { ADAPTER_REGISTRY, LOCALFOLD_MODEL_OPTIONS } from './registry';
 import { BENCHMARK_TARGETS, getBenchmarkById, type BenchmarkTargetMeta } from './benchmarks';
 import { planLocalFoldFanout } from './work-plan';
@@ -3518,7 +3519,29 @@ export function validateBioCapabilities(
       const hasAnyTemplate =
         Boolean(tplNode) || hasInlineTemplateOrExpectation(node.params);
 
-      if (hasAnyTemplate && !isLocalFoldTemplateCapable(modelId)) {
+      // BioEmu2 MD propagation consumes the template port / inline upload as its starting
+      // structure x0; atom-level matching against the sequence happens at run time.
+      const isPropagation = isBioemu2PropagationParams(node.params);
+      if (isPropagation) {
+        const liveX0 = tplNode
+          ? (outputsByNode?.[tplNode.id]?.structure as StructureArtifact | undefined)
+          : undefined;
+        if (!hasAnyTemplate) {
+          issues.push({
+            severity: 'error',
+            code: 'bioemu2-propagation-missing-structure',
+            nodeId: node.id,
+            message: `${modelDisplay} MD propagation requires an all-atom starting structure. Connect a Fold, PULCHRA, cg2all, or PDB node to the template port, or upload a PDB/mmCIF in the inspector.`,
+          });
+        } else if (liveX0?.atomGranularity && liveX0.atomGranularity !== 'all-atom') {
+          issues.push({
+            severity: 'error',
+            code: 'bioemu2-propagation-not-all-atom',
+            nodeId: node.id,
+            message: `${modelDisplay} MD propagation requires an all-atom starting structure, but "${liveX0.label}" is ${liveX0.atomGranularity}. Rebuild side chains first (PULCHRA or cg2all), or connect a Fold / PDB node.`,
+          });
+        }
+      } else if (hasAnyTemplate && !isLocalFoldTemplateCapable(modelId)) {
         const suggested = suggestTemplateCapableModel(modelId, {
           isMultimer: Boolean(up && up.stoichiometry === 'multimer'),
           hasHolo: hasExplicitAf3NonProt,
@@ -3574,7 +3597,7 @@ export function validateBioCapabilities(
         staticTplText = inlineTplText;
       }
 
-      if (staticTplText.length > 0) {
+      if (staticTplText.length > 0 && !isPropagation) {
         try {
           const policy = getLocalFoldTemplateDialectPolicy(modelId);
           const parsedTpl = parseTemplateStructure(staticTplText, {
@@ -3976,9 +3999,17 @@ export function validateRuntimeNodeInputs(
     const hasTemplatePortInput = inputs.template !== undefined && inputs.template !== null;
     const hasRawTemplateInput =
       hasTemplatePortInput || hasInlineTemplateOrExpectation(node.params);
-    if (hasRawTemplateInput && !isLocalFoldTemplateCapable(modelId)) {
+    const isPropagation = isBioemu2PropagationParams(node.params);
+    if (isPropagation && !hasRawTemplateInput) {
       throw new Error(
-        `Refusing to fold with template on "${modelId}" (${meta.shortLabel} is template-free). Switch to AF2 Model 1–2, AF2-Multimer, or an AF3-family model, or remove the template.`,
+        `Refusing to run ${meta.shortLabel} MD propagation without a starting structure. Connect a Fold, PULCHRA, cg2all, or PDB node to the template port, or upload an all-atom PDB/mmCIF.`,
+      );
+    }
+    if (hasRawTemplateInput && !isPropagation && !isLocalFoldTemplateCapable(modelId)) {
+      throw new Error(
+        meta.family === 'bioemu2'
+          ? `Refusing to fold with template on "${modelId}" (${meta.shortLabel} is template-free). Switch BioEmu2 to MD propagation mode to start from this structure, or remove the template.`
+          : `Refusing to fold with template on "${modelId}" (${meta.shortLabel} is template-free). Switch to AF2 Model 1–2, AF2-Multimer, or an AF3-family model, or remove the template.`,
       );
     }
 
@@ -3988,7 +4019,10 @@ export function validateRuntimeNodeInputs(
       templateInput: inputs.template as StructureArtifact | undefined,
       params: node.params,
     });
-    if (tplSource) {
+    // In propagation mode the structure is x0; the worker matches it atom-by-atom.
+    if (tplSource && isPropagation) {
+      warnings.push(...tplSource.warnings);
+    } else if (tplSource) {
       warnings.push(...tplSource.warnings);
       const policy = getLocalFoldTemplateDialectPolicy(modelId);
       const parsedTpl = parseTemplateStructure(tplSource.text, {

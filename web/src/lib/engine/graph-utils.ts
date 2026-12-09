@@ -6,7 +6,12 @@ import {
   BIOEMU2_DEFAULT_RECYCLES,
   BIOEMU2_DEFAULT_SAMPLES,
   BIOEMU2_DEFAULT_STEPS,
+  BIOEMU2_DEFAULT_LAG_NS,
+  BIOEMU2_DEFAULT_PROPAGATION_STEPS,
+  BIOEMU2_DEFAULT_TRAJECTORIES,
   BIOEMU2_MAX_RECYCLES,
+  BIOEMU2_MAX_TRAJECTORIES,
+  type Bioemu2Mode,
 } from './bioemu2-constants';
 import { getDefaultParamsFromSchema } from './param-schema';
 import { validateNodeParams } from './param-validation';
@@ -95,6 +100,38 @@ export function defaultParamsForAdapter(adapterId: string): Record<string, unkno
 }
 
 /**
+ * Pure param transition for the BioEmu2 mode selector. `numSamples` means conformers in the
+ * ensemble modes but trajectories in MD propagation, so the untouched default of one meaning
+ * is swapped for the default of the other (5 conformers ↔ 1 trajectory × 5 steps).
+ */
+export function switchBioemu2Mode(
+  prev: Record<string, unknown>,
+  nextMode: Bioemu2Mode,
+): Record<string, unknown> {
+  const next: Record<string, unknown> = { ...prev, bioemu2Mode: nextMode };
+  const wasPropagation = prev.bioemu2Mode === 'propagation';
+  const samples = Number(prev.numSamples);
+  if (nextMode === 'propagation') {
+    if (!wasPropagation) {
+      if (prev.numSamples === undefined || !Number.isFinite(samples) || samples === BIOEMU2_DEFAULT_SAMPLES) {
+        next.numSamples = BIOEMU2_DEFAULT_TRAJECTORIES;
+      } else if (samples > BIOEMU2_MAX_TRAJECTORIES) {
+        next.numSamples = BIOEMU2_MAX_TRAJECTORIES;
+      }
+    }
+    next.propagationSteps = prev.propagationSteps ?? BIOEMU2_DEFAULT_PROPAGATION_STEPS;
+    next.propagationLagNs = prev.propagationLagNs ?? BIOEMU2_DEFAULT_LAG_NS;
+  } else if (wasPropagation) {
+    if (prev.numSamples === undefined || samples === BIOEMU2_DEFAULT_TRAJECTORIES) {
+      next.numSamples = BIOEMU2_DEFAULT_SAMPLES;
+    }
+    delete next.propagationSteps;
+    delete next.propagationLagNs;
+  }
+  return next;
+}
+
+/**
  * Pure parameter sanitizer invoked when switching an adapter's active mode/model (`WF-07`, `WF-09`).
  * Resets mode-incompatible fields to schema defaults so stale constraints (e.g. RFD4 `hotspots`
  * in `motif` mode, or non-single `msaMode` on ESMFold2) never leak across mode transitions.
@@ -125,6 +162,8 @@ export function sanitizeParamsOnModeSwitch(
       // Leaving BioEmu2: drop its private params and its family defaults.
       delete next.bioemu2Mode;
       delete next.numSamples;
+      delete next.propagationSteps;
+      delete next.propagationLagNs;
       delete next.ligandSmiles;
       if (Number(next.diffusionSteps) === BIOEMU2_DEFAULT_STEPS) delete next.diffusionSteps;
       if (Number(next.recycles) === BIOEMU2_DEFAULT_RECYCLES) delete next.recycles;

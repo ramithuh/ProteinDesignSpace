@@ -1,6 +1,7 @@
 import { getBenchmarkById } from '$lib/engine/benchmarks';
 import { resolveGninaLigandSource } from '$lib/protein-ops/gnina-prep';
 import { resolveEffectiveMaxSequences } from '$lib/engine/batch-flow';
+import { formatBioemu2LagNs } from '$lib/engine/bioemu2-constants';
 import { parseFixedPositionsAndChains } from '$lib/engine/mpnn-spec';
 import { LOCALFOLD_MODEL_OPTIONS, MPNN_VARIANT_OPTIONS, RFD4_BENCHMARK_OPTIONS } from '$lib/engine/registry';
 import { computeUploadDigest, isValidSha256Hex, validateSequenceText } from '$lib/engine/param-validation';
@@ -526,6 +527,10 @@ export function formatNodeParamSummary(
         return `${meta.shortLabel} · ${num(p.esmfold2Steps, 15)} steps · ${capTag}`;
       }
       if (meta.family === 'bioemu2') {
+        if (p.bioemu2Mode === 'propagation') {
+          const traj = num(p.numSamples, 1);
+          return `BioEmu2 MD${traj === 1 ? '' : ` · ${traj} traj`} · ${num(p.propagationSteps, 5)}×${formatBioemu2LagNs(num(p.propagationLagNs, 10))} · ${num(p.diffusionSteps, 50)}st · ${msaTag} · ${capTag}`;
+        }
         const samples = num(p.numSamples, 5);
         const mode = p.bioemu2Mode === 'structure' ? 'structure' : 'equilibrium';
         return `BioEmu2 ${mode} · ${samples} sample${samples === 1 ? '' : 's'} · ${num(p.diffusionSteps, 50)}st · ${msaTag} · ${capTag}`;
