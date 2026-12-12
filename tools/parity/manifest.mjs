@@ -211,12 +211,13 @@ export const MODELS = [
   }),
   model({
     id: 'rfd4-proteina',
+    vendorDir: 'localfold',
     tier: 'cpu-ref',
     // The vendor directory is gitignored and recreated by tools/sync-upstream.mjs, so the pin is the trigger.
     extraPaths: ['upstream.lock.json', 'tools/sync-upstream.mjs'],
     sharedPaths: [...ops('kabsch', 'pdb'), ...eng('conditioning', 'step-policy'), ...BENCH],
-    conditions: { modes: ['unconditional', 'motif (indexed)', 'motif (unindexed)', 'binder', 'partial-diffusion', 'multi-design reuse'], stages: ['trunk', 'decoder', 'encoder', 'generate'], precisions: ['int8 (upstream packed)'], shaderF16: [true, false], subgroups: ['plugin pin (xor on NVIDIA)', 'upstream default'], references: ['cpu-js'] },
-    oracle: { kind: 'vendor CPU-JS reference (cpu/rfd4p/reference.js)', fixtures: '~/.cache/localfold/model-rfd4p-int8 + template CIFs from an upstream checkout at /tmp/rfd4-proteina-webgpu/web/examples', weights: '~/.cache/localfold/model-rfd4p-int8', setup: 'upstream sokrypton/rfd4-proteina-webgpu; compare webgpu/rfd4p vs cpu/rfd4p/reference.js on the cached int8 pack' },
+    conditions: { modes: ['unconditional', 'motif (indexed)', 'motif (unindexed)', 'binder', 'partial-diffusion', 'multi-design reuse'], stages: ['trunk', 'decoder', 'encoder', 'generate'], precisions: ['int8 (upstream packed)'], shaderF16: [true, false], references: ['cpu-js'] },
+    oracle: { kind: 'vendor CPU-JS reference (cpu/rfd4p/reference.js)', fixtures: '~/.cache/localfold/model-rfd4p-int8 + vendored template CIFs in web/static/vendor/localfold/shared/rfd4p/examples', weights: '~/.cache/localfold/model-rfd4p-int8', setup: 'upstream sokrypton/colabfold-js; compare webgpu/rfd4p vs cpu/rfd4p/reference.js on the cached int8 pack' },
     knownIssues: [
       // Vendor code is synced from upstream (tools/sync-upstream.mjs) and is not patched here.
       {
@@ -229,10 +230,6 @@ export const MODELS = [
         within: { rmsdA: 2.5, residueTypeDiff: 1, atomMaskDiff: 11 },
         reason: 'FP16 trajectory drift (final latents relRMS 1.8e-2, 1.8e-3 with shader-f16 off, which passes) flips one near-tied residue type (res 6: GPU logits 4.719 vs 4.670); the other 15 residues are 0.11 Å from the CPU reference',
       },
-      ...['trunk 3 recycles', 'generate 6 steps', 'multi-design reuse'].map((stage) => ({
-        condition: [stage, 'upstream subgroup mode'],
-        reason: 'NVIDIA Vulkan compiler bug (580.159.03, GB10) in the Cα-distance binning kernel (webgpu/rfd4p/engine.js pairToBiasSource, zInitAda): the table offset derived from the 2nd..4th native subgroupMax(u32) call is computed from the 1st call\'s bin, so 3 of every 4 pair rows read row 0\'s distance-bin weights and designs land 3–6.6 Å from the CPU reference. The plugin pins the xor reduction on NVIDIA (plugins/rfd4-proteina/subgroup-mode.ts), which the two shader-f16 variants gate; this variant is upstream\'s default mode',
-      })),
     ],
   }),
   model({

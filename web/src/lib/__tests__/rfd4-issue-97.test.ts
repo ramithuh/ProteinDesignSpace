@@ -42,9 +42,9 @@ let rfd4SpecMod: any;
 let rfd4PrepareMod: any;
 
 beforeAll(async () => {
-  const vendorRoot = path.resolve(process.cwd(), 'static/vendor/rfd4-proteina');
+  const vendorRoot = path.resolve(process.cwd(), 'static/vendor/localfold');
   [rfd4Mod, rfd4CifMod, rfd4SpecMod, rfd4PrepareMod] = await Promise.all([
-    import(pathToFileURL(path.join(vendorRoot, 'webgpu/index.js')).href),
+    import(pathToFileURL(path.join(vendorRoot, 'fold/rfd4p/index.js')).href),
     import(pathToFileURL(path.join(vendorRoot, 'shared/rfd4p/pipeline/cif.js')).href),
     import(pathToFileURL(path.join(vendorRoot, 'shared/rfd4p/pipeline/spec.js')).href),
     import(pathToFileURL(path.join(vendorRoot, 'shared/rfd4p/pipeline/prepare.js')).href),

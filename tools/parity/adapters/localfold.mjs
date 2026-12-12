@@ -26,7 +26,7 @@
 
 const FAMILY = 'ef2-fast-600m';
 const PRECISION = 'int3 tower + int5 fold (upstream packed)';
-const UPSTREAM = 'sokrypton/localfold';
+const UPSTREAM = 'sokrypton/colabfold-js';
 const PACKS = { [FAMILY]: 'model-esmfold2-int5', esmc: 'model-esmc-600m-int3' };
 
 // The vendored tree carries no numeric gate for the tower (upstream's tools/check-esmc-reference.js is outside the
@@ -57,7 +57,7 @@ export function plan(env) {
 export async function page(kit) {
   const V = '/vendor/localfold';
   const [model, bundles, storeMod, featurise, cpu, deviceMod] = await Promise.all([
-    import(`${V}/web/esmfold2-model.js`),
+    import(`${V}/fold/esmfold2/model.js`),
     import(`${V}/shared/bundles/manifests/index.js`),
     import(`${V}/shared/bundles/http-tensor-store.js`),
     import(`${V}/shared/esmfold2/featurise.js`),
@@ -67,7 +67,7 @@ export async function page(kit) {
   const M = kit.metrics;
 
   // --- SKIP rows: modes with no independent reference on this machine --------------------------------------------
-  const noCheckout = `the vendored sparse sync (LICENSE, web/esmfold2-model.js, webgpu, shared, cpu) carries no reference for it and there is no local ${UPSTREAM} checkout`;
+  const noCheckout = `the vendored sparse sync (LICENSE, fold, webgpu, shared, cpu) carries no reference for it and there is no local ${UPSTREAM} checkout`;
   for (const [condition, precision, reason] of [
     ['af2 single-seq / af2 + MSA / af2 + template', 'int5 (upstream packed, ~/.cache/localfold/model)',
       `no AF2 reference: cpu/ has no AF2 implementation and no JAX goldens ship; ${noCheckout}. Recipe: clone https://github.com/${UPSTREAM} at the upstream.lock.json pin, produce its AlphaFold2 JAX/reference dumps with upstream's own checker tooling for a short monomer, an MSA and a template input, write them under /tmp/parity-oracles/localfold/af2/, then compare webgpu/af2/model/monomer.js outputs (positions, pLDDT, PAE, distogram) against them`],

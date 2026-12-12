@@ -28,7 +28,6 @@ import {
   Rfd4ReleasedWeightError,
 } from './lifecycle';
 import { installRfd4QueuePacing, setRfd4TrunkStepListener } from './queue-pacing';
-import { pinRfd4SubgroupMode } from './subgroup-mode';
 import type {
   ConditionSpecArtifact,
   SequenceCandidate,
@@ -103,9 +102,9 @@ function releaseUploadedShardBytes() {
 async function ensureLoaded(ctx: WorkerRunContext, needEncoder: boolean) {
   if (!rfd4Mod) {
     ctx.progress('init', 0.02, 'Loading RFD4-Proteina WebGPU modules...');
-    const base = `${self.location.origin}/vendor/rfd4-proteina`;
+    const base = `${self.location.origin}/vendor/localfold`;
     const [idxMod, cifMod, ccdMod, prepareMod, specMod] = await Promise.all([
-      import(/* @vite-ignore */ `${base}/webgpu/index.js`),
+      import(/* @vite-ignore */ `${base}/fold/rfd4p/index.js`),
       import(/* @vite-ignore */ `${base}/shared/rfd4p/pipeline/cif.js`),
       import(/* @vite-ignore */ `${base}/shared/rfd4p/pipeline/ccd.js`),
       import(/* @vite-ignore */ `${base}/shared/rfd4p/pipeline/prepare.js`),
@@ -158,9 +157,9 @@ async function ensureLoaded(ctx: WorkerRunContext, needEncoder: boolean) {
             (await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' })) ??
             (await navigator.gpu.requestAdapter());
           if (adapter) {
-            const base = `${self.location.origin}/vendor/rfd4-proteina`;
+            const base = `${self.location.origin}/vendor/localfold`;
             const devMod = await import(
-              /* @vite-ignore */ `${base}/vendor/localfold-1edc50a7/webgpu/runtime/device.js`
+              /* @vite-ignore */ `${base}/webgpu/runtime/device.js`
             );
             try {
               dev = await devMod.requestAlphaFoldDevice(adapter);
@@ -187,8 +186,6 @@ async function ensureLoaded(ctx: WorkerRunContext, needEncoder: boolean) {
       throw new Error(`No compatible WebGPU device found for RFD4-Proteina${detail}`);
     }
     const activeDev = dev;
-    // NVIDIA's compiler mispairs native subgroupMax results in the Cα-distance binning kernel (subgroup-mode.ts).
-    pinRfd4SubgroupMode(activeDev);
     gpuDevice = activeDev;
     void activeDev.lost.then(() => {
       if (gpuDevice === activeDev) {

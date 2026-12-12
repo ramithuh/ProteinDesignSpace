@@ -777,7 +777,7 @@ describe('Slice 1 P0a — rfd4-proteina post-upload shard release', () => {
   });
 
   it('vendor tripwire: after upload, RFD4 reads only feat_creators tables on the CPU and the encoder only its own shards', () => {
-    const vendor = (rel: string) => readSrc(`static/vendor/rfd4-proteina/${rel}`);
+    const vendor = (rel: string) => readSrc(`static/vendor/localfold/${rel}`);
     const features = vendor('shared/rfd4p/features.js');
     const weightCalls = features.split('\n').filter((l) => l.includes('weight(weights, `'));
     expect(weightCalls.length).toBeGreaterThan(0);

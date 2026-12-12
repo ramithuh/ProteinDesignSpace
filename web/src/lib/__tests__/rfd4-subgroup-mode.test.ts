@@ -1,75 +1,31 @@
-import { beforeAll, describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
+import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import {
-  needsRfd4XorSubgroups,
-  pinRfd4SubgroupMode,
-  type Rfd4SubgroupDevice,
-} from '$lib/plugins/rfd4-proteina/subgroup-mode';
 
-// The pin against the real upstream `subgroupMode` (synced into static/vendor): it must change what the engine picks
-// on NVIDIA and nothing anywhere else.
+// Regression guard for the NVIDIA Vulkan SPIR-V compiler miscompilation (Chromium 591244204 / NVIDIA 7165191):
+// Calling `subgroupMax(u32)` through a WGSL helper function (`fn r32MaxU`) miscompiled subsequent offset arithmetic in
+// `pair-to-bias-za` on NVIDIA Ampere/Blackwell GPUs. Upstream (`sokrypton/colabfold-js` 0fd95d5) fixed this by
+// inlining `subgroupAdd`/`subgroupMax` in place for `native` and `pin32` modes. This test guards against any future
+// upstream bump re-introducing a helper wrapper in `native` mode.
 
-let subgroupMode: (device: Rfd4SubgroupDevice) => { mode: string; size: number };
+describe('upstream RFD4-Proteina native subgroup inlining (NVIDIA Vulkan regression guard)', () => {
+  const enginePath = resolve(process.cwd(), 'static/vendor/localfold/webgpu/rfd4p/engine.js');
 
-beforeAll(async () => {
-  const enginePath = resolve(process.cwd(), 'static/vendor/rfd4-proteina/webgpu/rfd4p/engine.js');
-  ({ subgroupMode } = await import(pathToFileURL(enginePath).href));
-});
-
-function device(
-  vendor: string,
-  sizes: [number, number] | null,
-  features = ['subgroups', 'shader-f16'],
-): Rfd4SubgroupDevice {
-  return {
-    features: new Set(features),
-    adapterInfo: sizes ? { vendor, subgroupMinSize: sizes[0], subgroupMaxSize: sizes[1] } : { vendor },
-  };
-}
-
-describe('pinRfd4SubgroupMode', () => {
-  it("moves NVIDIA from upstream's native reduction to xor", () => {
-    const dev = device('nvidia', [32, 32]);
-    expect(subgroupMode(dev).mode).toBe('native');
-    expect(pinRfd4SubgroupMode(dev)).toBe(true);
-    expect(dev.subgroupModeOverride).toBe('xor');
-    expect(subgroupMode(dev)).toEqual({ mode: 'xor', size: 32 });
+  it('picks native subgroup mode on 32-lane NVIDIA devices without needing a plugin override', async () => {
+    const { subgroupMode } = await import(pathToFileURL(enginePath).href);
+    const dev = {
+      features: new Set(['subgroups', 'shader-f16']),
+      adapterInfo: { vendor: 'nvidia', subgroupMinSize: 32, subgroupMaxSize: 32 },
+    };
+    expect(subgroupMode(dev)).toEqual({ mode: 'native', size: 32 });
   });
 
-  it('pins NVIDIA when the adapter reports no subgroup sizes (upstream assumes native)', () => {
-    const dev = device('NVIDIA', null);
-    expect(subgroupMode(dev).mode).toBe('native');
-    expect(pinRfd4SubgroupMode(dev)).toBe(true);
-    expect(subgroupMode(dev).mode).toBe('xor');
-  });
-
-  it('leaves every other device as upstream configures it', () => {
-    const others = [
-      device('apple', [32, 32]),
-      device('qualcomm', [64, 64]),
-      device('amd', [64, 64]),
-      device('intel', [8, 32], ['subgroups', 'subgroup-size-control']),
-      device('arm', [16, 16]),
-      device('nvidia', [32, 32], ['shader-f16']),
-    ];
-    for (const dev of others) {
-      const before = subgroupMode(dev);
-      expect(needsRfd4XorSubgroups(dev)).toBe(false);
-      expect(pinRfd4SubgroupMode(dev)).toBe(false);
-      expect(dev.subgroupModeOverride).toBeUndefined();
-      expect(subgroupMode(dev)).toEqual(before);
-    }
-  });
-
-  it('keeps a mode something else already forced', () => {
-    const dev = { ...device('nvidia', [32, 32]), subgroupModeOverride: 'shared' };
-    expect(pinRfd4SubgroupMode(dev)).toBe(false);
-    expect(dev.subgroupModeOverride).toBe('shared');
-  });
-
-  it('ignores a missing device', () => {
-    expect(pinRfd4SubgroupMode(null)).toBe(false);
-    expect(pinRfd4SubgroupMode(undefined)).toBe(false);
+  it('inlines subgroupAdd / subgroupMax directly in native & pin32 WGSL instead of emitting fn r32MaxU', () => {
+    const src = readFileSync(enginePath, 'utf8');
+    // Verify the in-place rewrite branch exists in applySubgroupMode before subgroupLib helper emission
+    expect(src).toMatch(
+      /if\s*\(\s*sg\.mode\s*===\s*'native'\s*\|\|\s*sg\.mode\s*===\s*'pin32'\s*\)\s*\{\s*return\s+src\.replace\([^)]*r32\(Add4\?\|MaxU\|MaxF\)/s,
+    );
   });
 });

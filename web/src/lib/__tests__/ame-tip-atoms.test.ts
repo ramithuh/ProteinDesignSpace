@@ -79,7 +79,7 @@ function mkAllAtomResidueRows(
 }
 
 async function loadVendoredRfd4() {
-  const base = resolve(__dirname, '../../../static/vendor/rfd4-proteina/shared/rfd4p');
+  const base = resolve(__dirname, '../../../static/vendor/localfold/shared/rfd4p');
   const [rfd4, cifMod, specMod, prepareMod] = await Promise.all([
     import(pathToFileURL(resolve(base, 'pipeline/index.js')).href),
     import(pathToFileURL(resolve(base, 'pipeline/cif.js')).href),

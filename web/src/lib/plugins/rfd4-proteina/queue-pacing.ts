@@ -1,6 +1,6 @@
 // Queue pacing for RFD4-Proteina's WebGPU engines, installed on the upstream engine instances from the worker.
 //
-// `Rfd4pEngine.run` / `runAndRead` (static/vendor/rfd4-proteina/webgpu/rfd4p/engine.js) record one command buffer per
+// `Rfd4pEngine.run` / `runAndRead` (static/vendor/localfold/webgpu/rfd4p/engine.js) record one command buffer per
 // program (two trunk layers) but hand a whole trunk step — every recycle, 2.8 s to 13.6 s at n=280 by upstream's own
 // note — to ONE `queue.submit`. While it runs, macOS gives WindowServer no GPU time and the desktop freezes. The vendor
 // tree is re-synced verbatim from upstream on every build (tools/sync-upstream.mjs), so the fix lives here: the same

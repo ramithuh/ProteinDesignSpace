@@ -138,7 +138,7 @@ const dispatchCounts = (subs: Cmd[][]) =>
 let Rfd4pEngine: any;
 
 beforeAll(async () => {
-  const enginePath = resolve(process.cwd(), 'static/vendor/rfd4-proteina/webgpu/rfd4p/engine.js');
+  const enginePath = resolve(process.cwd(), 'static/vendor/localfold/webgpu/rfd4p/engine.js');
   ({ Rfd4pEngine } = await import(pathToFileURL(enginePath).href));
 });
 

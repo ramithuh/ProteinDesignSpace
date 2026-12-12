@@ -4,31 +4,16 @@
   "repos": [
     {
       "id": "localfold",
-      "repo": "https://github.com/sokrypton/localfold.git",
-      "commit": "a5b25a3ebe",
-      "license": "Beerware (code only; model weights subject to upstream parameter licenses)",
+      "repo": "https://github.com/sokrypton/colabfold-js.git",
+      "commit": "0fd95d5386",
+      "license": "Beerware (code only; model weights subject to upstream parameter licenses; includes LocalFold & RFD4-Proteina engines)",
       "targetDir": "web/static/vendor/localfold",
       "sparsePaths": [
         "LICENSE",
-        "web/esmfold2-model.js",
+        "fold",
         "webgpu",
         "shared",
         "cpu"
-      ]
-    },
-    {
-      "id": "rfd4-proteina",
-      "repo": "https://github.com/sokrypton/rfd4-proteina-webgpu.git",
-      "commit": "580da3043a",
-      "license": "MIT (code only; NVIDIA RFD4-Proteina weights subject to model card terms)",
-      "targetDir": "web/static/vendor/rfd4-proteina",
-      "sparsePaths": [
-        "THIRD_PARTY_NOTICES.md",
-        "webgpu",
-        "shared",
-        "cpu/rfd4p",
-        "vendor/localfold-1edc50a7/LICENSE",
-        "vendor/localfold-1edc50a7/webgpu/runtime"
       ]
     }
   ]

@@ -27,7 +27,7 @@ export async function loadEsmfold2(
   onWeights: (p: { loadedBytes: number; totalBytes: number }) => void,
 ) {
   const [model, fold, featuresApi, pdb] = await Promise.all([
-    importVendor('web/esmfold2-model.js'),
+    importVendor('fold/esmfold2/model.js'),
     importVendor('webgpu/esmfold2/fold.js'),
     importVendor('shared/esmfold2/featurise.js'),
     importVendor('shared/af3/structure/pdb.js'),

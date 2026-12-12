@@ -72,7 +72,7 @@ interface Rfd4UpstreamModule {
 let rfd4: Rfd4UpstreamModule;
 
 beforeAll(async () => {
-  const vendorPath = resolve(process.cwd(), 'static/vendor/rfd4-proteina/webgpu/index.js');
+  const vendorPath = resolve(process.cwd(), 'static/vendor/localfold/fold/rfd4p/index.js');
   rfd4 = (await import(pathToFileURL(vendorPath).href)) as Rfd4UpstreamModule;
 });
 
@@ -411,13 +411,13 @@ describe('RFD4-Proteina upstream integration regressions', () => {
 
   it('AME enzymes (1CTT/1OS7), shifted CIFs (5TPN/5O45/1YCR), SAM (7C7M), B-DNA (7M5W), and holo PDBs build valid conditioned batches with >0 matched atoms', async () => {
     const cifMod = await import(
-      pathToFileURL(resolve(process.cwd(), 'static/vendor/rfd4-proteina/shared/rfd4p/pipeline/cif.js')).href
+      pathToFileURL(resolve(process.cwd(), 'static/vendor/localfold/shared/rfd4p/pipeline/cif.js')).href
     );
     const prepareMod = await import(
-      pathToFileURL(resolve(process.cwd(), 'static/vendor/rfd4-proteina/shared/rfd4p/pipeline/prepare.js')).href
+      pathToFileURL(resolve(process.cwd(), 'static/vendor/localfold/shared/rfd4p/pipeline/prepare.js')).href
     );
     const specMod = await import(
-      pathToFileURL(resolve(process.cwd(), 'static/vendor/rfd4-proteina/shared/rfd4p/pipeline/spec.js')).href
+      pathToFileURL(resolve(process.cwd(), 'static/vendor/localfold/shared/rfd4p/pipeline/spec.js')).href
     );
 
     const cifHeader = [

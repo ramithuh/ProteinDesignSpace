@@ -33,7 +33,9 @@ describe('parity manifest', () => {
     const registered = manifest.MODELS.map((m: any) => m.vendorDir).sort();
     expect(manifest.NON_MODEL_VENDOR_DIRS).toEqual(['ort']);
     expect(vendorDirs.filter((d) => !registered.includes(d))).toEqual([]);
-    expect(vendorDirs.length).toBeGreaterThanOrEqual(26);
+    // localfold and rfd4-proteina share web/static/vendor/localfold (unified sokrypton/colabfold-js)
+    expect(vendorDirs.length).toBeGreaterThanOrEqual(25);
+    expect(manifest.MODELS.length).toBeGreaterThanOrEqual(26);
   });
 
   it('gives every model a unique id, a valid tier, conditions, and an oracle recipe', () => {

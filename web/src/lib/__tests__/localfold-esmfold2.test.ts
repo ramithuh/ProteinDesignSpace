@@ -59,7 +59,7 @@ describe('ESMFold2 worker contract', () => {
     };
     let missingConfidence = false;
     const predict = await loadEsmfold2('ef2-fast-300m', async (path) => {
-      if (path === 'web/esmfold2-model.js') return model;
+      if (path === 'fold/esmfold2/model.js') return model;
       if (path !== 'webgpu/esmfold2/fold.js') return vendor(path);
       return { foldEsmfold2: (_device: unknown, args: { sequence: string; sampler: string }) => {
         expect(args.sampler).toBe('diffusion-15');
@@ -119,7 +119,7 @@ describe('ESMFold2 worker contract', () => {
       languageModelRunner: () => () => {},
     };
     const holoPredict = await loadEsmfold2('ef2-fast-300m', async (path) => {
-      if (path === 'web/esmfold2-model.js') return model;
+      if (path === 'fold/esmfold2/model.js') return model;
       if (path !== 'webgpu/esmfold2/fold.js') return vendor(path);
       return {
         foldEsmfold2: (_device: unknown, args: { entities?: Record<string, unknown>; sequence: string }) => {

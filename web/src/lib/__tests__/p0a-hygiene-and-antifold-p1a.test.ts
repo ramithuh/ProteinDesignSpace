@@ -49,7 +49,7 @@ const workerMocks = vi.hoisted(() => {
 });
 
 // rfd4-proteina worker vendor mocks
-vi.mock('http://p0a-test.local/vendor/rfd4-proteina/webgpu/index.js', () => ({
+vi.mock('http://p0a-test.local/vendor/localfold/fold/rfd4p/index.js', () => ({
   RFD4P_PRESETS: [],
   UNIFIED_ATOM37_TOKENS: [
     'UNK',
@@ -194,22 +194,22 @@ vi.mock('http://p0a-test.local/vendor/rfd4-proteina/webgpu/index.js', () => ({
   toPdbString: () => '',
 }));
 
-vi.mock('http://p0a-test.local/vendor/rfd4-proteina/shared/rfd4p/pipeline/cif.js', () => ({
+vi.mock('http://p0a-test.local/vendor/localfold/shared/rfd4p/pipeline/cif.js', () => ({
   parseCifBlock: () => ({ atom_site: {} }),
   buildBondsForAtomArray: () => {},
 }));
 
-vi.mock('http://p0a-test.local/vendor/rfd4-proteina/shared/rfd4p/pipeline/ccd.js', () => ({
+vi.mock('http://p0a-test.local/vendor/localfold/shared/rfd4p/pipeline/ccd.js', () => ({
   componentsNeedingCcd: () => [],
   fetchCcdComponents: async () => ({ blocks: new Map() }),
 }));
 
-vi.mock('http://p0a-test.local/vendor/rfd4-proteina/shared/rfd4p/pipeline/prepare.js', () => ({
+vi.mock('http://p0a-test.local/vendor/localfold/shared/rfd4p/pipeline/prepare.js', () => ({
   convertMseToMet: () => {},
   assignIonCharges: () => {},
 }));
 
-vi.mock('http://p0a-test.local/vendor/rfd4-proteina/shared/rfd4p/pipeline/spec.js', () => ({
+vi.mock('http://p0a-test.local/vendor/localfold/shared/rfd4p/pipeline/spec.js', () => ({
   selectConditionAtoms: () => new Uint8Array(0),
 }));
 

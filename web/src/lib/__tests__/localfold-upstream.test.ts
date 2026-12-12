@@ -28,7 +28,7 @@ describe('upstream localfold multi-model integration', () => {
 
   it('pairs each ESMFold2 trunk with its own tower shim, confidence head and supported schedules', async () => {
     const { MODEL_BUNDLES, loadManifest } = await importLocalFold('shared/bundles/manifests/index.js');
-    const { actualSteps } = await importLocalFold('web/esmfold2-model.js');
+    const { actualSteps } = await importLocalFold('fold/esmfold2/model.js');
     for (const size of [300, 600]) {
       const id = `ef2-fast-${size}m`;
       const [trunk, tower] = await Promise.all([loadManifest(id), loadManifest(MODEL_BUNDLES[id].companion)]);
