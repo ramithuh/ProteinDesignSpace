@@ -417,6 +417,110 @@ export function serializeGistSession(
   };
 }
 
+export interface SessionMetadataEstimate {
+  nodeCount: number;
+  resultCount: number;
+  estimatedRawBytes: number;
+  warnings: string[];
+  topNodes: Array<{ nodeId: string; label: string; estimatedBytes: number }>;
+}
+
+function estimateValueBytes(val: unknown, depth = 0): number {
+  if (val === null || val === undefined || depth > 8) return 4;
+  if (typeof val === 'string') return val.length;
+  if (typeof val === 'number' || typeof val === 'boolean') return 8;
+  if (ArrayBuffer.isView(val)) return val.byteLength;
+  if (Array.isArray(val)) {
+    let total = 2;
+    const limit = Math.min(val.length, 256);
+    for (let i = 0; i < limit; i++) {
+      total += estimateValueBytes(val[i], depth + 1);
+    }
+    if (val.length > limit) {
+      total = Math.round((total / limit) * val.length);
+    }
+    return total;
+  }
+  if (typeof val === 'object') {
+    let total = 2;
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      if (
+        k === 'caCoords' ||
+        k === 'backbone4Coords' ||
+        k === 'sourceResidues' ||
+        k === 'atomPresence' ||
+        k === 'chainIds' ||
+        k === 'insCodes'
+      ) {
+        continue;
+      }
+      total += k.length + 2 + estimateValueBytes(v, depth + 1);
+    }
+    return total;
+  }
+  return 4;
+}
+
+/**
+ * Fast O(n) synchronous estimate of session size & warnings without invoking
+ * `JSON.stringify` or `CompressionStream` (used when opening the Save Results popover).
+ */
+export function estimateSessionMetadata(
+  graph: WorkflowGraph,
+  nodeOutputs: Record<string, Record<string, CanonicalArtifact>>,
+): SessionMetadataEstimate {
+  const warnings: string[] = [];
+  const topNodes: Array<{ nodeId: string; label: string; estimatedBytes: number }> = [];
+  let resultCount = 0;
+  let estimatedRawBytes = Math.max(256, graph.nodes.length * 220 + graph.edges.length * 90);
+
+  for (const node of graph.nodes) {
+    if (FORBIDDEN_KEYS.has(node.id)) continue;
+    const rawOuts = nodeOutputs?.[node.id];
+    if (!isPlainObject(rawOuts)) continue;
+
+    let nodeBytes = 0;
+    let keptPort = false;
+    for (const [portName, rawArt] of Object.entries(rawOuts)) {
+      if (FORBIDDEN_KEYS.has(portName) || !isPlainObject(rawArt)) continue;
+      const art = rawArt as unknown as CanonicalArtifact;
+      if (art.kind === 'TrajectoryFrames') {
+        const nodeLabel = node.label || node.id;
+        const frameNote =
+          typeof art.frameCount === 'number' && Number.isFinite(art.frameCount)
+            ? ` (${art.frameCount} frames)`
+            : '';
+        warnings.push(
+          `Skipped trajectory frames on "${nodeLabel}.${portName}"${frameNote} to keep the saved session compact.`,
+        );
+        continue;
+      }
+      keptPort = true;
+      nodeBytes += estimateValueBytes(art);
+    }
+
+    if (keptPort) {
+      resultCount += 1;
+      estimatedRawBytes += nodeBytes;
+      topNodes.push({
+        nodeId: node.id,
+        label: node.label || node.id,
+        estimatedBytes: nodeBytes,
+      });
+    }
+  }
+
+  topNodes.sort((a, b) => b.estimatedBytes - a.estimatedBytes);
+
+  return {
+    nodeCount: graph.nodes.length,
+    resultCount,
+    estimatedRawBytes,
+    warnings,
+    topNodes: topNodes.slice(0, 3),
+  };
+}
+
 function bytesToBase64(bytes: Uint8Array): string {
   let binary = '';
   const chunkSize = 0x8000;
@@ -435,13 +539,18 @@ function base64ToBytes(b64: string): Uint8Array {
   return bytes;
 }
 
-async function compressGzipBase64(text: string): Promise<string | null> {
-  if (typeof CompressionStream === 'undefined') return null;
-  const rawBytes = new TextEncoder().encode(text);
+/** Compress raw bytes with gzip via CompressionStream (draining concurrently to prevent deadlock). */
+export async function compressGzipBytes(rawBytes: Uint8Array): Promise<Uint8Array> {
+  if (typeof CompressionStream === 'undefined') {
+    throw new Error('This browser does not support CompressionStream("gzip").');
+  }
   const cs = new CompressionStream('gzip');
   const writer = cs.writable.getWriter();
   // Drain readable side concurrently with write/close to avoid TransformStream backpressure deadlock on >64 KB inputs
-  const writePromise = writer.write(rawBytes).then(() => writer.close());
+  const writePromise = writer
+    .write(rawBytes as unknown as BufferSource)
+    .then(() => writer.close());
+  writePromise.catch(() => {});
   const reader = cs.readable.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
@@ -464,17 +573,29 @@ async function compressGzipBase64(text: string): Promise<string | null> {
     merged.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return bytesToBase64(merged);
+  return merged;
 }
 
-async function decompressGzipBase64(b64: string, maxBytes: number): Promise<string> {
+/**
+ * Bounded gzip decompression via DecompressionStream (zip-bomb safe).
+ * Attaches `.catch(() => {})` on `writePromise` before cancelling the reader so aborting
+ * oversized streams never triggers an unhandled promise rejection.
+ */
+export async function decompressGzipBytes(
+  compressed: Uint8Array,
+  maxBytes: number,
+  label = 'session',
+): Promise<Uint8Array> {
   if (typeof DecompressionStream === 'undefined') {
-    throw new Error('This browser does not support DecompressionStream("gzip") to load compressed Gist sessions.');
+    throw new Error(`This browser does not support DecompressionStream("gzip") to load compressed ${label} data.`);
   }
-  const compressed = base64ToBytes(b64);
   const ds = new DecompressionStream('gzip');
   const writer = ds.writable.getWriter();
-  const writePromise = writer.write(compressed as unknown as BufferSource).then(() => writer.close());
+  const writePromise = writer
+    .write(compressed as unknown as BufferSource)
+    .then(() => writer.close());
+  // Prevent unhandled rejection if reader.cancel() aborts the writable side on zip-bomb cutoff
+  writePromise.catch(() => {});
   const reader = ds.readable.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
@@ -485,9 +606,9 @@ async function decompressGzipBase64(b64: string, maxBytes: number): Promise<stri
       if (value) {
         total += value.byteLength;
         if (total > maxBytes) {
-          await reader.cancel('Decompressed Gist payload exceeds maximum allowed size').catch(() => {});
+          await reader.cancel(`Decompressed ${label} payload exceeds maximum allowed size`).catch(() => {});
           throw new Error(
-            `Decompressed Gist payload exceeds maximum allowed size (${(maxBytes / 1024 / 1024).toFixed(1)} MiB).`,
+            `Decompressed ${label} payload exceeds maximum allowed size (${(maxBytes / 1024 / 1024).toFixed(1)} MiB).`,
           );
         }
         chunks.push(value);
@@ -503,6 +624,22 @@ async function decompressGzipBase64(b64: string, maxBytes: number): Promise<stri
     merged.set(chunk, offset);
     offset += chunk.byteLength;
   }
+  return merged;
+}
+
+async function compressGzipBase64(text: string): Promise<string | null> {
+  if (typeof CompressionStream === 'undefined') return null;
+  const rawBytes = new TextEncoder().encode(text);
+  const merged = await compressGzipBytes(rawBytes);
+  return bytesToBase64(merged);
+}
+
+async function decompressGzipBase64(b64: string, maxBytes: number): Promise<string> {
+  if (typeof DecompressionStream === 'undefined') {
+    throw new Error('This browser does not support DecompressionStream("gzip") to load compressed Gist sessions.');
+  }
+  const compressed = base64ToBytes(b64);
+  const merged = await decompressGzipBytes(compressed, maxBytes, 'Gist');
   return new TextDecoder().decode(merged);
 }
 

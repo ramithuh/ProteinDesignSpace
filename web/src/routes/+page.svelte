@@ -30,12 +30,25 @@
     serializeWorkflowJson,
   } from '$lib/engine/share';
   import {
+    deserializeGistSessionAsync,
+    estimateSessionMetadata,
     formatGistShareParam,
     loadGistSession,
     serializeGistSessionCompressed,
+    type GistSessionPayload,
     type LoadedGistSession,
     type SerializedGistSession,
+    type SessionMetadataEstimate,
   } from '$lib/engine/gist-session';
+  import {
+    buildCloudSessionShareUrl,
+    extractCloudSessionFromLocation,
+    loadCloudSession,
+    prepareEncryptedCloudSession,
+    type CloudSessionReference,
+    type LoadedCloudSession,
+    type PreparedCloudSession,
+  } from '$lib/engine/r2-session';
   import {
     clearAllModelCaches,
     createIndexedDbCheckpointStore,
@@ -373,8 +386,10 @@
   let moreMenuOpen = $state(false);
   let shareMenuOpen = $state(false);
   let gistMenuOpen = $state(false);
-  let gistSnapshot = $state<SerializedGistSession | null>(null);
-  let gistSnapshotError = $state<string | null>(null);
+  let sessionMeta = $state<SessionMetadataEstimate | null>(null);
+  const cloudSessionsEnabled =
+    import.meta.env.VITE_PUBLIC_CLOUD_SESSIONS === '1' ||
+    (Boolean(import.meta.env.DEV) && import.meta.env.VITE_PUBLIC_CLOUD_SESSIONS !== '0');
   let feedbackMenuOpen = $state(false);
   let feedbackCategory = $state<FeedbackCategory>('idea');
   let feedbackMessage = $state('');
@@ -819,10 +834,12 @@
 
   function clearStaleUrlHash() {
     if (typeof window === 'undefined') return;
+    const sp = new URLSearchParams(window.location.search);
     const hasSharedQuery = isSharedWorkflowHash(window.location.search);
-    const hasGistQuery = new URLSearchParams(window.location.search).has('gist');
-    if (window.location.hash || hasSharedQuery || hasGistQuery) {
-      const nextSearch = hasSharedQuery || hasGistQuery ? '' : window.location.search;
+    const hasGistQuery = sp.has('gist');
+    const hasCloudQuery = sp.has('s');
+    if (window.location.hash || hasSharedQuery || hasGistQuery || hasCloudQuery) {
+      const nextSearch = hasSharedQuery || hasGistQuery || hasCloudQuery ? '' : window.location.search;
       window.history.replaceState(null, '', `${window.location.pathname}${nextSearch}`);
     }
   }
@@ -886,8 +903,7 @@
     moreMenuOpen = false;
     shareMenuOpen = false;
     gistMenuOpen = false;
-    gistSnapshot = null;
-    gistSnapshotError = null;
+    sessionMeta = null;
     closeFeedbackPopover();
     sharePopoverState = null;
     showRecipe = false;
@@ -1208,26 +1224,22 @@
     }
   }
 
-  function hydrateGistSession(loaded: LoadedGistSession, opts?: { preserveUrl?: boolean }) {
-    loadFullWorkflowGraph(loaded.session.graph, {
+  function hydrateSessionPayload(payload: GistSessionPayload, detailLabel: string) {
+    loadFullWorkflowGraph(payload.graph, {
       clearOutputs: true,
       preserveHash: true,
     });
-    if (!opts?.preserveUrl && typeof window !== 'undefined') {
-      const param = formatGistShareParam(loaded.ref);
-      window.history.replaceState(null, '', `${window.location.pathname}?gist=${param}`);
-    }
     const nextOutputs: Record<string, Record<string, CanonicalArtifact>> = {};
     const nextStates: Record<string, NodeProgressEvent> = {};
     for (const node of graph.nodes) {
-      const outs = loaded.session.outputs[node.id];
+      const outs = payload.outputs[node.id];
       if (!outs || Object.keys(outs).length === 0) continue;
       nextOutputs[node.id] = outs;
       nextStates[node.id] = {
         nodeId: node.id,
         status: 'cached',
         progress: 1,
-        detail: 'Loaded from Gist',
+        detail: detailLabel,
       };
       if (node.adapterId === 'pdb-input' || node.adapterId === 'sequence-input') {
         const sig = computeInputPreviewSig(node);
@@ -1250,6 +1262,84 @@
       }
     }
     canvasFitViewTrigger += 1;
+  }
+
+  function hydrateGistSession(loaded: LoadedGistSession, opts?: { preserveUrl?: boolean }) {
+    hydrateSessionPayload(loaded.session, 'Loaded from Gist (unverified)');
+    if (!opts?.preserveUrl && typeof window !== 'undefined') {
+      const param = formatGistShareParam(loaded.ref);
+      window.history.replaceState(null, '', `${window.location.pathname}?gist=${param}`);
+    }
+  }
+
+  function hydrateCloudSession(loaded: LoadedCloudSession, opts?: { preserveUrl?: boolean }) {
+    hydrateSessionPayload(loaded.session, 'Loaded from encrypted snapshot (unverified)');
+    if (!opts?.preserveUrl && typeof window !== 'undefined') {
+      const nextUrl = buildCloudSessionShareUrl(
+        window.location.origin,
+        loaded.ref,
+        window.location.pathname,
+      );
+      const parsed = new URL(nextUrl);
+      window.history.replaceState(null, '', `${parsed.pathname}${parsed.search}${parsed.hash}`);
+    }
+  }
+
+  async function applyCloudSessionInput(
+    refOrUrl: string | CloudSessionReference,
+    isInitialMount = false,
+  ): Promise<boolean> {
+    if (!isInitialMount && isRunning) {
+      const msg = 'Cannot load encrypted snapshot while a run is active — cancel the run first.';
+      hashError = msg;
+      showToastMessage(msg, 4200, 'error');
+      throw new Error(msg);
+    }
+    if (isInitialMount) {
+      showToastMessage('Decrypting shared cloud snapshot…', 15000, 'ok');
+    }
+    try {
+      const loaded = await loadCloudSession(refOrUrl);
+      hashError = null;
+      showOnboarding = false;
+      hydrateCloudSession(loaded, { preserveUrl: isInitialMount });
+      const resultCount = Object.keys(loaded.session.outputs).length;
+      showToastMessage(
+        `Loaded encrypted snapshot (${resultCount} cached result${resultCount === 1 ? '' : 's'}, unverified)`,
+        3600,
+        'ok',
+      );
+      return true;
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : 'failed to load cloud snapshot';
+      if (isInitialMount) {
+        const msg = `Could not load cloud snapshot: ${detail}`;
+        hashError = msg;
+        showToastMessage(msg, 5200, 'error');
+        return false;
+      }
+      throw err instanceof Error ? err : new Error(detail);
+    }
+  }
+
+  async function applyLocalSessionJson(rawText: string): Promise<void> {
+    if (isRunning) {
+      const msg = 'Cannot load local session while a run is active — cancel the run first.';
+      hashError = msg;
+      showToastMessage(msg, 4200, 'error');
+      throw new Error(msg);
+    }
+    const payload = await deserializeGistSessionAsync(rawText);
+    hashError = null;
+    showOnboarding = false;
+    hydrateSessionPayload(payload, 'Loaded from local snapshot');
+    clearStaleUrlHash();
+    const resultCount = Object.keys(payload.outputs).length;
+    showToastMessage(
+      `Loaded local snapshot (${resultCount} cached result${resultCount === 1 ? '' : 's'})`,
+      3200,
+      'ok',
+    );
   }
 
   async function applyGistQueryParam(refInput: string, isInitialMount = false): Promise<boolean> {
@@ -1430,14 +1520,27 @@
     const { webMcpRegistered } = attachProgrammaticApi(scheduler, handleProgress);
     webMcpReady = webMcpRegistered;
 
-    // Load shared Gist session (?gist=...) or workflow query/hash (?p=... / ?g=... / ?flow=... / #p=... / #g=...)
+    // Boot precedence: encrypted cloud snapshot (?s=...#k=...) > Gist (?gist=...) > recipe (?p=/?g=/?flow=/#p=/#g=)
+    const initialCloudParsed = extractCloudSessionFromLocation(
+      window.location.search,
+      window.location.hash,
+    );
     const initialGistRef = new URLSearchParams(window.location.search).get('gist')?.trim() ?? '';
     const initialSharedSource = isSharedWorkflowHash(window.location.search)
       ? window.location.search
       : window.location.hash;
     let loadedFromHash = false;
     let attemptedSharedHash = false;
-    if (initialGistRef) {
+    if (initialCloudParsed.kind === 'valid') {
+      attemptedSharedHash = true;
+      loadedFromHash = await applyCloudSessionInput(initialCloudParsed.ref, true);
+    } else if (initialCloudParsed.kind === 'missing-key') {
+      attemptedSharedHash = true;
+      const msg =
+        'Missing decryption key (#k=...) — encrypted cloud links require the full URL including the #k= fragment.';
+      hashError = msg;
+      showToastMessage(msg, 5600, 'error');
+    } else if (initialGistRef) {
       attemptedSharedHash = true;
       loadedFromHash = await applyGistQueryParam(initialGistRef, true);
     } else {
@@ -2722,7 +2825,7 @@
     }
   }
 
-  async function openGistPopover() {
+  function openGistPopover() {
     sysMenuOpen = false;
     moreMenuOpen = false;
     shareMenuOpen = false;
@@ -2731,19 +2834,31 @@
       gistMenuOpen = false;
       return;
     }
-    gistSnapshot = null;
-    gistSnapshotError = null;
+    const plainGraph = $state.snapshot(graph) as WorkflowGraph;
+    const plainOutputs = $state.snapshot(outputsByNode) as Record<
+      string,
+      Record<string, CanonicalArtifact>
+    >;
+    sessionMeta = estimateSessionMetadata(plainGraph, plainOutputs);
     gistMenuOpen = true;
-    try {
-      const plainGraph = $state.snapshot(graph) as WorkflowGraph;
-      const plainOutputs = $state.snapshot(outputsByNode) as Record<
-        string,
-        Record<string, CanonicalArtifact>
-      >;
-      gistSnapshot = await serializeGistSessionCompressed(plainGraph, plainOutputs);
-    } catch (err) {
-      gistSnapshotError = err instanceof Error ? err.message : String(err);
-    }
+  }
+
+  async function prepareGistSnapshotForPopover(): Promise<SerializedGistSession> {
+    const plainGraph = $state.snapshot(graph) as WorkflowGraph;
+    const plainOutputs = $state.snapshot(outputsByNode) as Record<
+      string,
+      Record<string, CanonicalArtifact>
+    >;
+    return serializeGistSessionCompressed(plainGraph, plainOutputs);
+  }
+
+  async function prepareCloudSessionForPopover(): Promise<PreparedCloudSession> {
+    const plainGraph = $state.snapshot(graph) as WorkflowGraph;
+    const plainOutputs = $state.snapshot(outputsByNode) as Record<
+      string,
+      Record<string, CanonicalArtifact>
+    >;
+    return prepareEncryptedCloudSession(plainGraph, plainOutputs);
   }
 
   async function openSharePopover() {
@@ -4439,15 +4554,15 @@
       {/if}
     </div>
 
-    <!-- Save / Load Results via GitHub Secret Gist -->
+    <!-- Save / Load Results (Local .json, E2E Encrypted Cloud Link, or GitHub Secret Gist) -->
     <div class="pop-wrap" bind:this={gistWrapEl}>
       <button
         type="button"
         class="hdr-save-btn"
         class:active={gistMenuOpen}
         aria-expanded={gistMenuOpen}
-        aria-label="Save or load results via GitHub Gist"
-        title="Save or load workflow results via zero-auth GitHub Secret Gists"
+        aria-label="Save or load workflow results"
+        title="Save or load workflow results (local download, E2E-encrypted cloud link, or GitHub Secret Gist)"
         onclick={openGistPopover}
       >
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -4455,30 +4570,35 @@
           <polyline points="17 21 17 13 7 13 7 21" />
           <polyline points="7 3 7 8 15 8" />
         </svg>
-        <span class="hdr-save-label">Save to Gist</span>
+        <span class="hdr-save-label">Save results</span>
       </button>
 
       {#if gistMenuOpen}
         <GistSessionPopover
-          snapshot={gistSnapshot}
-          snapshotError={gistSnapshotError}
+          meta={sessionMeta}
+          cloudEnabled={cloudSessionsEnabled}
           {isRunning}
+          hasComputedResults={Object.keys(outputsByNode).length > 0}
+          onPrepareGistSnapshot={prepareGistSnapshotForPopover}
+          onPrepareCloudSession={prepareCloudSessionForPopover}
+          onLoadCloud={(refOrUrl) => applyCloudSessionInput(refOrUrl, false).then(() => undefined)}
           onLoadGist={(refInput) => applyGistQueryParam(refInput, false).then(() => undefined)}
+          onLoadLocalJson={applyLocalSessionJson}
           onNotify={(msg, tone) => showToastMessage(msg, 3000, tone ?? 'ok')}
           onClose={() => (gistMenuOpen = false)}
         />
       {/if}
     </div>
 
-    <!-- Share Protocol Popover -->
+    <!-- Share Recipe Popover -->
     <div class="pop-wrap" bind:this={shareWrapEl}>
       <button
         type="button"
         class="hdr-share-btn"
         class:active={shareMenuOpen}
         aria-expanded={shareMenuOpen}
-        aria-label="Share workflow link"
-        title="Share workflow pipeline as a zero-install link"
+        aria-label="Share workflow recipe link"
+        title="Share workflow pipeline only (outputs stay local in your browser)"
         onclick={() => void openSharePopover()}
       >
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -4486,20 +4606,20 @@
           <polyline points="16 6 12 2 8 6" />
           <line x1="12" y1="2" x2="12" y2="15" />
         </svg>
-        <span class="hdr-share-label">Share</span>
+        <span class="hdr-share-label">Share recipe</span>
       </button>
 
       {#if shareMenuOpen}
         <div class="hdr-popover share-pop" role="dialog" aria-label="Share workflow link">
           <div class="share-pop-head">
-            <span class="share-pop-title">Share workflow pipeline</span>
+            <span class="share-pop-title">Share workflow recipe</span>
             {#if sharePopoverState?.url}
               <span class="share-pop-meta">{sharePopoverState.url.length} chars</span>
             {/if}
           </div>
           <p class="share-pop-note">
             <strong>Only the workflow pipeline is shared</strong> (blocks, wiring &amp; parameters).
-            Computed outputs and 3D structures are <strong>not</strong> cached or uploaded — recipients run it locally in their browser.
+            Nothing is uploaded — recipients run it locally in their browser. To share computed outputs, use <strong>Save results</strong>.
           </p>
           {#if sharePopoverState?.strippedPdb}
             <p class="share-pop-warn">

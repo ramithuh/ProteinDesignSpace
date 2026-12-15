@@ -4,6 +4,7 @@ import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
 import { defineConfig, type Plugin } from 'vite';
 import { resolve } from 'node:path';
 import { createMemoryFeedbackKv, handleFeedbackRequest } from './src/lib/og/feedback-api';
+import { createMemoryR2Bucket, handleSessionApiRequest } from './src/lib/og/session-api';
 import { generateLlmsTxt } from './src/lib/engine/llms-txt';
 
 /**
@@ -127,9 +128,86 @@ function llmsTxtPlugin(): Plugin {
   };
 }
 
+/**
+ * Local `vite dev` middleware for `/api/sessions` backed by an in-memory R2 bucket
+ * so Always-E2E-Encrypted Quick Cloud Links work end-to-end during local dev without wrangler.
+ */
+function devSessionApiPlugin(): Plugin {
+  const devR2 = createMemoryR2Bucket();
+  const devSecret = 'local-dev-session-hmac-secret-do-not-use-in-prod';
+  return {
+    name: 'dev-session-api',
+    configureServer(server) {
+      server.middlewares.use((req, res, next) => {
+        const origUrl = req.originalUrl || req.url || '';
+        const pathname = origUrl.split('?')[0];
+        if (
+          pathname !== '/api/sessions' &&
+          !pathname.startsWith('/api/sessions/') &&
+          pathname !== '/api/campaigns' &&
+          !pathname.startsWith('/api/campaigns/')
+        ) {
+          next();
+          return;
+        }
+        void (async () => {
+          const chunks: Buffer[] = [];
+          for await (const chunk of req) {
+            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+          }
+          const bodyBuf = Buffer.concat(chunks);
+          const host = req.headers.host || 'localhost:5173';
+          const rawProto = req.headers['x-forwarded-proto'];
+          const proto =
+            (Array.isArray(rawProto) ? rawProto[0] : rawProto)?.split(',')[0]?.trim() || 'http';
+          const url = `${proto}://${host}${origUrl}`;
+          const headers = new Headers();
+          for (const [k, v] of Object.entries(req.headers)) {
+            if (typeof v === 'string') headers.set(k, v);
+            else if (Array.isArray(v)) headers.set(k, v.join(', '));
+          }
+          const method = req.method || 'GET';
+          const webReq = new Request(url, {
+            method,
+            headers,
+            ...(method !== 'GET' && method !== 'HEAD' ? { body: bodyBuf } : {}),
+          });
+          const webRes = await handleSessionApiRequest(webReq, {
+            SESSIONS_R2: devR2,
+            SESSIONS_ID_HMAC_SECRET: devSecret,
+            SESSIONS_ADMIN_TOKEN: process.env.SESSIONS_ADMIN_TOKEN,
+          });
+          if (method === 'POST' && webRes.status === 201) {
+            console.log(`[dev-sessions] Stored encrypted snapshot (${devR2.objects.size} in dev memory R2)`);
+          }
+          res.statusCode = webRes.status;
+          webRes.headers.forEach((val, key) => res.setHeader(key, val));
+          res.end(Buffer.from(await webRes.arrayBuffer()));
+        })().catch((err) => {
+          res.statusCode = 500;
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          res.end(JSON.stringify({ ok: false, error: String(err) }));
+        });
+      });
+    },
+  };
+}
+
+const explicitCloudSessionsFlag = process.env.VITE_PUBLIC_CLOUD_SESSIONS?.trim();
+const isCfPagesProdBuild =
+  process.env.CF_PAGES === '1' && process.env.CF_PAGES_BRANCH === 'main';
+
 export default defineConfig({
+  define: {
+    ...(explicitCloudSessionsFlag === '1' || explicitCloudSessionsFlag === '0'
+      ? { 'import.meta.env.VITE_PUBLIC_CLOUD_SESSIONS': JSON.stringify(explicitCloudSessionsFlag) }
+      : isCfPagesProdBuild
+        ? { 'import.meta.env.VITE_PUBLIC_CLOUD_SESSIONS': JSON.stringify('1') }
+        : {}),
+  },
   plugins: [
     devFeedbackApiPlugin(),
+    devSessionApiPlugin(),
     llmsTxtPlugin(),
     sveltekit({
       preprocess: vitePreprocess(),

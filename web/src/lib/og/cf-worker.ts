@@ -1,6 +1,11 @@
 import { decodeOgWorkflowFromQuery } from './og-graph';
 import { fetchEdgeStructurePreview } from './edge-structure';
 import { handleFeedbackRequest, type CfKvNamespace } from './feedback-api';
+import {
+  handleSessionApiRequest,
+  type CfDurableObjectNamespace,
+  type CfR2Bucket,
+} from './session-api';
 import { OG_HEIGHT, OG_WIDTH, renderDefaultOgPng, renderWorkflowOgPng } from './render-og-card';
 import {
   MAX_ERROR_MESSAGE_CHARS,
@@ -24,6 +29,14 @@ export interface CfPagesEnv {
   FEEDBACK_KV?: CfKvNamespace;
   FEEDBACK_ADMIN_TOKEN?: string;
   FEEDBACK_WEBHOOK_URL?: string;
+  SESSIONS_R2?: CfR2Bucket;
+  SESSIONS_DEPLOY_ENV?: string;
+  SESSIONS_ALLOWED_HOSTS?: string;
+  SESSIONS_ID_HMAC_SECRET?: string;
+  SESSIONS_ADMIN_TOKEN?: string;
+  SESSIONS_WRITE_DISABLED?: string;
+  SESSIONS_TURNSTILE_SECRET?: string;
+  SESSIONS_BUDGET_DO?: CfDurableObjectNamespace;
 }
 
 export interface LinkApiResponse {
@@ -584,6 +597,16 @@ export default {
       return handleLinkRequest(request);
     }
 
+    // 1c-2. Encrypted R2 cloud sessions (`/api/sessions`, `/api/sessions/:id`) & reserved `/api/campaigns/*`
+    if (
+      url.pathname === '/api/sessions' ||
+      url.pathname.startsWith('/api/sessions/') ||
+      url.pathname === '/api/campaigns' ||
+      url.pathname.startsWith('/api/campaigns/')
+    ) {
+      return handleSessionApiRequest(request, env);
+    }
+
     // 1d. Unknown /api/* endpoints on public static Cloudflare Pages (e.g. /api/health) -> crisp 404 JSON
     if (url.pathname.startsWith('/api/')) {
       return new Response(
@@ -597,6 +620,28 @@ export default {
           },
         },
       );
+    }
+
+    // 2a. Encrypted cloud session landing page (`/?s=...`) -> static generic card + noindex with ZERO R2 reads
+    if (
+      (url.pathname === '/' || url.pathname === '/index.html') &&
+      url.searchParams.has('s')
+    ) {
+      const assetRes = await env.ASSETS.fetch(new Request(new URL('/', url.origin), request));
+      const contentType = assetRes.headers.get('content-type') ?? '';
+      if (!assetRes.ok || !contentType.includes('text/html')) {
+        return assetRes;
+      }
+      const html = await assetRes.text();
+      const rewritten = /<\/head>/i.test(html)
+        ? html.replace(/<\/head>/i, () => `  <meta name="robots" content="noindex, nofollow" />\n</head>`)
+        : html;
+      const headers = new Headers(assetRes.headers);
+      headers.set('Content-Type', 'text/html; charset=utf-8');
+      headers.set('Cache-Control', 'private, no-store');
+      headers.set('X-Robots-Tag', 'noindex, nofollow');
+      headers.set('Referrer-Policy', 'no-referrer');
+      return new Response(rewritten, { status: assetRes.status, headers });
     }
 
     // 2. Shared workflow landing page (`/?flow=...`, `/?recipe=...`, `/?g=...`, or `/?p=...`) -> inject dynamic OG meta tags
