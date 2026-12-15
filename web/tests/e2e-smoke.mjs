@@ -352,7 +352,9 @@ async function runSuiteForBrowser(browserName, baseUrl) {
       }
     });
     await plannerPage.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 20000 });
-    await plannerPage.waitForSelector('.svelte-flow__node', { timeout: 15000 });
+    // Returning visitors in this shared BrowserContext intentionally land on a blank canvas;
+    // wait for the Planner Bar dock button instead of starter canvas nodes (WebKit clears synchronously).
+    await plannerPage.waitForSelector('.dock-ai-btn', { timeout: 15000 });
     if (await plannerPage.locator('.onb-backdrop .btn-skip').count()) {
       await plannerPage.locator('.onb-backdrop .btn-skip').click();
       await plannerPage.waitForSelector('.onb-backdrop', { state: 'detached', timeout: 5000 });
