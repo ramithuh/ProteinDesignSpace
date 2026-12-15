@@ -20,11 +20,20 @@
     type UploadedCloudSession,
   } from '$lib/engine/r2-session';
 
+  export interface RecipeShareLinkData {
+    url: string;
+    mode: string;
+    strippedPdb: boolean;
+  }
+
   interface Props {
     meta: SessionMetadataEstimate | null;
     cloudEnabled: boolean;
     isRunning: boolean;
     hasComputedResults?: boolean;
+    initialTab?: 'pipeline' | 'results' | 'load';
+    onPrepareRecipeShare?: () => Promise<RecipeShareLinkData>;
+    onOpenRecipeDrawer?: () => void;
     onPrepareGistSnapshot: () => Promise<SerializedGistSession>;
     onPrepareCloudSession: () => Promise<PreparedCloudSession>;
     onLoadCloud: (refOrUrl: string) => Promise<void>;
@@ -39,6 +48,9 @@
     cloudEnabled,
     isRunning,
     hasComputedResults = false,
+    initialTab = undefined,
+    onPrepareRecipeShare = undefined,
+    onOpenRecipeDrawer = undefined,
     onPrepareGistSnapshot,
     onPrepareCloudSession,
     onLoadCloud,
@@ -50,8 +62,15 @@
 
   let popEl = $state<HTMLDivElement | null>(null);
   let nudgeX = $state(0);
-  let activeTab = $state<'save' | 'load'>('save');
+  let activeTab = $state<'pipeline' | 'results' | 'load'>('results');
   let saveMethod = $state<'cloud' | 'gist' | 'download'>('cloud');
+
+  // Pipeline-only stateless URL state
+  let recipeLoading = $state(false);
+  let recipeData = $state<RecipeShareLinkData | null>(null);
+  let recipeError = $state<string | null>(null);
+  let copiedRecipeUrl = $state(false);
+  let copyRecipeError = $state<string | null>(null);
 
   // Local Download / Gist lazy serialization state
   let gistBusy = $state(false);
@@ -134,9 +153,53 @@
     }
   }
 
+  async function ensureRecipeShareLink() {
+    if (recipeData || recipeLoading || !onPrepareRecipeShare) return;
+    recipeLoading = true;
+    recipeError = null;
+    try {
+      recipeData = await onPrepareRecipeShare();
+    } catch (err) {
+      recipeError = err instanceof Error ? err.message : String(err);
+    } finally {
+      recipeLoading = false;
+      void tick().then(updateViewportClamping);
+    }
+  }
+
+  async function copyRecipeShareUrl() {
+    if (!recipeData?.url) return;
+    copyRecipeError = null;
+    try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error('Clipboard API unavailable');
+      }
+      await navigator.clipboard.writeText(recipeData.url);
+      copiedRecipeUrl = true;
+      onNotify?.(
+        recipeData.strippedPdb
+          ? `Copied ${recipeData.url.length}-char pipeline link (${recipeData.mode}; large PDB omitted)`
+          : `Copied ${recipeData.url.length}-char pipeline link (${recipeData.mode})`,
+        'ok',
+      );
+      setTimeout(() => {
+        copiedRecipeUrl = false;
+      }, 2200);
+    } catch {
+      copyRecipeError = 'Clipboard blocked — select and copy the URL above.';
+    }
+  }
+
   onMount(() => {
+    const startTab =
+      initialTab ??
+      (onPrepareRecipeShare ? (hasComputedResults ? 'results' : 'pipeline') : 'results');
+    activeTab = startTab;
     if (!cloudEnabled) {
       saveMethod = 'download';
+    }
+    if (startTab === 'pipeline') {
+      void ensureRecipeShareLink();
     }
     void tick().then(updateViewportClamping);
   });
@@ -356,22 +419,38 @@
   class="hdr-popover gist-pop"
   style:transform={nudgeX !== 0 ? `translateX(${nudgeX}px)` : undefined}
   role="dialog"
-  aria-label="Save or load workflow results"
+  aria-label="Share workflow or save and load results"
 >
   <div class="gp-head">
-    <div class="gp-tabs" role="tablist" aria-label="Save or load results">
+    <div class="gp-tabs" role="tablist" aria-label="Share or load mode">
+      {#if onPrepareRecipeShare}
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'pipeline'}
+          class="gp-tab"
+          class:active={activeTab === 'pipeline'}
+          onclick={() => {
+            activeTab = 'pipeline';
+            void ensureRecipeShareLink();
+            void tick().then(updateViewportClamping);
+          }}
+        >
+          Pipeline
+        </button>
+      {/if}
       <button
         type="button"
         role="tab"
-        aria-selected={activeTab === 'save'}
+        aria-selected={activeTab === 'results'}
         class="gp-tab"
-        class:active={activeTab === 'save'}
+        class:active={activeTab === 'results'}
         onclick={() => {
-          activeTab = 'save';
+          activeTab = 'results';
           void tick().then(updateViewportClamping);
         }}
       >
-        Save Results
+        With Results
       </button>
       <button
         type="button"
@@ -391,14 +470,90 @@
     <button
       type="button"
       class="gp-close"
-      aria-label="Close save/load popover"
+      aria-label="Close share popover"
       onclick={onClose}
     >
       ×
     </button>
   </div>
 
-  {#if activeTab === 'save'}
+  {#if activeTab === 'pipeline'}
+    <div class="gp-pipeline">
+      <div class="gp-pipe-head">
+        <span class="gp-card-title">Stateless pipeline link</span>
+        {#if recipeData?.url}
+          <span class="gp-badge gp-badge-local">{recipeData.url.length} chars · Never expires</span>
+        {:else}
+          <span class="gp-badge gp-badge-local">URL only · Never expires</span>
+        {/if}
+      </div>
+      <p class="gp-note">
+        <strong>Only the workflow pipeline is shared</strong> (blocks, wiring &amp; parameters).
+        Nothing is uploaded — recipients run it locally in their browser.
+      </p>
+      {#if recipeData?.strippedPdb}
+        <p class="gp-warn">
+          Uploaded local PDB coordinates were omitted to keep the URL compact; recipients will need to re-attach that file.
+        </p>
+      {/if}
+      {#if recipeError}
+        <p class="gp-err" role="alert">{recipeError}</p>
+      {:else if recipeData?.url}
+        <div class="gp-url-row">
+          <input
+            type="text"
+            class="gp-input gp-input-ro"
+            readonly
+            value={recipeData.url}
+            aria-label="Shareable workflow pipeline URL"
+            onclick={(e) => e.currentTarget.select()}
+          />
+          <button
+            type="button"
+            class="gp-btn-primary"
+            class:copied={copiedRecipeUrl}
+            onclick={() => void copyRecipeShareUrl()}
+          >
+            {copiedRecipeUrl ? '✓ Copied!' : 'Copy'}
+          </button>
+        </div>
+        {#if copyRecipeError}
+          <p class="gp-warn">{copyRecipeError}</p>
+        {/if}
+      {:else}
+        <p class="gp-hint">Generating compact pipeline link…</p>
+      {/if}
+      {#if hasComputedResults}
+        <div class="gp-pipe-upsell">
+          <span>Want to include computed 3D structures &amp; scores?</span>
+          <button
+            type="button"
+            class="gp-link-btn"
+            onclick={() => {
+              activeTab = 'results';
+              void tick().then(updateViewportClamping);
+            }}
+          >
+            Share with results →
+          </button>
+        </div>
+      {/if}
+      {#if onOpenRecipeDrawer}
+        <div class="gp-pipe-foot">
+          <button
+            type="button"
+            class="gp-link-btn"
+            onclick={() => {
+              onClose();
+              onOpenRecipeDrawer?.();
+            }}
+          >
+            Open &lt;/&gt; YAML / JSON Recipe
+          </button>
+        </div>
+      {/if}
+    </div>
+  {:else if activeTab === 'results'}
     {#if meta}
       <div class="gp-stats">
         {meta.nodeCount} node{meta.nodeCount === 1 ? '' : 's'} ·
@@ -1328,5 +1483,54 @@
 
   .gp-file-hidden {
     display: none;
+  }
+
+  .gp-pipeline {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .gp-pipe-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .gp-pipe-upsell {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 10.5px;
+    color: var(--text-muted);
+    padding-top: 2px;
+  }
+
+  .gp-pipe-foot {
+    display: flex;
+    justify-content: flex-start;
+    padding-top: 4px;
+    border-top: 1px solid var(--border);
+  }
+
+  .gp-link-btn {
+    border: none;
+    background: transparent;
+    color: var(--accent-bright);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 0;
+    cursor: pointer;
+    font-family: inherit;
+    white-space: nowrap;
+  }
+
+  .gp-link-btn:hover {
+    text-decoration: underline;
   }
 </style>

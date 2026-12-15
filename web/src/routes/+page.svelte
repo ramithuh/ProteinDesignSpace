@@ -326,7 +326,6 @@
 
   function handleHeaderComputeClick(target: 'local' | 'remote') {
     moreMenuOpen = false;
-    shareMenuOpen = false;
     gistMenuOpen = false;
     closeFeedbackPopover();
     const current: 'local' | 'remote' = computeBackend.mode === 'local' ? 'local' : 'remote';
@@ -384,8 +383,8 @@
   let sysMenuOpen = $state(false);
   let sysPopAlignLeft = $state(false);
   let moreMenuOpen = $state(false);
-  let shareMenuOpen = $state(false);
   let gistMenuOpen = $state(false);
+  let sharePopoverInitialTab = $state<'pipeline' | 'results' | 'load' | undefined>(undefined);
   let sessionMeta = $state<SessionMetadataEstimate | null>(null);
   const cloudSessionsEnabled =
     import.meta.env.VITE_PUBLIC_CLOUD_SESSIONS === '1' ||
@@ -398,16 +397,8 @@
   let feedbackIncludeWorkflowUrl = $state(false);
   let feedbackIncludeErrorSnippet = $state(true);
   let feedbackSubmittedPendingReset = $state(false);
-  let sharePopoverState = $state<{
-    url: string;
-    mode: string;
-    strippedPdb: boolean;
-    copied: boolean;
-    error: string | null;
-  } | null>(null);
   let sysWrapEl: HTMLDivElement | null = $state(null);
   let moreWrapEl: HTMLDivElement | null = $state(null);
-  let shareWrapEl: HTMLDivElement | null = $state(null);
   let gistWrapEl: HTMLDivElement | null = $state(null);
   let feedbackWrapEl: HTMLDivElement | null = $state(null);
   let brandBtnEl: HTMLButtonElement | null = $state(null);
@@ -937,11 +928,9 @@
     cancelCacheClearConfirm();
     sysMenuOpen = false;
     moreMenuOpen = false;
-    shareMenuOpen = false;
     gistMenuOpen = false;
     sessionMeta = null;
     closeFeedbackPopover();
-    sharePopoverState = null;
     showRecipe = false;
     expandedPane = 'none';
     studioHoveredToken = null;
@@ -985,9 +974,6 @@
     }
     if (moreMenuOpen && !moreWrapEl?.contains(target)) {
       moreMenuOpen = false;
-    }
-    if (shareMenuOpen && !shareWrapEl?.contains(target)) {
-      shareMenuOpen = false;
     }
     if (gistMenuOpen && !gistWrapEl?.contains(target)) {
       gistMenuOpen = false;
@@ -1060,11 +1046,10 @@
         studioActiveBrush = null;
         return;
       }
-      if (sysMenuOpen || moreMenuOpen || shareMenuOpen || gistMenuOpen || feedbackMenuOpen) {
+      if (sysMenuOpen || moreMenuOpen || gistMenuOpen || feedbackMenuOpen) {
         ev.preventDefault();
         sysMenuOpen = false;
         moreMenuOpen = false;
-        shareMenuOpen = false;
         gistMenuOpen = false;
         closeFeedbackPopover();
         cancelCacheClearConfirm();
@@ -1719,7 +1704,6 @@
     if (!preset) return;
     clearStaleUrlHash();
     cancelBrandClearConfirm();
-    sharePopoverState = null;
     appliedDraftNotice = null;
     showExamplesGallery = false;
     activePaperInsight = null;
@@ -1812,7 +1796,6 @@
     if (isRunning) return;
     clearStaleUrlHash();
     appliedDraftNotice = null;
-    sharePopoverState = null;
     graphUndoStack = [];
     graphRedoStack = [];
     lastParamUndo = null;
@@ -2139,7 +2122,6 @@
       pushGraphUndo(prevSnapshot, opts?.prevPresetId ?? selectedPresetId);
     }
     clearStaleUrlHash();
-    sharePopoverState = null;
 
     // Synchronously reconcile benchmark auto-seeding (for unconfigured hasNoTaskParams or previously
     // auto-seeded Genie 3 & RFD4-Proteina blocks) and symmetric teardown on forward graph edits
@@ -2286,7 +2268,6 @@
     const displayOnlyCompare = isCompareDisplayOnlyParamChange(prevNode, params);
     if (paramsChanged) {
       clearStaleUrlHash();
-      sharePopoverState = null;
       const changedKeys = computeChangedParamKeys(prevNode?.params, params);
       if (changedKeys.length > 0) {
         const now = Date.now();
@@ -2331,7 +2312,6 @@
     const prevNode = prevSnapshot.nodes.find((n) => n.id === nodeId);
     if (prevNode?.label === label) return;
     clearStaleUrlHash();
-    sharePopoverState = null;
     const now = Date.now();
     if (lastLabelUndo && lastLabelUndo.nodeId === nodeId && now - lastLabelUndo.at < 800) {
       lastLabelUndo.at = now;
@@ -2403,7 +2383,6 @@
     if (!res) return;
     pushGraphUndo(prevSnapshot);
     clearStaleUrlHash();
-    sharePopoverState = null;
     graph = res.nextGraph;
     scheduler.invalidateEditedGraph(prevSnapshot, res.nextGraph);
     invalidateNodes(getDownstreamNodeIds(res.nextGraph, res.siblingIds));
@@ -2610,7 +2589,6 @@
     const prevSnapshot = $state.snapshot(graph) as WorkflowGraph;
     pushGraphUndo(prevSnapshot);
     clearStaleUrlHash();
-    sharePopoverState = null;
     const rawNextGraph: WorkflowGraph = {
       ...prevSnapshot,
       nodes: prevSnapshot.nodes.map((n) =>
@@ -2888,12 +2866,11 @@
     }
   }
 
-  function openGistPopover() {
+  function openGistPopover(tab?: 'pipeline' | 'results' | 'load') {
     sysMenuOpen = false;
     moreMenuOpen = false;
-    shareMenuOpen = false;
     closeFeedbackPopover();
-    if (gistMenuOpen) {
+    if (gistMenuOpen && tab === undefined) {
       gistMenuOpen = false;
       return;
     }
@@ -2903,7 +2880,19 @@
       Record<string, CanonicalArtifact>
     >;
     sessionMeta = estimateSessionMetadata(plainGraph, plainOutputs);
+    sharePopoverInitialTab = tab;
     gistMenuOpen = true;
+  }
+
+  async function prepareRecipeShareForPopover(): Promise<{
+    url: string;
+    mode: string;
+    strippedPdb: boolean;
+  }> {
+    const plain = $state.snapshot(graph) as WorkflowGraph;
+    const { hash, mode, strippedPdb } = await encodeGraphToHash(plain);
+    const url = buildShareableWorkflowUrl(window.location.origin, window.location.pathname, hash);
+    return { url, mode, strippedPdb };
   }
 
   async function prepareGistSnapshotForPopover(): Promise<SerializedGistSession> {
@@ -2924,67 +2913,8 @@
     return prepareEncryptedCloudSession(plainGraph, plainOutputs);
   }
 
-  async function openSharePopover() {
-    sysMenuOpen = false;
-    moreMenuOpen = false;
-    gistMenuOpen = false;
-    closeFeedbackPopover();
-    if (shareMenuOpen) {
-      shareMenuOpen = false;
-      return;
-    }
-    shareMenuOpen = true;
-    sharePopoverState = null;
-    try {
-      const plain = $state.snapshot(graph) as WorkflowGraph;
-      const { hash, mode, strippedPdb } = await encodeGraphToHash(plain);
-      const url = buildShareableWorkflowUrl(window.location.origin, window.location.pathname, hash);
-      const cleanQuery = `?${hash.replace(/^[#?]/, '')}`;
-      window.history.replaceState(null, '', `${window.location.pathname}${cleanQuery}`);
-      sharePopoverState = { url, mode, strippedPdb, copied: false, error: null };
-    } catch (err) {
-      sharePopoverState = {
-        url: '',
-        mode: '',
-        strippedPdb: false,
-        copied: false,
-        error: err instanceof Error ? err.message : String(err),
-      };
-    }
-  }
-
-  async function copySharePopoverUrl() {
-    if (!sharePopoverState?.url) return;
-    const { url, mode, strippedPdb } = sharePopoverState;
-    try {
-      if (!navigator.clipboard?.writeText) {
-        throw new Error('Clipboard API unavailable');
-      }
-      await navigator.clipboard.writeText(url);
-      sharePopoverState = { ...sharePopoverState, copied: true };
-      showToastMessage(
-        strippedPdb
-          ? `Copied ${url.length}-char link (${mode}; large PDB omitted)`
-          : `Copied ${url.length}-char link (${mode})`,
-      );
-    } catch {
-      sharePopoverState = {
-        ...sharePopoverState,
-        copied: false,
-        error: 'Clipboard access was blocked — copy the link directly from the field below.',
-      };
-      showToastMessage(
-        strippedPdb
-          ? `Clipboard blocked — copy ${mode} link from URL bar (large PDB omitted)`
-          : `Clipboard blocked — copy ${mode} link from URL bar`,
-        4200,
-        'error',
-      );
-    }
-  }
-
-  async function copyQuickShareLink() {
-    await openSharePopover();
+  function copyQuickShareLink() {
+    openGistPopover('pipeline');
   }
 
   const feedbackBlocksSummary = $derived(
@@ -3002,7 +2932,6 @@
   function openFeedbackPopover(opts?: { category?: FeedbackCategory; includeError?: boolean }) {
     sysMenuOpen = false;
     moreMenuOpen = false;
-    shareMenuOpen = false;
     gistMenuOpen = false;
     if (opts?.category) {
       feedbackCategory = opts.category;
@@ -3091,7 +3020,6 @@
       clearStaleUrlHash();
     }
     cancelBrandClearConfirm();
-    sharePopoverState = null;
     appliedDraftNotice = null;
     if (!opts?.keepPaperInsight) {
       activePaperInsight = null;
@@ -4273,7 +4201,6 @@
       onclick={() => {
         sysMenuOpen = false;
         moreMenuOpen = false;
-        shareMenuOpen = false;
         gistMenuOpen = false;
         closeFeedbackPopover();
         showExamplesGallery = true;
@@ -4617,23 +4544,23 @@
       {/if}
     </div>
 
-    <!-- Save / Load Results (Local .json, E2E Encrypted Cloud Link, or GitHub Secret Gist) -->
+    <!-- Unified Share & Save/Load Results Popover -->
     <div class="pop-wrap" bind:this={gistWrapEl}>
       <button
         type="button"
-        class="hdr-save-btn"
+        class="hdr-share-btn"
         class:active={gistMenuOpen}
         aria-expanded={gistMenuOpen}
-        aria-label="Save or load workflow results"
-        title="Save or load workflow results (local download, E2E-encrypted cloud link, or GitHub Secret Gist)"
-        onclick={openGistPopover}
+        aria-label="Share workflow or save and load results"
+        title="Share pipeline URL, save E2E-encrypted cloud results, GitHub Gist, or .json"
+        onclick={() => openGistPopover()}
       >
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z" />
-          <polyline points="17 21 17 13 7 13 7 21" />
-          <polyline points="7 3 7 8 15 8" />
+          <path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8" />
+          <polyline points="16 6 12 2 8 6" />
+          <line x1="12" y1="2" x2="12" y2="15" />
         </svg>
-        <span class="hdr-save-label">Save results</span>
+        <span class="hdr-share-label">Share</span>
       </button>
 
       {#if gistMenuOpen}
@@ -4642,6 +4569,9 @@
           cloudEnabled={cloudSessionsEnabled}
           {isRunning}
           hasComputedResults={Object.keys(outputsByNode).length > 0}
+          initialTab={sharePopoverInitialTab}
+          onPrepareRecipeShare={prepareRecipeShareForPopover}
+          onOpenRecipeDrawer={() => (showRecipe = true)}
           onPrepareGistSnapshot={prepareGistSnapshotForPopover}
           onPrepareCloudSession={prepareCloudSessionForPopover}
           onLoadCloud={(refOrUrl) => applyCloudSessionInput(refOrUrl, false).then(() => undefined)}
@@ -4650,82 +4580,6 @@
           onNotify={(msg, tone) => showToastMessage(msg, 3000, tone ?? 'ok')}
           onClose={() => (gistMenuOpen = false)}
         />
-      {/if}
-    </div>
-
-    <!-- Share Recipe Popover -->
-    <div class="pop-wrap" bind:this={shareWrapEl}>
-      <button
-        type="button"
-        class="hdr-share-btn"
-        class:active={shareMenuOpen}
-        aria-expanded={shareMenuOpen}
-        aria-label="Share workflow recipe link"
-        title="Share workflow pipeline only (outputs stay local in your browser)"
-        onclick={() => void openSharePopover()}
-      >
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8" />
-          <polyline points="16 6 12 2 8 6" />
-          <line x1="12" y1="2" x2="12" y2="15" />
-        </svg>
-        <span class="hdr-share-label">Share recipe</span>
-      </button>
-
-      {#if shareMenuOpen}
-        <div class="hdr-popover share-pop" role="dialog" aria-label="Share workflow link">
-          <div class="share-pop-head">
-            <span class="share-pop-title">Share workflow recipe</span>
-            {#if sharePopoverState?.url}
-              <span class="share-pop-meta">{sharePopoverState.url.length} chars</span>
-            {/if}
-          </div>
-          <p class="share-pop-note">
-            <strong>Only the workflow pipeline is shared</strong> (blocks, wiring &amp; parameters).
-            Nothing is uploaded — recipients run it locally in their browser. To share computed outputs, use <strong>Save results</strong>.
-          </p>
-          {#if sharePopoverState?.strippedPdb}
-            <p class="share-pop-warn">
-              Uploaded local PDB coordinates were omitted to keep the URL compact; recipients will need to re-attach that file.
-            </p>
-          {/if}
-          {#if sharePopoverState?.error}
-            <p class="share-pop-warn">{sharePopoverState.error}</p>
-          {:else if sharePopoverState?.url}
-            <div class="share-pop-url-row">
-              <input
-                type="text"
-                class="share-pop-input"
-                readonly
-                value={sharePopoverState.url}
-                aria-label="Shareable workflow URL"
-                onclick={(e) => e.currentTarget.select()}
-              />
-              <button
-                type="button"
-                class="share-pop-copy"
-                class:copied={sharePopoverState.copied}
-                onclick={() => void copySharePopoverUrl()}
-              >
-                {sharePopoverState.copied ? '✓ Copied' : 'Copy'}
-              </button>
-            </div>
-          {:else}
-            <p class="share-pop-note">Generating compact workflow link…</p>
-          {/if}
-          <div class="share-pop-foot">
-            <button
-              type="button"
-              class="share-pop-link-btn"
-              onclick={() => {
-                shareMenuOpen = false;
-                showRecipe = true;
-              }}
-            >
-              Open &lt;/&gt; YAML / JSON Recipe
-            </button>
-          </div>
-        </div>
       {/if}
     </div>
 
@@ -4783,7 +4637,6 @@
         title="Recipe, Import/Export, Report a bug & Run options"
         onclick={() => {
           sysMenuOpen = false;
-          shareMenuOpen = false;
           gistMenuOpen = false;
           closeFeedbackPopover();
           moreMenuOpen = !moreMenuOpen;
@@ -6240,8 +6093,7 @@
     border-color: var(--accent);
   }
 
-  .hdr-share-btn,
-  .hdr-save-btn {
+  .hdr-share-btn {
     background: var(--bg-surface);
     color: var(--text-secondary);
     border: 1px solid var(--border-strong);
@@ -6257,9 +6109,7 @@
     white-space: nowrap;
   }
   .hdr-share-btn:hover,
-  .hdr-share-btn.active,
-  .hdr-save-btn:hover,
-  .hdr-save-btn.active {
+  .hdr-share-btn.active {
     background: var(--bg-surface-hover);
     color: var(--text-primary);
     border-color: var(--accent);
@@ -6328,12 +6178,10 @@
     }
   }
   @media (max-width: 1080px) {
-    .hdr-share-label,
-    .hdr-save-label {
+    .hdr-share-label {
       display: none;
     }
-    .hdr-share-btn,
-    .hdr-save-btn {
+    .hdr-share-btn {
       padding: 0;
       width: 30px;
       justify-content: center;
@@ -6352,100 +6200,6 @@
     }
   }
 
-  .share-pop {
-    width: 310px;
-    padding: 12px;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-  .share-pop-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-  }
-  .share-pop-title {
-    font-size: 12.5px;
-    font-weight: 700;
-    color: var(--text-primary);
-  }
-  .share-pop-meta {
-    font-size: 10.5px;
-    color: var(--text-muted);
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  }
-  .share-pop-note {
-    margin: 0;
-    font-size: 11.5px;
-    line-height: 1.45;
-    color: var(--text-secondary);
-    background: var(--bg-muted, rgba(148, 163, 184, 0.08));
-    border: 1px solid var(--border-subtle, var(--border-strong));
-    border-radius: 6px;
-    padding: 7px 9px;
-  }
-  .share-pop-warn {
-    margin: 0;
-    font-size: 11px;
-    line-height: 1.4;
-    color: #d97706;
-  }
-  .share-pop-url-row {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-  }
-  .share-pop-input {
-    flex: 1;
-    min-width: 0;
-    height: 28px;
-    padding: 0 8px;
-    font-size: 11px;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    color: var(--text-primary);
-    background: var(--bg-canvas, var(--bg-surface));
-    border: 1px solid var(--border-strong);
-    border-radius: 6px;
-    outline: none;
-  }
-  .share-pop-input:focus {
-    border-color: var(--accent);
-  }
-  .share-pop-copy {
-    height: 28px;
-    padding: 0 10px;
-    border-radius: 6px;
-    border: 1px solid var(--accent);
-    background: var(--accent);
-    color: #ffffff;
-    font-size: 11.5px;
-    font-weight: 600;
-    cursor: pointer;
-    white-space: nowrap;
-  }
-  .share-pop-copy.copied {
-    background: #10b981;
-    border-color: #10b981;
-  }
-  .share-pop-foot {
-    display: flex;
-    justify-content: flex-end;
-    padding-top: 2px;
-  }
-  .share-pop-link-btn {
-    background: none;
-    border: none;
-    padding: 0;
-    font-size: 11px;
-    font-weight: 500;
-    color: var(--text-muted);
-    cursor: pointer;
-  }
-  .share-pop-link-btn:hover {
-    color: var(--accent);
-    text-decoration: underline;
-  }
   .menu-link {
     text-decoration: none;
     box-sizing: border-box;
