@@ -51,7 +51,7 @@
   let popEl = $state<HTMLDivElement | null>(null);
   let nudgeX = $state(0);
   let activeTab = $state<'save' | 'load'>('save');
-  let saveMethod = $state<'download' | 'cloud' | 'gist'>('download');
+  let saveMethod = $state<'cloud' | 'gist' | 'download'>('cloud');
 
   // Local Download / Gist lazy serialization state
   let gistBusy = $state(false);
@@ -135,6 +135,9 @@
   }
 
   onMount(() => {
+    if (!cloudEnabled) {
+      saveMethod = 'download';
+    }
     void tick().then(updateViewportClamping);
   });
 
@@ -409,45 +412,7 @@
     {/if}
 
     <div class="gp-cards" role="radiogroup" aria-label="Save destination">
-      <!-- Card 1: Local Download (Default, zero network) -->
-      <div class="gp-card" class:selected={saveMethod === 'download'}>
-        <button
-          type="button"
-          role="radio"
-          aria-checked={saveMethod === 'download'}
-          class="gp-card-head"
-          onclick={() => {
-            saveMethod = 'download';
-            void tick().then(updateViewportClamping);
-          }}
-        >
-          <span class="gp-radio-dot" class:checked={saveMethod === 'download'}></span>
-          <span class="gp-card-title">Download <code>.json</code></span>
-          <span class="gp-badge gp-badge-local">Local · Permanent</span>
-        </button>
-        {#if saveMethod === 'download'}
-          <div class="gp-card-body">
-            <p class="gp-hint">
-              Saves blocks, parameters, and computed outputs directly to disk. Zero network upload.
-            </p>
-            <div class="gp-btn-row">
-              <button
-                type="button"
-                class="gp-btn-primary gp-btn-full"
-                disabled={gistBusy}
-                onclick={() => void downloadSessionJson()}
-              >
-                {gistBusy ? 'Preparing snapshot…' : 'Download denovo-session.json'}
-              </button>
-            </div>
-            {#if gistError}
-              <p class="gp-err" role="alert">{gistError}</p>
-            {/if}
-          </div>
-        {/if}
-      </div>
-
-      <!-- Card 2: Quick Cloud Link (Always E2E Encrypted on Cloudflare R2) -->
+      <!-- Card 1: Quick Cloud Link (Default on denovo.run, Always E2E Encrypted on Cloudflare R2) -->
       <div class="gp-card" class:selected={saveMethod === 'cloud'}>
         <button
           type="button"
@@ -471,7 +436,7 @@
 
             {#if !cloudEnabled}
               <p class="gp-hint">
-                Quick Cloud Links are enabled on <strong>denovo.run</strong>. On local/self-hosted builds, use <strong>Download .json</strong> or <strong>GitHub Secret Gist</strong>.
+                Quick Cloud Links are enabled on <strong>denovo.run</strong>. On local/self-hosted builds, use <strong>GitHub Secret Gist</strong> or <strong>Download .json</strong>.
               </p>
             {:else if uploadedCloud}
               <div class="gp-cloud-done">
@@ -615,7 +580,7 @@
         {/if}
       </div>
 
-      <!-- Card 3: GitHub Secret Gist (Permanent, user's own account) -->
+      <!-- Card 2: GitHub Secret Gist (Permanent, user's own account) -->
       <div class="gp-card" class:selected={saveMethod === 'gist'}>
         <button
           type="button"
@@ -733,6 +698,44 @@
                 <p class="gp-warn">Enter a valid GitHub Gist URL or Gist ID (20+ hex chars).</p>
               {/if}
             </div>
+          </div>
+        {/if}
+      </div>
+
+      <!-- Card 3: Local Download (Zero network, permanent local file) -->
+      <div class="gp-card" class:selected={saveMethod === 'download'}>
+        <button
+          type="button"
+          role="radio"
+          aria-checked={saveMethod === 'download'}
+          class="gp-card-head"
+          onclick={() => {
+            saveMethod = 'download';
+            void tick().then(updateViewportClamping);
+          }}
+        >
+          <span class="gp-radio-dot" class:checked={saveMethod === 'download'}></span>
+          <span class="gp-card-title">Download <code>.json</code></span>
+          <span class="gp-badge gp-badge-local">Local · Permanent</span>
+        </button>
+        {#if saveMethod === 'download'}
+          <div class="gp-card-body">
+            <p class="gp-hint">
+              Saves blocks, parameters, and computed outputs directly to disk. Zero network upload.
+            </p>
+            <div class="gp-btn-row">
+              <button
+                type="button"
+                class="gp-btn-primary gp-btn-full"
+                disabled={gistBusy}
+                onclick={() => void downloadSessionJson()}
+              >
+                {gistBusy ? 'Preparing snapshot…' : 'Download denovo-session.json'}
+              </button>
+            </div>
+            {#if gistError}
+              <p class="gp-err" role="alert">{gistError}</p>
+            {/if}
           </div>
         {/if}
       </div>
