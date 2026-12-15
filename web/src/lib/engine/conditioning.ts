@@ -79,6 +79,31 @@ export interface SelectedMotifSourceResidue {
   projectedChainId: string;
 }
 
+export type ResolvedSourceResidue = SelectedMotifSourceResidue;
+
+export interface ConditioningDiagnostic {
+  severity: 'error' | 'warning';
+  code: string;
+  token?: string;
+  chain?: string;
+  message: string;
+}
+
+export interface ConditioningChainOffsetInfo {
+  firstAuthSeqId: number;
+  length: number;
+  hasInsertionCodes: boolean;
+  hasNegativeAuthSeqId: boolean;
+}
+
+export interface ConditioningVerificationResult {
+  ok: boolean;
+  diagnostics: ConditioningDiagnostic[];
+  resolvedResidues: ResolvedSourceResidue[];
+  coordinateBasis: 'auth' | 'label' | 'flat-0based';
+  chainOffsets: Record<string, ConditioningChainOffsetInfo>;
+}
+
 const GENIE3_RESTYPE_1 = 'ARNDCQEGHILKMFPSTWYV';
 const WATER_COMP_IDS = new Set(['HOH', 'DOD', 'WAT', 'H2O']);
 const DNA_COMP_IDS = new Set(['DA', 'DC', 'DG', 'DT', 'DI', 'DU', 'T', 'THY']);
@@ -211,6 +236,10 @@ function tokenizeCifRow(line: string): string[] {
     }
   }
   return out;
+}
+
+function formatRfd4ContigChainPrefix(chain: string): string {
+  return chain.length > 1 || /[^A-Za-z_]/.test(chain) ? `${chain}:` : chain;
 }
 
 function nextUnusedChainId(used: Set<string>): string {
@@ -670,14 +699,16 @@ export function extractRfd4TemplateContext(rawStructureText: string): Rfd4Templa
         // Preserve absent insertion code token verbatim so it never silently aliases an unrelated label_seq_id
         const startTok = `${r.start}${r.startInsCode ?? ''}`;
         const endTok = `${r.end}${r.endInsCode ?? ''}`;
-        out.push(startTok === endTok ? `${r.chain}${startTok}` : `${r.chain}${startTok}-${endTok}`);
+        const chPrefix = formatRfd4ContigChainPrefix(r.chain);
+        out.push(startTok === endTok ? `${chPrefix}${startTok}` : `${chPrefix}${startTok}-${endTok}`);
         continue;
       }
       const mapped = remapPolymerRange(r.chain, r.start, r.end, r.startInsCode, r.endInsCode);
+      const mappedPrefix = formatRfd4ContigChainPrefix(mapped.labelChain);
       out.push(
         mapped.start === mapped.end
-          ? `${mapped.labelChain}${mapped.start}`
-          : `${mapped.labelChain}${mapped.start}-${mapped.end}`,
+          ? `${mappedPrefix}${mapped.start}`
+          : `${mappedPrefix}${mapped.start}-${mapped.end}`,
       );
     }
     return out;
@@ -725,13 +756,14 @@ export function extractRfd4TemplateContext(rawStructureText: string): Rfd4Templa
         if (picked.length > 0) {
           for (let i = 0; i < picked.length; i++) {
             if (i > 0) out.push('/0');
-            out.push(`${picked[i].labelChain}${picked[i].resId}`);
+            out.push(`${formatRfd4ContigChainPrefix(picked[i].labelChain)}${picked[i].resId}`);
           }
           continue;
         }
       }
-      // Preserved residue/range token like "A17-132", "A102", "A10A", "AA1-5", "AA:1-5", "AA:10D"
-      const parsedTokens = /^[A-Za-z]/.test(tok) || tok.includes(':') ? parseResidueRangeTokens(tok) : [];
+      // Preserved residue/range token like "A17-132", "A102", "A10A", "AA1-5", "AA:1-5", "1A:10-20", "AA:10D"
+      const parsedTokens =
+        tok.includes(':') || /^[A-Za-z_]/.test(tok) ? parseResidueRangeTokens(tok) : [];
       if (parsedTokens.length === 1) {
         const pt = parsedTokens[0];
         const ch = pt.chain;
@@ -747,7 +779,8 @@ export function extractRfd4TemplateContext(rawStructureText: string): Rfd4Templa
         const hasLabelHit = !hasExplicitIns && labelPoly?.residues.some((r) => r.labelSeqId >= start && r.labelSeqId <= end);
         if (hasAuthHit || hasLabelHit) {
           const m = remapPolymerRange(ch, start, end, pt.startInsCode, pt.endInsCode);
-          out.push(m.start === m.end ? `${m.labelChain}${m.start}` : `${m.labelChain}${m.start}-${m.end}`);
+          const mPrefix = formatRfd4ContigChainPrefix(m.labelChain);
+          out.push(m.start === m.end ? `${mPrefix}${m.start}` : `${mPrefix}${m.start}-${m.end}`);
           continue;
         }
         if (hasExplicitIns) {
@@ -766,14 +799,14 @@ export function extractRfd4TemplateContext(rawStructureText: string): Rfd4Templa
             l.resId <= end,
         );
         if (ligHit) {
-          out.push(`${ligHit.labelChain}${ligHit.resId}`);
+          out.push(`${formatRfd4ContigChainPrefix(ligHit.labelChain)}${ligHit.resId}`);
           continue;
         }
         const bareTokenLigs = ligands.filter((l) => l.compId === tok.toUpperCase());
         if (bareTokenLigs.length > 0) {
           for (let i = 0; i < bareTokenLigs.length; i++) {
             if (i > 0) out.push('/0');
-            out.push(`${bareTokenLigs[i].labelChain}${bareTokenLigs[i].resId}`);
+            out.push(`${formatRfd4ContigChainPrefix(bareTokenLigs[i].labelChain)}${bareTokenLigs[i].resId}`);
           }
           continue;
         }
@@ -959,7 +992,7 @@ export function extractRfd4TemplateContext(rawStructureText: string): Rfd4Templa
     if (!target) target = proteinChains[0];
     if (!target) return null;
     const clamped = Math.max(30, Math.min(256, Math.round(binderLength || 70)));
-    return `${target.labelChain}${target.minLabelSeq}-${target.maxLabelSeq},/0,${clamped}-${clamped}`;
+    return `${formatRfd4ContigChainPrefix(target.labelChain)}${target.minLabelSeq}-${target.maxLabelSeq},/0,${clamped}-${clamped}`;
   };
 
   return {
@@ -990,20 +1023,23 @@ function contigHasPreservedResidues(contig: string): boolean {
   return contig
     .split(',')
     .map((s) => s.trim())
-    .some(
-      (tok) =>
-        /^[A-Za-z]+-?\d+[A-Za-z]?(?:--?\d+[A-Za-z]?)?$/.test(tok) ||
-        (/^[A-Za-z0-9_]+:-?\d+[A-Za-z]?(?:--?\d+[A-Za-z]?)?$/.test(tok) &&
-          !/^[A-Za-z0-9_]+:\d+-\d+[PRDN]$/i.test(tok)),
-    );
+    .some((tok) => {
+      if (!tok || tok === '/0' || /^\d+(?:-\d+)?[PRDN]?$/i.test(tok)) return false;
+      if (/^[A-Za-z0-9_]+:\d+-\d+[PRDN]$/i.test(tok)) return false;
+      if (!/^[A-Za-z]/.test(tok) && !tok.includes(':')) return false;
+      return parseResidueRangeTokens(tok).length > 0;
+    });
 }
 
 function preservedChainsInContig(contig: string): Set<string> {
   const chains = new Set<string>();
   for (const raw of contig.split(',')) {
     const t = raw.trim();
-    const m = /^([A-Za-z]+)-?\d+[A-Za-z]?(?:--?\d+[A-Za-z]?)?$/.exec(t);
-    if (m) chains.add(m[1].toUpperCase());
+    if (!t || (!/^[A-Za-z]/.test(t) && !t.includes(':'))) continue;
+    if (/^[A-Za-z0-9_]+:\d+-\d+[PRDN]$/i.test(t)) continue;
+    for (const r of parseResidueRangeTokens(t)) {
+      chains.add(r.chain.toUpperCase());
+    }
   }
   return chains;
 }
@@ -1014,6 +1050,19 @@ function formatResidueRangeNumSpec(r: ResidueRangeToken): string {
   return startTok === endTok ? startTok : `${startTok}-${endTok}`;
 }
 
+export function compareSeqIns(
+  seqA: number,
+  insA: string | undefined,
+  seqB: number,
+  insB: string | undefined,
+): number {
+  if (seqA !== seqB) return seqA < seqB ? -1 : 1;
+  const a = (insA ?? '').trim().toUpperCase();
+  const b = (insB ?? '').trim().toUpperCase();
+  if (a === b) return 0;
+  return a < b ? -1 : 1;
+}
+
 function matchesResNumInsBounds(
   resNum: number,
   insCode: string,
@@ -1022,17 +1071,10 @@ function matchesResNumInsBounds(
   startInsCode?: string,
   endInsCode?: string,
 ): boolean {
-  if (start === end && !startInsCode && !endInsCode) {
-    return resNum === start && insCode === '';
-  }
-  if (start === end && startInsCode && endInsCode && startInsCode === endInsCode) {
-    return resNum === start && insCode === startInsCode;
-  }
-  const aboveLo =
-    resNum > start || (resNum === start && (startInsCode ? insCode >= startInsCode : true));
-  const belowHi =
-    resNum < end || (resNum === end && (endInsCode ? insCode <= endInsCode : true));
-  return aboveLo && belowHi;
+  return (
+    compareSeqIns(resNum, insCode, start, startInsCode ?? '') >= 0 &&
+    compareSeqIns(resNum, insCode, end, endInsCode ?? '') <= 0
+  );
 }
 
 function chainMatchesExactOrFallback(
@@ -1045,31 +1087,66 @@ function chainMatchesExactOrFallback(
   return candidateChain.toUpperCase() === requestedChain.toUpperCase();
 }
 
-/**
- * Parse comma/whitespace-separated tokens like `"A54, A56, A16-35"`, `"A10A, A10B"`,
- * `"AA1, AB1"`, or `"AA:1-5"` into structured residue range tokens preserving multi-char
- * chain IDs, exact chain case, and insertion codes.
- */
-export function parseResidueRangeTokens(raw: string): ResidueRangeToken[] {
-  const out: ResidueRangeToken[] = [];
+const RESIDUE_RANGE_TOKEN_RE =
+  /^(?:([A-Za-z0-9_]+):|([A-Za-z_]+))?(-?\d+)([A-Za-z])?(?:-(?:([A-Za-z0-9_]+):|([A-Za-z_]+))?(-?\d+)([A-Za-z])?)?$/;
+
+export function parseResidueRangeTokensDetailed(raw: string): {
+  ranges: ResidueRangeToken[];
+  diagnostics: ConditioningDiagnostic[];
+} {
+  const ranges: ResidueRangeToken[] = [];
+  const diagnostics: ConditioningDiagnostic[] = [];
   for (const tok of raw.split(/[,\s]+/).filter(Boolean)) {
     const trimmed = tok.trim();
-    const colonMatch =
-      /^([A-Za-z0-9_]+):(-?\d+)([A-Za-z])?(?:-(-?\d+)([A-Za-z])?)?$/.exec(trimmed);
-    const bareMatch = !colonMatch
-      ? /^([A-Za-z]+)?(-?\d+)([A-Za-z])?(?:-(-?\d+)([A-Za-z])?)?$/.exec(trimmed)
-      : null;
-    const m = colonMatch ?? bareMatch;
-    if (!m) continue;
-    const chain = m[1] || 'A';
-    const start = parseInt(m[2], 10);
-    const startInsCode = m[3] || undefined;
-    const hasEnd = m[4] !== undefined;
-    const end = hasEnd ? parseInt(m[4], 10) : start;
-    const endInsCode = hasEnd ? m[5] || undefined : startInsCode;
-    if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) continue;
-    if (end === start && startInsCode && endInsCode && endInsCode < startInsCode) continue;
-    out.push({
+    const m = RESIDUE_RANGE_TOKEN_RE.exec(trimmed);
+    if (!m) {
+      diagnostics.push({
+        severity: 'error',
+        code: 'conditioning-invalid-selector-syntax',
+        token: trimmed,
+        message: `Invalid residue range selector "${trimmed}". Expected e.g. "A10", "A10-20", "A10-A20", "1A:10-20", "H100A", or "A-5--1".`,
+      });
+      continue;
+    }
+    const startChain = m[1] ?? m[2];
+    const endChain = m[5] ?? m[6];
+    if (startChain && endChain && startChain !== endChain) {
+      diagnostics.push({
+        severity: 'error',
+        code: 'conditioning-mismatched-range-chain',
+        token: trimmed,
+        chain: startChain,
+        message: `Invalid residue range "${trimmed}": range start chain "${startChain}" does not match end chain "${endChain}".`,
+      });
+      continue;
+    }
+    const chain = startChain ?? endChain ?? 'A';
+    const start = parseInt(m[3], 10);
+    const startInsCode = m[4] ? m[4].toUpperCase() : undefined;
+    const hasEnd = m[7] !== undefined;
+    const end = hasEnd ? parseInt(m[7], 10) : start;
+    const endInsCode = hasEnd ? (m[8] ? m[8].toUpperCase() : undefined) : startInsCode;
+    if (!Number.isFinite(start) || !Number.isFinite(end)) {
+      diagnostics.push({
+        severity: 'error',
+        code: 'conditioning-invalid-selector-syntax',
+        token: trimmed,
+        chain,
+        message: `Invalid residue range "${trimmed}": non-numeric residue index.`,
+      });
+      continue;
+    }
+    if (compareSeqIns(end, endInsCode ?? '', start, startInsCode ?? '') < 0) {
+      diagnostics.push({
+        severity: 'error',
+        code: 'conditioning-inverted-range',
+        token: trimmed,
+        chain,
+        message: `Invalid residue range "${trimmed}": range end precedes start.`,
+      });
+      continue;
+    }
+    ranges.push({
       chain,
       start,
       end,
@@ -1077,7 +1154,16 @@ export function parseResidueRangeTokens(raw: string): ResidueRangeToken[] {
       ...(endInsCode ? { endInsCode } : {}),
     });
   }
-  return out;
+  return { ranges, diagnostics };
+}
+
+/**
+ * Parse comma/whitespace-separated tokens like `"A54, A56, A16-35"`, `"A10-A20"`,
+ * `"A10A, A10B"`, `"AA1, AB1"`, or `"1A:1-5"` into structured residue range tokens preserving
+ * multi-char chain IDs, exact chain case, and insertion codes.
+ */
+export function parseResidueRangeTokens(raw: string): ResidueRangeToken[] {
+  return parseResidueRangeTokensDetailed(raw).ranges;
 }
 
 /**
@@ -1326,7 +1412,9 @@ export function compileConditionToRfd4(
   if (!opts?.omitContig && effectiveMotifSpans.length > 0 && !contigHasPreservedResidues(contig)) {
     const parsedSpans = parseResidueRangeTokens(effectiveMotifSpans.join(', '));
     if (parsedSpans.length > 0) {
-      const spanTokens = parsedSpans.map((r) => `${r.chain}${formatResidueRangeNumSpec(r)}`);
+      const spanTokens = parsedSpans.map(
+        (r) => `${formatRfd4ContigChainPrefix(r.chain)}${formatResidueRangeNumSpec(r)}`,
+      );
       const uniqueMotifChains = new Set(parsedSpans.map((r) => r.chain));
       if (intent.unindexedMotif) {
         if (uniqueMotifChains.size === 1) {
@@ -1415,7 +1503,7 @@ export function compileConditionToRfd4(
       }
       if (!existingChains.has(upperLabelChain)) {
         if (!opts?.omitContig) {
-          contig = `${contig},/0,${lig.labelChain}${lig.resId}`;
+          contig = `${contig},/0,${formatRfd4ContigChainPrefix(lig.labelChain)}${lig.resId}`;
         }
         existingChains.add(upperLabelChain);
       }
@@ -1424,7 +1512,7 @@ export function compileConditionToRfd4(
     for (const na of templateContext.nucleicChains) {
       if (!existingChains.has(na.labelChain.toUpperCase())) {
         if (!opts?.omitContig) {
-          contig = `${contig},/0,${na.labelChain}${na.minLabelSeq}-${na.maxLabelSeq}`;
+          contig = `${contig},/0,${formatRfd4ContigChainPrefix(na.labelChain)}${na.minLabelSeq}-${na.maxLabelSeq}`;
         }
         existingChains.add(na.labelChain.toUpperCase());
       }
@@ -1481,21 +1569,57 @@ export function compileConditionToRfd4(
         const eTok = `${end}${endIns ?? ''}`;
         return sTok === eTok ? sTok : `[${sTok}-${eTok}]`;
       };
-      const emitTipAtomSelectors = (chain: string, start: number, end: number): string[] => {
-        if (!templateContext) {
-          return [`sel('${chain}/*/${formatResSpec(start, end)}/*')`];
-        }
-        const out: string[] = [];
-        for (let resId = start; resId <= end; resId++) {
-          const entry = templateContext.byLabelRes.get(`${chain}:${resId}`);
-          const tipAtoms = entry ? TIP_ATOMS_BY_RESNAME[entry.compId.toUpperCase()] : undefined;
-          if (tipAtoms && tipAtoms.length > 0) {
-            out.push(`sel('${chain}/*/${resId}/[${tipAtoms.join(',')}]')`);
-          } else {
-            out.push(`sel('${chain}/*/${resId}/*')`);
+      const resolveMatchedResiduesForSpan = (
+        chain: string,
+        start: number,
+        end: number,
+        startIns?: string,
+        endIns?: string,
+      ): Rfd4PolymerResidueEntry[] => {
+        if (!templateContext) return [];
+        const hasExplicitIns = Boolean(startIns || endIns);
+        if (!hasExplicitIns) {
+          const labelInfo =
+            templateContext.polymerByLabelChain.get(chain) ??
+            templateContext.polymerByLabelChain.get(chain.toUpperCase());
+          if (labelInfo) {
+            const labelHits = labelInfo.residues.filter(
+              (e) => e.labelSeqId >= start && e.labelSeqId <= end,
+            );
+            if (labelHits.length > 0) return labelHits;
           }
         }
-        return out;
+        const authInfo =
+          templateContext.polymerByAuthChain.get(chain) ??
+          templateContext.polymerByAuthChain.get(chain.toUpperCase());
+        if (authInfo) {
+          return authInfo.residues.filter((e) =>
+            matchesResNumInsBounds(e.authSeqId, e.insCode, start, end, startIns, endIns),
+          );
+        }
+        return [];
+      };
+      const emitTipAtomSelectors = (
+        chain: string,
+        start: number,
+        end: number,
+        startIns?: string,
+        endIns?: string,
+      ): string[] => {
+        if (!templateContext) {
+          return [`sel('${chain}/*/${formatResSpec(start, end, startIns, endIns)}/*')`];
+        }
+        const hits = resolveMatchedResiduesForSpan(chain, start, end, startIns, endIns);
+        if (hits.length === 0) {
+          return [`sel('${chain}/*/${formatResSpec(start, end, startIns, endIns)}/*')`];
+        }
+        return hits.map((entry) => {
+          const tipAtoms = TIP_ATOMS_BY_RESNAME[entry.compId.toUpperCase()];
+          if (tipAtoms && tipAtoms.length > 0) {
+            return `sel('${entry.labelChain}/*/${entry.labelSeqId}/[${tipAtoms.join(',')}]')`;
+          }
+          return `sel('${entry.labelChain}/*/${entry.labelSeqId}/*')`;
+        });
       };
 
       let crdGrpSel = resSel;
@@ -1506,7 +1630,7 @@ export function compileConditionToRfd4(
       } else if (parsedAtoms.shorthand === 'TIP') {
         const tipExprs: string[] = [];
         for (const r of parsedMotifSpans) {
-          tipExprs.push(...emitTipAtomSelectors(r.chain, r.start, r.end));
+          tipExprs.push(...emitTipAtomSelectors(r.chain, r.start, r.end, r.startInsCode, r.endInsCode));
         }
         if (tipExprs.length > 0) crdGrpSel = tipExprs.join(' | ');
       } else if (parsedAtoms.entries.length > 0) {
@@ -1517,8 +1641,23 @@ export function compileConditionToRfd4(
           const mapped = templateContext
             ? templateContext.remapPolymerRange(r.chain, r.start, r.end, r.startInsCode, r.endInsCode)
             : { labelChain: r.chain, start: r.start, end: r.end };
-          for (let k = mapped.start; k <= mapped.end; k++) {
-            coveredKeys.add(`${mapped.labelChain}:${k}`);
+          if (templateContext) {
+            const matched = resolveMatchedResiduesForSpan(
+              mapped.labelChain,
+              mapped.start,
+              mapped.end,
+            );
+            if (matched.length > 0) {
+              for (const m of matched) coveredKeys.add(`${m.labelChain}:${m.labelSeqId}`);
+            } else {
+              for (let k = mapped.start; k <= mapped.end; k++) {
+                coveredKeys.add(`${mapped.labelChain}:${k}`);
+              }
+            }
+          } else {
+            for (let k = mapped.start; k <= mapped.end; k++) {
+              coveredKeys.add(`${mapped.labelChain}:${k}`);
+            }
           }
           if (entry.atoms === 'TIP') {
             atomExprs.push(...emitTipAtomSelectors(mapped.labelChain, mapped.start, mapped.end));
@@ -1537,13 +1676,28 @@ export function compileConditionToRfd4(
         }
         // Preserve full-residue coverage for any motifSpan residues not explicitly subsetted in motifAtoms
         for (const r of parsedMotifSpans) {
-          const uncovered: number[] = [];
-          for (let k = r.start; k <= r.end; k++) {
-            if (!coveredKeys.has(`${r.chain}:${k}`)) uncovered.push(k);
-          }
-          if (uncovered.length > 0) {
-            const resPart = uncovered.length === 1 ? `${uncovered[0]}` : `[${uncovered.join(',')}]`;
-            atomExprs.push(`sel('${r.chain}/*/${resPart}/*')`);
+          const matchedSpan = templateContext
+            ? resolveMatchedResiduesForSpan(r.chain, r.start, r.end, r.startInsCode, r.endInsCode)
+            : [];
+          if (matchedSpan.length > 0) {
+            const uncoveredIds = matchedSpan
+              .filter((e) => !coveredKeys.has(`${e.labelChain}:${e.labelSeqId}`))
+              .map((e) => e.labelSeqId);
+            if (uncoveredIds.length > 0) {
+              const chainOut = matchedSpan[0].labelChain;
+              const resPart =
+                uncoveredIds.length === 1 ? `${uncoveredIds[0]}` : `[${uncoveredIds.join(',')}]`;
+              atomExprs.push(`sel('${chainOut}/*/${resPart}/*')`);
+            }
+          } else {
+            const uncovered: number[] = [];
+            for (let k = r.start; k <= r.end; k++) {
+              if (!coveredKeys.has(`${r.chain}:${k}`)) uncovered.push(k);
+            }
+            if (uncovered.length > 0) {
+              const resPart = uncovered.length === 1 ? `${uncovered[0]}` : `[${uncovered.join(',')}]`;
+              atomExprs.push(`sel('${r.chain}/*/${resPart}/*')`);
+            }
           }
         }
         if (atomExprs.length > 0) crdGrpSel = atomExprs.join(' | ');
@@ -1709,17 +1863,41 @@ export function compileConditionToRfd4(
         }
         const ranges = parseResidueRangeTokens(tok);
         for (const r of ranges) {
-          if (r.startInsCode || r.endInsCode) continue;
-          const hits = allPolyRes.filter(
-            (e) =>
-              chainMatchesExactOrFallback(e.labelChain, r.chain, exactLabelChains) &&
-              e.labelSeqId >= r.start &&
-              e.labelSeqId <= r.end,
-          );
+          const hasExplicitIns = Boolean(r.startInsCode || r.endInsCode);
+          const preferAuth =
+            hasExplicitIns || (Boolean(opts?.omitContig) && !opts?.contigAlreadyLabelSpace);
+          const matchAuthHits = () =>
+            allPolyRes.filter(
+              (e) =>
+                chainMatchesExactOrFallback(e.authChain, r.chain, exactAuthChains) &&
+                matchesResNumInsBounds(
+                  e.authSeqId,
+                  e.insCode,
+                  r.start,
+                  r.end,
+                  r.startInsCode,
+                  r.endInsCode,
+                ),
+            );
+          const matchLabelHits = () =>
+            allPolyRes.filter(
+              (e) =>
+                chainMatchesExactOrFallback(e.labelChain, r.chain, exactLabelChains) &&
+                e.labelSeqId >= r.start &&
+                e.labelSeqId <= r.end,
+            );
+          const hits = preferAuth
+            ? (() => {
+                const authHits = matchAuthHits();
+                return authHits.length > 0 || hasExplicitIns ? authHits : matchLabelHits();
+              })()
+            : matchLabelHits();
           for (const entry of hits) {
             const labelKey = `${entry.labelChain}:${entry.labelSeqId}`;
             if (!filterToMotif || motifLabelKeys.has(labelKey)) {
-              resolved.push(makeEntry(entry, cursor));
+              const outIdx =
+                opts?.omitContig && entry.templateIndex >= 0 ? entry.templateIndex : cursor;
+              resolved.push(makeEntry(entry, outIdx));
             }
             cursor++;
           }
@@ -1734,7 +1912,9 @@ export function compileConditionToRfd4(
               chainMatchesExactOrFallback(entry.authChain, r.chain, exactAuthChains) &&
               matchesResNumInsBounds(entry.authSeqId, entry.insCode, r.start, r.end, r.startInsCode, r.endInsCode)
             ) {
-              resolved.push(makeEntry(entry, resolved.length));
+              const outIdx =
+                opts?.omitContig && entry.templateIndex >= 0 ? entry.templateIndex : resolved.length;
+              resolved.push(makeEntry(entry, outIdx));
             }
           }
         }
@@ -1997,7 +2177,13 @@ export function validateRfd4TemplateSelectors(
     if (!raw) return;
     const joined = Array.isArray(raw) ? raw.join(', ') : String(raw);
     if (!joined.trim()) return;
-    for (const r of parseResidueRangeTokens(joined)) {
+    const detailed = parseResidueRangeTokensDetailed(joined);
+    for (const diag of detailed.diagnostics) {
+      if (diag.token) {
+        recordUnmatched(diag.token, diag.chain ?? 'A', diag.token.includes('-'));
+      }
+    }
+    for (const r of detailed.ranges) {
       if (!matchesRange(r, false)) {
         const isRange = r.start !== r.end || r.startInsCode !== r.endInsCode;
         recordUnmatched(formatRangeTokenDisplay(r), r.chain, isRange);
@@ -2310,6 +2496,335 @@ export function validateRfd4InputsAgainstTemplate(
     hotspots: inlineHotspots || null,
     templateLabel,
   });
+}
+
+export interface ConditioningVerificationInput {
+  contig?: string | null;
+  motifSpan?: string | readonly string[] | null;
+  motifAtoms?: string | null;
+  hotspots?: string | readonly string[] | null;
+  fixedPositions?: string | null;
+  lockChain?: string | null;
+  allowLabelSpaceFallback?: boolean;
+  coordinateBasis?: 'auth' | 'label' | 'flat-0based';
+}
+
+/**
+ * Pure structured verifier checking conditioning selectors (`contig`, `motifSpan`, `motifAtoms`,
+ * `hotspots`, `lockChain`) against a template structure or `Rfd4TemplateContext`, reporting typed
+ * diagnostics, resolved source residues, coordinate basis, and per-chain numbering offsets.
+ */
+export function verifyConditioningAgainstTemplate(
+  opts: ConditioningVerificationInput,
+  templateOrContext: string | Rfd4TemplateContext | StructureArtifact,
+): ConditioningVerificationResult {
+  const templateContext: Rfd4TemplateContext =
+    typeof templateOrContext === 'string'
+      ? extractRfd4TemplateContext(templateOrContext)
+      : 'byAuthRes' in templateOrContext
+        ? templateOrContext
+        : extractRfd4TemplateContext(templateOrContext.cifText || templateOrContext.pdbText || '');
+
+  const chainOffsets: Record<string, ConditioningChainOffsetInfo> = {};
+  for (const info of templateContext.polymerByAuthChain.values()) {
+    chainOffsets[info.authChain] = {
+      firstAuthSeqId: info.residues[0]?.authSeqId ?? info.minAuthSeq,
+      length: info.residues.length,
+      hasInsertionCodes: info.residues.some((r) => Boolean(r.insCode)),
+      hasNegativeAuthSeqId: info.residues.some((r) => r.authSeqId < 0),
+    };
+  }
+
+  const allPolyRes = [...templateContext.byLabelRes.values()].filter((r) => !r.isNucleic);
+  const exactAuthChains = new Set(allPolyRes.map((r) => r.authChain));
+  const exactLabelChains = new Set(allPolyRes.map((r) => r.labelChain));
+  const proj = projectChainIdsToPdb(allPolyRes.map((r) => r.authChain));
+
+  const diagnostics: ConditioningDiagnostic[] = [];
+  const resolvedResidues: ResolvedSourceResidue[] = [];
+  const seenResolved = new Set<string>();
+
+  const pushResolved = (entry: Rfd4PolymerResidueEntry) => {
+    const key = `${entry.labelChain}:${entry.labelSeqId}`;
+    if (seenResolved.has(key)) return;
+    seenResolved.add(key);
+    resolvedResidues.push({
+      outputIndex: resolvedResidues.length,
+      templateIndex: entry.templateIndex,
+      authChainId: entry.authChain,
+      labelChainId: entry.labelChain,
+      resNum: entry.authSeqId,
+      labelSeqId: entry.labelSeqId,
+      insCode: entry.insCode,
+      resName: entry.compId,
+      aa1: AA3_TO_AA1[entry.compId] ?? 'X',
+      projectedChainId: proj.sourceToProjected[entry.authChain] ?? entry.authChain[0] ?? 'A',
+    });
+  };
+
+  const resolvePolymerHits = (
+    r: ResidueRangeToken,
+    allowLabelFallback: boolean,
+  ): Rfd4PolymerResidueEntry[] => {
+    const hasExplicitIns = Boolean(r.startInsCode || r.endInsCode);
+    const authPoly = lookupTemplateAuthChain(templateContext, r.chain);
+    const labelPoly = lookupTemplateLabelChain(templateContext, r.chain);
+    if (authPoly) {
+      const authHits = authPoly.residues.filter((res) =>
+        matchesResNumInsBounds(res.authSeqId, res.insCode, r.start, r.end, r.startInsCode, r.endInsCode),
+      );
+      if (authHits.length > 0) return authHits;
+      if (allowLabelFallback && !hasExplicitIns && labelPoly) {
+        return labelPoly.residues.filter(
+          (res) => res.labelSeqId >= r.start && res.labelSeqId <= r.end,
+        );
+      }
+      return [];
+    }
+    if (!hasExplicitIns && labelPoly) {
+      return labelPoly.residues.filter((res) => res.labelSeqId >= r.start && res.labelSeqId <= r.end);
+    }
+    return [];
+  };
+
+  if (opts.lockChain && opts.lockChain.trim()) {
+    const lc = opts.lockChain.trim();
+    const info =
+      lookupTemplateAuthChain(templateContext, lc) ??
+      lookupTemplateLabelChain(templateContext, lc);
+    if (!info) {
+      diagnostics.push({
+        severity: 'error',
+        code: 'conditioning-unknown-chain',
+        token: lc,
+        chain: lc,
+        message: `Locked chain "${lc}" was not found in template structure.`,
+      });
+    } else {
+      for (const res of info.residues) {
+        if (!res.isNucleic) pushResolved(res);
+      }
+    }
+  }
+
+  const rawContig = typeof opts.contig === 'string' ? opts.contig.trim() : '';
+  if (rawContig && !isBareLengthContig(rawContig)) {
+    const parts = rawContig
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const tok of parts) {
+      if (tok === '/0' || /^\d+(?:-\d+)?[PRDN]?$/i.test(tok)) continue;
+      if (/^[A-Za-z0-9_]+:\d+(?:-\d+)?[PRDN]?$/i.test(tok)) {
+        const prefix = tok.slice(0, tok.indexOf(':'));
+        if (
+          !lookupTemplateAuthChain(templateContext, prefix) &&
+          !lookupTemplateLabelChain(templateContext, prefix)
+        ) {
+          continue;
+        }
+      }
+      const chainLig = /^([A-Za-z0-9_]+):([A-Za-z0-9]{1,5})$/.exec(tok);
+      if (chainLig && !/^-?\d+[A-Za-z]?$/.test(chainLig[2])) {
+        const comp = chainLig[2].toUpperCase();
+        if (!templateContext.ligands.some((l) => l.compId === comp)) {
+          diagnostics.push({
+            severity: 'error',
+            code: 'conditioning-unmatched-ligand',
+            token: tok,
+            chain: chainLig[1],
+            message: `Ligand selector "${tok}" not found in template structure.`,
+          });
+        }
+        continue;
+      }
+      if (/^[A-Za-z][A-Za-z0-9]*$/.test(tok) && !/\d/.test(tok)) {
+        const info =
+          lookupTemplateAuthChain(templateContext, tok) ??
+          lookupTemplateLabelChain(templateContext, tok);
+        if (info) {
+          for (const res of info.residues) {
+            if (!res.isNucleic) pushResolved(res);
+          }
+          continue;
+        }
+        if (templateContext.ligands.some((l) => l.compId === tok.toUpperCase())) {
+          continue;
+        }
+        diagnostics.push({
+          severity: 'error',
+          code: 'conditioning-unknown-chain',
+          token: tok,
+          chain: tok,
+          message: `Chain or ligand "${tok}" not found in template structure.`,
+        });
+        continue;
+      }
+      if (templateContext.ligands.some((l) => l.compId === tok.toUpperCase())) {
+        continue;
+      }
+      if (/^[A-Za-z]/.test(tok) || tok.includes(':')) {
+        const detailed = parseResidueRangeTokensDetailed(tok);
+        diagnostics.push(...detailed.diagnostics);
+        for (const pt of detailed.ranges) {
+          const hits = resolvePolymerHits(pt, Boolean(opts.allowLabelSpaceFallback));
+          if (hits.length > 0) {
+            for (const h of hits) {
+              if (!h.isNucleic) pushResolved(h);
+            }
+            continue;
+          }
+          const chUpper = pt.chain.toUpperCase();
+          const ligHit =
+            !pt.startInsCode &&
+            !pt.endInsCode &&
+            templateContext.ligands.some(
+              (l) =>
+                (l.labelChain === pt.chain ||
+                  l.authChain === pt.chain ||
+                  l.labelChain.toUpperCase() === chUpper ||
+                  l.authChain.toUpperCase() === chUpper) &&
+                l.resId >= pt.start &&
+                l.resId <= pt.end,
+            );
+          if (!ligHit) {
+            diagnostics.push({
+              severity: 'error',
+              code: 'conditioning-unmatched-selector',
+              token: formatRangeTokenDisplay(pt),
+              chain: pt.chain,
+              message: `Selector "${formatRangeTokenDisplay(pt)}" matched 0 residues in template structure.`,
+            });
+          }
+        }
+      } else {
+        diagnostics.push({
+          severity: 'error',
+          code: 'conditioning-invalid-selector-syntax',
+          token: tok,
+          message: `Unrecognized contig token "${tok}".`,
+        });
+      }
+    }
+  }
+
+  const verifyPolymerList = (raw: string | readonly string[] | null | undefined, fieldLabel: string) => {
+    if (!raw) return;
+    const joined = Array.isArray(raw) ? raw.join(', ') : String(raw);
+    if (!joined.trim()) return;
+    const detailed = parseResidueRangeTokensDetailed(joined);
+    diagnostics.push(...detailed.diagnostics);
+    for (const r of detailed.ranges) {
+      const hits = resolvePolymerHits(r, Boolean(opts.allowLabelSpaceFallback));
+      if (hits.length === 0) {
+        diagnostics.push({
+          severity: 'error',
+          code: 'conditioning-unmatched-selector',
+          token: formatRangeTokenDisplay(r),
+          chain: r.chain,
+          message: `${fieldLabel} selector "${formatRangeTokenDisplay(r)}" matched 0 residues in template structure.`,
+        });
+      } else {
+        for (const h of hits) {
+          if (!h.isNucleic) pushResolved(h);
+        }
+      }
+    }
+  };
+
+  verifyPolymerList(opts.motifSpan, 'motifSpan');
+  if (opts.motifAtoms && opts.motifAtoms.trim()) {
+    const parsedAtoms = parseMotifAtomsSpec(opts.motifAtoms);
+    for (const entry of parsedAtoms.entries) {
+      const hits = resolvePolymerHits(entry.range, Boolean(opts.allowLabelSpaceFallback));
+      if (hits.length === 0) {
+        diagnostics.push({
+          severity: 'error',
+          code: 'conditioning-unmatched-selector',
+          token: formatRangeTokenDisplay(entry.range),
+          chain: entry.range.chain,
+          message: `motifAtoms selector "${formatRangeTokenDisplay(entry.range)}" matched 0 residues in template structure.`,
+        });
+      } else {
+        for (const h of hits) {
+          if (!h.isNucleic) pushResolved(h);
+        }
+      }
+    }
+  }
+  verifyPolymerList(opts.hotspots, 'hotspots');
+
+  if (opts.fixedPositions && opts.fixedPositions.trim()) {
+    const rawTokens = opts.fixedPositions
+      .split(/[,;\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const tok of rawTokens) {
+      const directChainInfo =
+        !tok.includes('-') && !tok.includes(':')
+          ? (lookupTemplateAuthChain(templateContext, tok) ??
+            lookupTemplateLabelChain(templateContext, tok))
+          : undefined;
+      if (directChainInfo) {
+        if (directChainInfo.isNucleic) {
+          diagnostics.push({
+            severity: 'error',
+            code: 'conditioning-unmatched-selector',
+            token: tok,
+            chain: tok,
+            message: `fixedPositions chain "${tok}" matched 0 protein residues in template structure.`,
+          });
+        } else {
+          for (const res of directChainInfo.residues) {
+            if (!res.isNucleic) pushResolved(res);
+          }
+        }
+        continue;
+      }
+      if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(tok) && !/\d/.test(tok)) {
+        diagnostics.push({
+          severity: 'error',
+          code: 'conditioning-unmatched-selector',
+          token: tok,
+          chain: tok,
+          message: `fixedPositions chain "${tok}" matched 0 residues in template structure.`,
+        });
+        continue;
+      }
+      const detailed = parseResidueRangeTokensDetailed(tok);
+      diagnostics.push(...detailed.diagnostics);
+      for (const r of detailed.ranges) {
+        const hits = resolvePolymerHits(r, Boolean(opts.allowLabelSpaceFallback)).filter(
+          (h) => !h.isNucleic,
+        );
+        if (hits.length === 0) {
+          diagnostics.push({
+            severity: 'error',
+            code: 'conditioning-unmatched-selector',
+            token: formatRangeTokenDisplay(r),
+            chain: r.chain,
+            message: `fixedPositions selector "${formatRangeTokenDisplay(r)}" matched 0 residues in template structure.`,
+          });
+        } else {
+          for (const h of hits) pushResolved(h);
+        }
+      }
+    }
+  }
+
+  const coordinateBasis: ConditioningVerificationResult['coordinateBasis'] =
+    opts.coordinateBasis ??
+    (opts.allowLabelSpaceFallback && exactLabelChains.size > 0 && exactAuthChains.size > 0
+      ? 'label'
+      : 'auth');
+
+  return {
+    ok: diagnostics.every((d) => d.severity !== 'error'),
+    diagnostics,
+    resolvedResidues,
+    coordinateBasis,
+    chainOffsets,
+  };
 }
 
 export interface MotifLineage {
@@ -3284,6 +3799,7 @@ export interface Rfd4CompiledInput {
   intent?: CanonicalConditionIntent;
   selectedSourceResidues?: SelectedMotifSourceResidue[];
   templateContext?: Rfd4TemplateContext;
+  verification?: ConditioningVerificationResult;
   usesTemplate: boolean;
 }
 
@@ -3433,6 +3949,24 @@ export function resolveRfd4CompiledInput(
             conditions: condArtifact.conditions ?? {},
             tags: [condArtifact.contig],
           };
+      const isCifTpl = rawTemplateText ? /^\s*(data_|loop_|_atom_site\.)/m.test(rawTemplateText) : false;
+      const verification = templateContext
+        ? verifyConditioningAgainstTemplate(
+            condArtifact.intent
+              ? {
+                  contig: condArtifact.intent.contig,
+                  motifSpan: condArtifact.intent.motifSpans,
+                  motifAtoms: condArtifact.intent.motifAtoms,
+                  hotspots: condArtifact.intent.hotspots,
+                  lockChain: condArtifact.intent.lockChain,
+                }
+              : {
+                  contig: condArtifact.contig,
+                  allowLabelSpaceFallback: isCifTpl,
+                },
+            templateContext,
+          )
+        : undefined;
       return {
         ...base,
         kind: 'spec',
@@ -3448,6 +3982,7 @@ export function resolveRfd4CompiledInput(
           ? { selectedSourceResidues: compiled.selectedSourceResidues }
           : {}),
         ...(templateContext ? { templateContext } : {}),
+        ...(verification ? { verification } : {}),
         usesTemplate: Boolean(templateContext || condArtifact.cifUrl),
       };
     }
@@ -3509,6 +4044,18 @@ export function resolveRfd4CompiledInput(
     const compiled = compileConditionToRfd4(intent, templateContext, {
       contigAlreadyLabelSpace: synthesizedContig,
     });
+    const verification = templateContext
+      ? verifyConditioningAgainstTemplate(
+          {
+            contig: synthesizedContig ? undefined : intent.contig,
+            motifSpan: intent.motifSpans,
+            motifAtoms: intent.motifAtoms,
+            hotspots: intent.hotspots,
+            lockChain: intent.lockChain,
+          },
+          templateContext,
+        )
+      : undefined;
     return {
       ...base,
       kind: 'spec',
@@ -3521,6 +4068,7 @@ export function resolveRfd4CompiledInput(
         ? { selectedSourceResidues: compiled.selectedSourceResidues }
         : {}),
       ...(templateContext ? { templateContext } : {}),
+      ...(verification ? { verification } : {}),
       usesTemplate: Boolean(templateContext),
     };
   }
@@ -3580,6 +4128,15 @@ export function resolveRfd4CompiledInput(
       const compiled = compileConditionToRfd4(intent, templateContext, {
         omitContig: true,
       });
+      const verification = verifyConditioningAgainstTemplate(
+        {
+          motifSpan: intent.motifSpans,
+          motifAtoms: intent.motifAtoms,
+          hotspots: intent.hotspots,
+          lockChain: intent.lockChain,
+        },
+        templateContext,
+      );
       return {
         ...base,
         kind: 'template-spec',
@@ -3592,6 +4149,7 @@ export function resolveRfd4CompiledInput(
           ? { selectedSourceResidues: compiled.selectedSourceResidues }
           : {}),
         templateContext,
+        verification,
         usesTemplate: true,
       };
     }

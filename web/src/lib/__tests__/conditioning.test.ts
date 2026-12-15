@@ -727,7 +727,8 @@ describe('Model-Agnostic Conditioning & Curated Benchmark Targets', () => {
       expect(dnaFirstParsed.sourceResidues[sel.templateIndex].resNum).toBe(sel.resNum);
     }
 
-    // Contig-only Genie 3 motif (no explicit motifSpan) compiles as motif with selectedSourceResidues
+    // Contig-only Genie 3 motif (no explicit motifSpan) compiles as motif with selectedSourceResidues;
+    // AA1-10 stops strictly at (10, '') without leaking 10A/10B, whereas AA1-10B includes 10, 10A, 10B.
     const contigOnlyGenieIntent = buildCanonicalConditionIntent({
       contig: '5-5,AA1-10,5-5',
     });
@@ -746,6 +747,27 @@ describe('Model-Agnostic Conditioning & Curated Benchmark Targets', () => {
     );
     expect(contigOnlyGenie.mode).toBe('motif');
     expect(contigOnlyGenie.selectedSourceResidues.map((r) => [r.outputIndex, r.authChainId, r.resNum, r.insCode])).toEqual([
+      [5, 'AA', 1, ''],
+      [6, 'AA', 10, ''],
+    ]);
+
+    const contigOnlyInsEndIntent = buildCanonicalConditionIntent({
+      contig: '5-5,AA1-10B,5-5',
+    });
+    const contigOnlyInsEnd = compileConditionToGenie3Spec(
+      {
+        kind: 'ConditionSpec',
+        id: 'cond-contig-only-ins',
+        label: 'Contig Only InsEnd',
+        contig: contigOnlyInsEndIntent.contig,
+        conditions: {},
+        intent: contigOnlyInsEndIntent,
+        summary: 'contig only ins end',
+      },
+      tpl,
+      20,
+    );
+    expect(contigOnlyInsEnd.selectedSourceResidues.map((r) => [r.outputIndex, r.authChainId, r.resNum, r.insCode])).toEqual([
       [5, 'AA', 1, ''],
       [6, 'AA', 10, ''],
       [7, 'AA', 10, 'A'],

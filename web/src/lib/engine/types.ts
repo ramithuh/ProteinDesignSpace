@@ -244,6 +244,68 @@ export interface BioCompatibilityIssue {
   fix?: BioCompatibilityFix;
 }
 
+export type BioDiagnosticCategory =
+  | 'backbone'
+  | 'stoichiometry'
+  | 'msa'
+  | 'ligand'
+  | 'nucleic'
+  | 'numbering'
+  | 'compute-limit'
+  | 'conditioning';
+
+export interface BioDiagnostic extends BioCompatibilityIssue {
+  category: BioDiagnosticCategory;
+  affectedPorts?: string[];
+  metadata?: Record<string, unknown>;
+}
+
+export interface InferredArtifactProfile {
+  entities: BioEntityKind[];
+  stoichiometry: 'monomer' | 'multimer';
+  chainCount: number;
+  proteinChainCount?: number;
+  estimatedTokens: number;
+  looksLikeDnaSequence?: boolean;
+  strippedNonProtein?: BioEntityKind[];
+  missingBackboneCount?: number;
+  isCaOnly?: boolean;
+  atomGranularity?: AtomGranularity;
+  fromGenie3?: boolean;
+  hasLockedTarget?: boolean;
+  fromNaturalProtein?: boolean;
+}
+
+export interface BioValidationReport {
+  ok: boolean;
+  errorCount: number;
+  warningCount: number;
+  issues: BioDiagnostic[];
+  nodeProfiles: Record<string, InferredArtifactProfile>;
+}
+
+export interface RuntimeInputVerificationResult {
+  ok: boolean;
+  errors: BioDiagnostic[];
+  warnings: BioDiagnostic[];
+  excludedCandidates?: ExcludedCandidateRecord[];
+  selectedCandidateIds?: string[];
+}
+
+export class BioRuntimeValidationError extends Error {
+  readonly issues: BioDiagnostic[];
+  readonly code: string;
+  readonly nodeId: string;
+
+  constructor(message: string, opts: { code: string; nodeId: string; issues: BioDiagnostic[] }) {
+    super(message);
+    this.name = 'BioRuntimeValidationError';
+    this.code = opts.code;
+    this.nodeId = opts.nodeId;
+    this.issues = opts.issues;
+  }
+}
+
 export interface GninaPoseScoreRow {
   poseId: string;
   rank?: number;

@@ -29,8 +29,9 @@ import {
   selectFoldWorkItems,
   splitMultiChainSequence,
   summarizeCropSegments,
-  validateBioCapabilities,
+  validateBioCapabilitiesReport,
   validateRuntimeNodeInputs,
+  verifyRuntimeNodeInputs,
   type BioFoldLimitOptions,
 } from './bio-capabilities';
 import {
@@ -1218,12 +1219,19 @@ export function compileNodeInputPreview(
   }
 
   const mutableOutputs = outputsByNode as Record<string, Record<string, CanonicalArtifact>>;
-  for (const bio of validateBioCapabilities(graph, mutableOutputs, foldLimitOpts)) {
+  const bioReport = validateBioCapabilitiesReport(graph, mutableOutputs, foldLimitOpts);
+  for (const bio of bioReport.issues) {
     if (bio.nodeId === nodeId) {
       pushIssue({
         severity: bio.severity,
         source: 'bio',
         message: bio.message,
+        code: bio.code,
+        metadata: {
+          category: bio.category,
+          ...(bio.affectedPorts ? { affectedPorts: bio.affectedPorts } : {}),
+          ...(bio.metadata ?? {}),
+        },
         ...(bio.fix ? { fix: bio.fix } : {}),
       });
     }
@@ -1264,11 +1272,34 @@ export function compileNodeInputPreview(
 
   const runRuntimeValidation = () => {
     try {
-      const rt = validateRuntimeNodeInputs(node, resolvedInputs, foldLimitOpts);
+      const rt = verifyRuntimeNodeInputs(node, resolvedInputs, foldLimitOpts);
       for (const w of rt.warnings) {
-        pushIssue({ severity: 'warning', source: 'runtime', message: w });
+        pushIssue({
+          severity: 'warning',
+          source: 'runtime',
+          message: w.message,
+          code: w.code,
+          metadata: {
+            category: w.category,
+            ...(w.affectedPorts ? { affectedPorts: w.affectedPorts } : {}),
+            ...(w.metadata ?? {}),
+          },
+        });
       }
-      return true;
+      for (const e of rt.errors) {
+        pushIssue({
+          severity: 'error',
+          source: 'runtime',
+          message: e.message,
+          code: e.code,
+          metadata: {
+            category: e.category,
+            ...(e.affectedPorts ? { affectedPorts: e.affectedPorts } : {}),
+            ...(e.metadata ?? {}),
+          },
+        });
+      }
+      return rt.ok;
     } catch (err) {
       pushIssue({
         severity: 'error',
@@ -5395,6 +5426,695 @@ export function compileNodeInputPreview(
           null,
           2,
         ),
+      };
+    }
+  } else if (node.adapterId === 'artios-backbone') {
+    const rawLength = Number(node.params.length ?? 100);
+    const length = Math.max(30, Math.min(512, Math.round(Number.isFinite(rawLength) ? rawLength : 100)));
+    const rawNumDesigns = Number(node.params.numDesigns ?? 1);
+    const numDesigns = Math.max(1, Math.min(16, Math.round(Number.isFinite(rawNumDesigns) ? rawNumDesigns : 1)));
+    const rawNumSteps = Number(node.params.numSteps ?? 200);
+    const numSteps = Math.max(20, Math.min(400, Math.round(Number.isFinite(rawNumSteps) ? rawNumSteps : 200)));
+    const motifContig = String(node.params.motifContig ?? '').trim();
+    const unindexedMotif = node.params.unindexedMotif !== false;
+    const includeLigand = node.params.includeLigand !== false;
+    const ligandRasa = Number(node.params.ligandRasa ?? -1);
+    const motifDepth = Number(node.params.motifDepth ?? -1);
+    const precision = String(node.params.precision ?? 'int8').toLowerCase() === 'fp16' ? 'fp16' : 'int8';
+    const seed = Number.isFinite(Number(node.params.seed ?? 42)) ? Math.round(Number(node.params.seed ?? 42)) : 42;
+    const structure = resolvedInputs.structure as StructureArtifact | undefined;
+
+    if (motifContig && !structure) {
+      const missingUp = missingUpstreamByPort.get('structure');
+      if (missingUp) {
+        availability = 'pending-upstream';
+        missingUpstreamNodeIds = [missingUp];
+      } else {
+        availability = 'error';
+      }
+      runRuntimeValidation();
+      payload = {
+        format: 'rfd4-spec',
+        headline: missingUp
+          ? `ArtiosBackbone (${precision.toUpperCase()}) · waiting for upstream structure`
+          : `ArtiosBackbone (${precision.toUpperCase()}) · motifContig requires a structure input`,
+        compiledSummary: {
+          mode: 'motif',
+          length,
+          motifContig,
+          unindexedMotif,
+          includeLigand,
+          atomGranularity: 'backbone4',
+          precision,
+          numSteps,
+          numDesigns,
+          seed,
+        },
+        rawSpecText: JSON.stringify(
+          {
+            adapter: 'artios-backbone',
+            mode: 'motif',
+            length,
+            motifContig,
+            unindexedMotif,
+            includeLigand,
+            ligandRasa,
+            motifDepth,
+            precision,
+            numSteps,
+            numDesigns,
+            seed,
+          },
+          null,
+          2,
+        ),
+      };
+    } else if (structure) {
+      runRuntimeValidation();
+      const rawAllAtom = structure.cifText || structure.pdbText || '';
+      const entry = rawAllAtom ? getOrParseCachedStructure(structure.id, rawAllAtom) : null;
+      const parsed = entry?.parsed ?? null;
+      const ctx = entry && rawAllAtom ? getCachedRfd4Context(entry, rawAllAtom) : null;
+      const rawLigands = [
+        ...(structure.diagnostics?.ligandNames ?? parsed?.diagnostics.ligandNames ?? []),
+        ...(ctx?.ligands.map((l) => l.compId) ?? []),
+      ];
+      const ligClass = classifyLigands(rawLigands);
+      // ArtiosBackbone optionally preserves HETATM ligands/ions and drops nucleic ATOM chains
+      entities = {
+        includedLigands: includeLigand ? ligClass.includedLigands : [],
+        filteredBuffers: ligClass.filteredBuffers,
+        nucleicChains: [],
+      };
+
+      const rawMotifTokens = motifContig ? motifContig.split(/[,;\s]+/).filter(Boolean) : [];
+      const motifSpans = rawMotifTokens.flatMap((tok) => {
+        const chainless = /^(-?\d+)(?:-(-?\d+))?$/.exec(tok);
+        if (chainless) {
+          const a = Number(chainless[1]);
+          const b = chainless[2] !== undefined ? Number(chainless[2]) : a;
+          return [{ chain: null as string | null, start: Math.min(a, b), end: Math.max(a, b) }];
+        }
+        return parseResidueRangeTokens(tok).map((r) => ({
+          chain: r.chain.toUpperCase() as string | null,
+          start: Math.min(r.start, r.end),
+          end: Math.max(r.start, r.end),
+        }));
+      });
+      const matchedIndices = new Set<number>();
+      if (parsed && motifSpans.length > 0) {
+        for (let i = 0; i < parsed.nResidues; i++) {
+          const sr = parsed.sourceResidues[i];
+          const chUp = sr.authChainId.toUpperCase();
+          if (
+            motifSpans.some(
+              (s) =>
+                (s.chain === null || chUp === s.chain) &&
+                sr.resNum >= s.start &&
+                sr.resNum <= s.end,
+            )
+          ) {
+            matchedIndices.add(i);
+          }
+        }
+      } else if (parsed && !motifContig) {
+        // Whole-template context / partial scaffold reference when wired without contig filter
+      }
+
+      const motifCount = matchedIndices.size;
+      if (motifCount > length) {
+        pushIssue({
+          severity: 'error',
+          source: 'compiler',
+          code: 'artios-backbone-motif-exceeds-length',
+          message: `ArtiosBackbone motif needs ${motifCount} residues but length is ${length}; raise length or shorten motifContig.`,
+          metadata: { category: 'conditioning', motifCount, length },
+        });
+      }
+      const effectiveLength = Math.max(length, motifCount);
+      const residues: PreviewResidue[] = [];
+      const sortedMatched = [...matchedIndices].sort((a, b) => a - b);
+      let seq = '';
+      for (let i = 0; i < sortedMatched.length && i < effectiveLength; i++) {
+        const idx = sortedMatched[i];
+        const sr = parsed!.sourceResidues[idx];
+        const aa1 = parsed!.sequence[idx] ?? AA3_TO_AA1[sr.resName] ?? 'X';
+        seq += aa1;
+        residues.push({
+          flatIndex: i,
+          authChain: sr.authChainId,
+          ...(sr.labelChainId ? { labelChain: sr.labelChainId } : {}),
+          authSeqId: sr.resNum,
+          insCode: sr.insCode,
+          ...(sr.labelSeqId !== undefined ? { labelSeqId: sr.labelSeqId } : {}),
+          token: formatResidueToken(sr.authChainId, sr.resNum, sr.insCode),
+          aa1,
+          resName: sr.resName,
+          roles: ['motif', 'fixed-sequence'],
+          backboneAtoms: formatBackboneAtoms(parsed!.atomPresence[idx], structure.atomGranularity),
+        });
+      }
+      for (let i = residues.length; i < effectiveLength; i++) {
+        seq += '-';
+        residues.push({
+          flatIndex: i,
+          authChain: 'A',
+          labelChain: 'A',
+          authSeqId: i + 1,
+          insCode: '',
+          labelSeqId: i + 1,
+          token: formatResidueToken('A', i + 1),
+          aa1: '-',
+          resName: 'UNK',
+          roles: ['designable'],
+        });
+      }
+
+      chains = [
+        {
+          chainId: 'A',
+          labelChainId: 'A',
+          entityKind: 'protein',
+          roleTag: 'scaffold',
+          sequence: seq,
+          residues,
+        },
+      ];
+      highlightLayers = buildHighlightLayersFromResidues(residues);
+      totalResidues = effectiveLength;
+      fixedResidues = motifCount;
+      designedResidues = Math.max(0, effectiveLength - motifCount);
+      estimatedTokens = effectiveLength + entities.includedLigands.length;
+      previewStructurePdb = structure.cifText || structure.pdbText || null;
+      previewStructureMeta = {
+        label: structure.label,
+        atomGranularity: structure.atomGranularity,
+        bfactorSemantics: structure.bfactorSemantics,
+        length: structure.length,
+      };
+      fastaEntries = [
+        {
+          id: 'artios-backbone-motif',
+          header: `>ArtiosBackbone_${motifContig ? 'motif' : 'scaffold'} (${effectiveLength} aa · ${motifCount} motif aa)`,
+          sequence: seq,
+          chainLengths: [effectiveLength],
+          selected: true,
+        },
+      ];
+      payload = {
+        format: 'rfd4-spec',
+        headline: motifContig
+          ? `ArtiosBackbone · motif "${motifContig}" · ${effectiveLength} aa (${precision.toUpperCase()}, ${numSteps} steps)`
+          : `ArtiosBackbone · template scaffold · ${effectiveLength} aa (${precision.toUpperCase()}, ${numSteps} steps)`,
+        compiledSummary: {
+          mode: motifContig ? 'motif' : 'template-context',
+          length: effectiveLength,
+          motifContig: motifContig || '—',
+          motifResidues: motifCount,
+          unindexedMotif,
+          includeLigand,
+          preservedLigands: entities.includedLigands.length,
+          atomGranularity: 'backbone4',
+          precision,
+          numSteps,
+          numDesigns,
+          ...(ligandRasa >= 0 ? { ligandRasa } : {}),
+          ...(motifDepth >= 0 ? { motifDepth } : {}),
+          seed,
+        },
+        rawSpecText: JSON.stringify(
+          {
+            adapter: 'artios-backbone',
+            mode: motifContig ? 'motif' : 'template-context',
+            length: effectiveLength,
+            motifContig: motifContig || null,
+            motifResidues: motifCount,
+            unindexedMotif,
+            includeLigand,
+            includedLigands: entities.includedLigands,
+            ligandRasa,
+            motifDepth,
+            precision,
+            numSteps,
+            numDesigns,
+            seed,
+          },
+          null,
+          2,
+        ),
+      };
+    } else {
+      runRuntimeValidation();
+      const track = buildSyntheticDesignedChain('A', length, 0, 'scaffold', 'A');
+      chains = [track];
+      totalResidues = length;
+      designedResidues = length;
+      fixedResidues = 0;
+      estimatedTokens = length;
+      fastaEntries = [
+        {
+          id: 'artios-backbone-uncond',
+          header: `>ArtiosBackbone_unconditional (${length} aa)`,
+          sequence: track.sequence,
+          chainLengths: [length],
+          selected: true,
+        },
+      ];
+      payload = {
+        format: 'rfd4-spec',
+        headline: `ArtiosBackbone (Unconditional) · ${length} aa (${precision.toUpperCase()}, ${numSteps} steps)`,
+        compiledSummary: {
+          mode: 'unconditional',
+          length,
+          atomGranularity: 'backbone4',
+          includeLigand,
+          precision,
+          numSteps,
+          numDesigns,
+          seed,
+        },
+        rawSpecText: JSON.stringify(
+          {
+            adapter: 'artios-backbone',
+            mode: 'unconditional',
+            length,
+            includeLigand,
+            precision,
+            numSteps,
+            numDesigns,
+            seed,
+          },
+          null,
+          2,
+        ),
+      };
+    }
+  } else if (node.adapterId === 'artios-potts' || node.adapterId === 'proton-pottsmpnn') {
+    const isArtios = node.adapterId === 'artios-potts';
+    const modelName = isArtios ? 'ArtiosPotts' : 'ProtonPottsMPNN';
+    const structure = resolvedInputs.structure as StructureArtifact | undefined;
+    const mode = String(node.params.mode ?? 'design');
+    const precision = String(node.params.precision ?? 'fp16').toLowerCase() === 'int8' ? 'int8' : 'fp16';
+    const numSequences = Math.max(
+      1,
+      Math.min(isArtios ? 64 : 32, Math.round(Number(node.params.numSequences ?? (isArtios ? 8 : 4)))),
+    );
+    const temperature = Number(node.params.temperature ?? (isArtios ? 0.1 : 0));
+    const fixedSpec = String(node.params.fixedPositions ?? '').trim();
+    const omitAAs = String(node.params.omitAAs ?? (isArtios ? 'CM' : '')).trim().toUpperCase();
+    const seed = Number.isFinite(Number(node.params.seed ?? 42)) ? Math.round(Number(node.params.seed ?? 42)) : 42;
+    const unlockInherited = node.params.unlockInherited === true;
+
+    if (!structure) {
+      const missingUp = missingUpstreamByPort.get('structure');
+      if (missingUp) {
+        availability = 'pending-upstream';
+        missingUpstreamNodeIds = [missingUp];
+      } else {
+        availability = 'error';
+      }
+      runRuntimeValidation();
+      payload = {
+        format: 'mpnn-masks',
+        headline: missingUp
+          ? `${modelName} (${precision.toUpperCase()}) · waiting for upstream structure`
+          : `${modelName} (${precision.toUpperCase()}) · connect a StructureArtifact input`,
+        compiledSummary: {
+          mode,
+          precision,
+          numSequences,
+          temperature,
+          omitAAs: omitAAs || 'none',
+          seed,
+        },
+        rawSpecText: JSON.stringify(
+          { adapter: node.adapterId, mode, precision, numSequences, temperature, fixedSpec, omitAAs, seed },
+          null,
+          2,
+        ),
+      };
+    } else {
+      runRuntimeValidation();
+      try {
+        const rawAllAtom = structure.cifText || structure.pdbText || '';
+        const entry = getOrParseCachedStructure(structure.id, rawAllAtom);
+        const parsed = entry.parsed;
+        const ctx = getCachedRfd4Context(entry, rawAllAtom);
+        const ligClass = classifyLigands([
+          ...(structure.diagnostics?.ligandNames ?? parsed.diagnostics.ligandNames),
+          ...ctx.ligands.map((l) => l.compId),
+        ]);
+        const nucleicChains = [
+          ...new Set([
+            ...(structure.diagnostics?.nucleicAcidChains ?? parsed.diagnostics.nucleicAcidChains),
+            ...ctx.nucleicChains.map((c) => c.authChain),
+          ]),
+        ];
+        entities = isArtios
+          ? {
+              includedLigands: ligClass.includedLigands,
+              filteredBuffers: ligClass.filteredBuffers,
+              nucleicChains,
+            }
+          : {
+              includedLigands: [],
+              filteredBuffers: ligClass.filteredBuffers,
+              nucleicChains: [],
+            };
+
+        const allChains = [...new Set(parsed.sourceResidues.map((s) => s.authChainId))];
+        const defaultChain = allChains[0] ?? 'A';
+        const orderedResidues: OrderedStructureResidue[] = parsed.sourceResidues.map((sr) => ({
+          chain: sr.authChainId,
+          number: sr.resNum,
+          insertionCode: sr.insCode ?? '',
+        }));
+        const { fixedPositions: userFixed, lockedChains: userLockedRaw } =
+          parseFixedPositionsAndChains(fixedSpec, defaultChain, orderedResidues);
+        const userLockedChainSet = new Set(userLockedRaw.map((c) => c.toUpperCase()));
+        const inheritedLockedChainSet = new Set(
+          !unlockInherited && Array.isArray(structure.lockedChains)
+            ? structure.lockedChains.map((c) => String(c).trim().toUpperCase())
+            : [],
+        );
+        const userFixedKeys = new Set<string>();
+        for (const ref of userFixed) {
+          if (typeof ref !== 'number') {
+            userFixedKeys.add(`${ref.chain.toUpperCase()}:${ref.number}:${ref.insertionCode ?? ''}`);
+          }
+        }
+        const inheritedFixedIndices = new Set<number>(
+          !unlockInherited && Array.isArray(structure.fixedResidueIndices)
+            ? structure.fixedResidueIndices.map((idx) => Number(idx) - 1)
+            : [],
+        );
+
+        const chainMap = new Map<string, PreviewChainTrack>();
+        const allRes: PreviewResidue[] = [];
+        let designedCount = 0;
+        let fixedCount = 0;
+        for (let i = 0; i < parsed.nResidues; i++) {
+          const src = parsed.sourceResidues[i];
+          const chUpper = src.authChainId.toUpperCase();
+          let track = chainMap.get(src.authChainId);
+          if (!track) {
+            const roleTag = structure.chainRoles?.[src.authChainId];
+            track = {
+              chainId: src.authChainId,
+              ...(src.labelChainId ? { labelChainId: src.labelChainId } : {}),
+              entityKind: 'protein',
+              ...(roleTag ? { roleTag } : {}),
+              sequence: '',
+              residues: [],
+            };
+            chainMap.set(src.authChainId, track);
+          }
+          let gapBefore = 0;
+          if (track.residues.length > 0) {
+            const prev = track.residues[track.residues.length - 1];
+            const delta = src.resNum - prev.authSeqId - 1;
+            if (delta > 0) gapBefore = delta;
+          }
+          const resKey = `${chUpper}:${src.resNum}:${src.insCode}`;
+          const isUserFixed = userLockedChainSet.has(chUpper) || userFixedKeys.has(resKey);
+          const isInheritedFixed =
+            !isUserFixed && (inheritedLockedChainSet.has(chUpper) || inheritedFixedIndices.has(i));
+          const isFixed = isUserFixed || isInheritedFixed;
+          if (isFixed) fixedCount++;
+          else designedCount++;
+
+          const aa1 = parsed.sequence[i] ?? AA3_TO_AA1[src.resName] ?? 'X';
+          const pr: PreviewResidue = {
+            flatIndex: i,
+            authChain: src.authChainId,
+            ...(src.labelChainId ? { labelChain: src.labelChainId } : {}),
+            authSeqId: src.resNum,
+            insCode: src.insCode,
+            ...(src.labelSeqId !== undefined ? { labelSeqId: src.labelSeqId } : {}),
+            token: formatResidueToken(src.authChainId, src.resNum, src.insCode),
+            aa1,
+            resName: src.resName,
+            roles: isFixed ? ['fixed-sequence'] : ['designable'],
+            ...(isInheritedFixed ? { inheritedLock: true } : {}),
+            ...(gapBefore > 0 ? { gapBefore } : {}),
+            ...(entry.bfactors ? { bfactor: entry.bfactors[i] } : {}),
+            backboneAtoms: formatBackboneAtoms(parsed.atomPresence[i], structure.atomGranularity),
+          };
+          track.residues.push(pr);
+          track.sequence += aa1;
+          allRes.push(pr);
+        }
+
+        chains = [...chainMap.values()];
+        highlightLayers = buildHighlightLayersFromResidues(allRes);
+        totalResidues = parsed.nResidues;
+        designedResidues = designedCount;
+        fixedResidues = fixedCount;
+        estimatedTokens =
+          totalResidues +
+          (isArtios ? entities.includedLigands.length + entities.nucleicChains.length : 0);
+        previewStructurePdb = structure.cifText || structure.pdbText || null;
+        previewStructureMeta = {
+          label: structure.label,
+          atomGranularity: structure.atomGranularity ?? 'all-atom',
+          bfactorSemantics: structure.bfactorSemantics,
+          length: parsed.nResidues,
+        };
+        fastaEntries = [
+          {
+            id: structure.id,
+            header: `>${structure.label} (template · ${designedCount}/${parsed.nResidues} designable)`,
+            sequence: parsed.sequence,
+            chainLengths: parsed.diagnostics.chainLengths,
+            selected: true,
+          },
+        ];
+
+        const extraSpec: Record<string, string | number | boolean | string[]> = isArtios
+          ? {
+              sampler: String(node.params.sampler ?? 'gibbs'),
+              numSteps: Number(node.params.numSteps ?? 150),
+              ligandCutoff: Number(node.params.ligandCutoff ?? 0),
+              cfgScale: Number(node.params.cfgScale ?? 0),
+              complexityWeight: Number(node.params.complexityWeight ?? 0.6),
+              contextEntities: entities.includedLigands.length + entities.nucleicChains.length,
+            }
+          : {
+              designScope: String(node.params.designScope ?? 'centre-shell'),
+              protonationCentres: String(node.params.protonationCentres ?? '').trim() || 'auto',
+              lambda: Number(node.params.lambda ?? 0.5),
+              shellPerCentre: Number(node.params.shellPerCentre ?? 8),
+              maxDesignable: Number(node.params.maxDesignable ?? 12),
+              titratableTokens: String(node.params.titratableTokens ?? 'upstream'),
+            };
+
+        payload = {
+          format: 'mpnn-masks',
+          headline: `${modelName} (${precision.toUpperCase()}, ${mode}) · ${designedCount} design / ${fixedCount} fixed`,
+          compiledSummary: {
+            mode,
+            precision,
+            numSequences,
+            temperature,
+            designedCount,
+            fixedCount,
+            omitAAs: omitAAs || 'none',
+            ...extraSpec,
+            seed,
+          },
+          rawSpecText: JSON.stringify(
+            {
+              adapter: node.adapterId,
+              mode,
+              precision,
+              numSequences,
+              temperature,
+              fixedPositions: fixedSpec || null,
+              omitAAs: omitAAs || null,
+              ...extraSpec,
+              seed,
+            },
+            null,
+            2,
+          ),
+        };
+      } catch (err) {
+        pushIssue({
+          severity: 'error',
+          source: 'compiler',
+          message: `${modelName} input preview failed: ${err instanceof Error ? err.message : String(err)}`,
+        });
+      }
+    }
+  } else if (node.adapterId === 'cg2all' || node.adapterId === 'pulchra') {
+    const isCg2all = node.adapterId === 'cg2all';
+    const displayName = isCg2all ? 'cg2all' : 'PULCHRA';
+    const structure = resolvedInputs.structure as StructureArtifact | undefined;
+
+    const cgVariant = String(node.params.variant ?? 'ca') === 'ca-fix' ? 'ca-fix' : 'ca';
+    const cgPrecision = String(node.params.precision ?? 'fp16').toLowerCase() === 'int8' ? 'int8' : 'fp16';
+    const preserveLigands = node.params.preserveLigands !== false;
+    const reconstructBackbone = node.params.reconstructBackbone !== false;
+    const reconstructSidechains = node.params.reconstructSidechains !== false;
+    const outputHydrogens = node.params.outputHydrogens === true;
+
+    const targetGranularity = isCg2all
+      ? 'all-atom'
+      : reconstructSidechains
+        ? 'all-atom'
+        : reconstructBackbone
+          ? 'backbone4'
+          : (structure?.atomGranularity ?? 'ca-only');
+
+    if (!structure) {
+      const missingUp = missingUpstreamByPort.get('structure');
+      if (missingUp) {
+        availability = 'pending-upstream';
+        missingUpstreamNodeIds = [missingUp];
+      } else {
+        availability = 'error';
+      }
+      runRuntimeValidation();
+      payload = {
+        format: 'raw-input',
+        headline: missingUp
+          ? `${displayName} · waiting for upstream structure`
+          : `${displayName} · connect a StructureArtifact input`,
+        compiledSummary: isCg2all
+          ? { variant: cgVariant, precision: cgPrecision, preserveLigands, outputHydrogens, targetGranularity }
+          : { reconstructBackbone, reconstructSidechains, outputHydrogens, targetGranularity },
+        rawSpecText: JSON.stringify(
+          isCg2all
+            ? { adapter: 'cg2all', variant: cgVariant, precision: cgPrecision, preserveLigands, outputHydrogens }
+            : { adapter: 'pulchra', reconstructBackbone, reconstructSidechains, outputHydrogens },
+          null,
+          2,
+        ),
+      };
+    } else {
+      runRuntimeValidation();
+      const rawAllAtom = structure.cifText || structure.pdbText || '';
+      const entry = rawAllAtom ? getOrParseCachedStructure(structure.id, rawAllAtom) : null;
+      const parsed = entry?.parsed ?? null;
+      const ctx = entry && rawAllAtom ? getCachedRfd4Context(entry, rawAllAtom) : null;
+      const ligClass = classifyLigands([
+        ...(structure.diagnostics?.ligandNames ?? parsed?.diagnostics.ligandNames ?? []),
+        ...(ctx?.ligands.map((l) => l.compId) ?? []),
+      ]);
+      const nucleicChains = [
+        ...new Set([
+          ...(structure.diagnostics?.nucleicAcidChains ?? parsed?.diagnostics.nucleicAcidChains ?? []),
+          ...(ctx?.nucleicChains.map((c) => c.authChain) ?? []),
+        ]),
+      ];
+      const keepNonProt = !isCg2all || preserveLigands;
+      entities = {
+        includedLigands: keepNonProt ? ligClass.includedLigands : [],
+        filteredBuffers: ligClass.filteredBuffers,
+        nucleicChains: keepNonProt ? nucleicChains : [],
+      };
+
+      if (parsed) {
+        const chainMap = new Map<string, PreviewChainTrack>();
+        const allRes: PreviewResidue[] = [];
+        for (let i = 0; i < parsed.nResidues; i++) {
+          const src = parsed.sourceResidues[i];
+          let track = chainMap.get(src.authChainId);
+          if (!track) {
+            const roleTag = structure.chainRoles?.[src.authChainId];
+            track = {
+              chainId: src.authChainId,
+              ...(src.labelChainId ? { labelChainId: src.labelChainId } : {}),
+              entityKind: 'protein',
+              ...(roleTag ? { roleTag } : {}),
+              sequence: '',
+              residues: [],
+            };
+            chainMap.set(src.authChainId, track);
+          }
+          const aa1 = parsed.sequence[i] ?? AA3_TO_AA1[src.resName] ?? 'X';
+          const pr: PreviewResidue = {
+            flatIndex: i,
+            authChain: src.authChainId,
+            ...(src.labelChainId ? { labelChain: src.labelChainId } : {}),
+            authSeqId: src.resNum,
+            insCode: src.insCode,
+            ...(src.labelSeqId !== undefined ? { labelSeqId: src.labelSeqId } : {}),
+            token: formatResidueToken(src.authChainId, src.resNum, src.insCode),
+            aa1,
+            resName: src.resName,
+            roles: ['fixed-sequence'],
+            backboneAtoms: formatBackboneAtoms(parsed.atomPresence[i], structure.atomGranularity),
+          };
+          track.residues.push(pr);
+          track.sequence += aa1;
+          allRes.push(pr);
+        }
+        chains = [...chainMap.values()];
+        highlightLayers = buildHighlightLayersFromResidues(allRes);
+        totalResidues = parsed.nResidues;
+        fixedResidues = parsed.nResidues;
+        designedResidues = 0;
+        estimatedTokens = parsed.nResidues + entities.includedLigands.length + entities.nucleicChains.length;
+        fastaEntries = [
+          {
+            id: structure.id,
+            header: `>${structure.label} (${parsed.nResidues} aa → ${targetGranularity})`,
+            sequence: parsed.sequence,
+            chainLengths: parsed.diagnostics.chainLengths,
+            selected: true,
+          },
+        ];
+      } else {
+        totalResidues = structure.length;
+        fixedResidues = structure.length;
+        designedResidues = 0;
+        estimatedTokens = structure.length;
+      }
+
+      previewStructurePdb = structure.cifText || structure.pdbText || null;
+      previewStructureMeta = {
+        label: structure.label,
+        atomGranularity: structure.atomGranularity,
+        bfactorSemantics: structure.bfactorSemantics,
+        length: totalResidues,
+      };
+
+      const specObj: Record<string, string | number | boolean | string[]> = isCg2all
+        ? {
+            adapter: 'cg2all',
+            variant: cgVariant,
+            precision: cgPrecision,
+            preserveLigands,
+            outputHydrogens,
+            inputGranularity: structure.atomGranularity ?? 'unknown',
+            targetGranularity,
+            proteinResidues: totalResidues,
+            preservedLigands: entities.includedLigands.length,
+          }
+        : {
+            adapter: 'pulchra',
+            reconstructBackbone,
+            reconstructSidechains,
+            optimizeCa: node.params.optimizeCa === true,
+            optimizeHbonds: node.params.optimizeHbonds === true,
+            fixClashes: node.params.fixClashes !== false,
+            maxCaShift: Number(node.params.maxCaShift ?? 0.5),
+            detectCisProline: node.params.detectCisProline === true,
+            outputHydrogens,
+            inputGranularity: structure.atomGranularity ?? 'unknown',
+            targetGranularity,
+            proteinResidues: totalResidues,
+            preservedLigands: entities.includedLigands.length,
+          };
+
+      payload = {
+        format: 'raw-input',
+        headline: isCg2all
+          ? `cg2all (${cgVariant}, ${cgPrecision.toUpperCase()}) · ${totalResidues} aa → ${targetGranularity}${outputHydrogens ? ' + H' : ''}`
+          : `PULCHRA · ${totalResidues} aa → ${targetGranularity}${outputHydrogens ? ' + H' : ''}`,
+        compiledSummary: specObj,
+        rawSpecText: JSON.stringify(specObj, null, 2),
       };
     }
   } else {

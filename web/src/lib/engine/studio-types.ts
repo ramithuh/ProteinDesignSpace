@@ -75,8 +75,10 @@ export interface CompiledModelPayloadView {
 export interface PreviewIssue {
   severity: 'error' | 'warning';
   source: 'schema' | 'bio' | 'runtime' | 'compiler';
+  code?: string;
   message: string;
   fix?: BioCompatibilityFix;
+  metadata?: Record<string, unknown>;
 }
 
 export interface ResidueHighlightLayer {

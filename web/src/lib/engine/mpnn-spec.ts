@@ -156,10 +156,8 @@ export function parseFixedPositionsAndChains(
           if (start === end && !startIns && !endIns) {
             return r.number === start && rIns === '';
           }
-          const afterStart =
-            r.number > start || (r.number === start && (!startIns || rIns >= startIns));
-          const beforeEnd =
-            r.number < end || (r.number === end && (!endIns || rIns <= endIns));
+          const afterStart = r.number > start || (r.number === start && rIns >= startIns);
+          const beforeEnd = r.number < end || (r.number === end && rIns <= endIns);
           return afterStart && beforeEnd;
         });
         if (hits.length > 0) {

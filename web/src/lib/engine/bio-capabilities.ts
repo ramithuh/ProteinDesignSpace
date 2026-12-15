@@ -53,20 +53,27 @@ import {
   parseStructureText,
   type StructureParseDiagnostics,
 } from '$lib/protein-ops/pdb';
-import type {
-  BioCompatibilityIssue,
-  BioEntityKind,
-  CanonicalArtifact,
-  CollectionKind,
-  ConditionSpecArtifact,
-  ExcludedCandidateRecord,
-  FoldedCandidate,
-  RepresentativeSelection,
-  SequenceCandidate,
-  SequenceSet,
-  StructureArtifact,
-  WorkflowGraph,
-  WorkflowNode,
+import {
+  type AtomGranularity,
+  type BioCompatibilityIssue,
+  type BioDiagnostic,
+  type BioDiagnosticCategory,
+  type BioEntityKind,
+  BioRuntimeValidationError,
+  type BioValidationReport,
+  type CanonicalArtifact,
+  type CollectionKind,
+  type ConditionSpecArtifact,
+  type ExcludedCandidateRecord,
+  type FoldedCandidate,
+  type InferredArtifactProfile,
+  type RepresentativeSelection,
+  type RuntimeInputVerificationResult,
+  type SequenceCandidate,
+  type SequenceSet,
+  type StructureArtifact,
+  type WorkflowGraph,
+  type WorkflowNode,
 } from './types';
 
 interface CachedStructureBioSummary {
@@ -74,10 +81,74 @@ interface CachedStructureBioSummary {
   diagnostics: StructureParseDiagnostics;
   missingBackboneCount: number;
   isCaOnly: boolean;
+  atomGranularity?: AtomGranularity;
   chainIds: string[];
   resNums: number[];
   numberedChains: NumberedChainInfo[];
   headerMetaText: string;
+}
+
+const BACKBONE_HEAVY_ATOMS = new Set(['N', 'CA', 'C', 'O', 'OXT']);
+
+function detectStructureSidechainHeavyAtoms(rawText: string): boolean {
+  const trimmed = rawText.trimStart();
+  const isCif =
+    trimmed.startsWith('data_') ||
+    trimmed.startsWith('loop_') ||
+    rawText.includes('_atom_site.');
+  if (!isCif) {
+    for (const line of rawText.split(/\r?\n/)) {
+      if (line.startsWith('ENDMDL')) break;
+      const isAtom = line.startsWith('ATOM  ');
+      const isHet = line.startsWith('HETATM');
+      if (!isAtom && !isHet) continue;
+      const resName = line.slice(17, 20).trim().toUpperCase();
+      if (isHet && resName !== 'MSE') continue;
+      const atomName = line.slice(12, 16).trim().toUpperCase();
+      if (!atomName) continue;
+      const elem = line.slice(76, 78).trim().toUpperCase();
+      if (elem === 'H' || elem === 'D' || /^[0-9]*H/.test(atomName)) continue;
+      if (!BACKBONE_HEAVY_ATOMS.has(atomName)) return true;
+    }
+    return false;
+  }
+
+  const cols: string[] = [];
+  let inAtomSite = false;
+  let firstModel: string | null = null;
+  for (const raw of rawText.split(/\r?\n/)) {
+    const tr = raw.trim();
+    if (tr.startsWith('_atom_site.')) {
+      inAtomSite = true;
+      cols.push(tr.slice('_atom_site.'.length));
+      continue;
+    }
+    if (!inAtomSite) continue;
+    if (tr === '' || tr.startsWith('#') || tr.startsWith('loop_') || tr.startsWith('_')) {
+      inAtomSite = false;
+      continue;
+    }
+    const toks = tr.split(/\s+/);
+    if (toks.length < cols.length) continue;
+    const get = (name: string) => {
+      const idx = cols.indexOf(name);
+      return idx >= 0 ? toks[idx] : '';
+    };
+    const modelNum = get('pdbx_PDB_model_num');
+    if (modelNum && modelNum !== '.' && modelNum !== '?') {
+      if (firstModel === null) firstModel = modelNum;
+      else if (modelNum !== firstModel) continue;
+    }
+    const grp = (get('group_PDB') || 'ATOM').toUpperCase();
+    const comp = (get('label_comp_id') || get('auth_comp_id') || '').toUpperCase();
+    if (grp === 'HETATM' && comp !== 'MSE') continue;
+    const atomName = (get('label_atom_id') || get('auth_atom_id') || '').toUpperCase();
+    if (!atomName) continue;
+    const elem = (get('type_symbol') || '').toUpperCase();
+    if (elem === 'H' || elem === 'D' || /^[0-9]*H/.test(atomName)) continue;
+    if (!BACKBONE_HEAVY_ATOMS.has(atomName)) return true;
+  }
+  return false;
 }
 
 const KNOWN_NON_ANTIBODY_PDBS = new Set(['1UBQ', '1CTT', '1LYZ']);
@@ -223,11 +294,20 @@ function getCachedStructureBioSummary(rawText: string, cropSpec = ''): CachedStr
   const isCaOnly =
     parsed.nResidues > 0 &&
     parsed.atomPresence.every((p) => p.hasCA && !p.hasN && !p.hasC);
+  const atomGranularity: AtomGranularity | undefined =
+    parsed.nResidues === 0
+      ? undefined
+      : isCaOnly
+        ? 'ca-only'
+        : detectStructureSidechainHeavyAtoms(effectiveText) || /^G+$/i.test(parsed.sequence)
+          ? 'all-atom'
+          : 'backbone4';
   const summary: CachedStructureBioSummary = {
     nResidues: parsed.nResidues,
     diagnostics: parsed.diagnostics,
     missingBackboneCount: missing.length,
     isCaOnly,
+    atomGranularity,
     chainIds: parsed.chainIds,
     resNums: parsed.resNums,
     numberedChains: buildNumberedChains(parsed.sourceResidues, parsed.sequence),
@@ -245,6 +325,7 @@ function inspectArtifactBackboneCoverage(struct: StructureArtifact): {
   missingBackboneCount: number;
   isCaOnly: boolean;
   completeBackboneCount: number;
+  atomGranularity?: AtomGranularity;
 } {
   if (struct.atomPresence && struct.atomPresence.length === struct.length) {
     let missingCount = 0;
@@ -263,10 +344,23 @@ function inspectArtifactBackboneCoverage(struct: StructureArtifact): {
     }
     const isCaOnly =
       allCaOnly || (struct.atomGranularity === 'ca-only' && completeCount === 0 && struct.length > 0);
+    let atomGranularity = struct.atomGranularity ?? (isCaOnly ? 'ca-only' : undefined);
+    if (!atomGranularity && struct.length > 0) {
+      const rawText = struct.pdbText || struct.cifText || '';
+      if (rawText) {
+        try {
+          const s = getCachedStructureBioSummary(rawText);
+          if (s.nResidues === struct.length) atomGranularity = s.atomGranularity;
+        } catch {
+          /* ignore */
+        }
+      }
+    }
     return {
       missingBackboneCount: missingCount,
       isCaOnly,
       completeBackboneCount: completeCount,
+      ...(atomGranularity ? { atomGranularity } : {}),
     };
   }
   if (struct.observedBackboneMask && struct.observedBackboneMask.length === struct.length) {
@@ -285,10 +379,23 @@ function inspectArtifactBackboneCoverage(struct: StructureArtifact): {
     }
     const isCaOnly =
       allCaOnly || (struct.atomGranularity === 'ca-only' && completeCount === 0 && struct.length > 0);
+    let atomGranularity = struct.atomGranularity ?? (isCaOnly ? 'ca-only' : undefined);
+    if (!atomGranularity && struct.length > 0) {
+      const rawText = struct.pdbText || struct.cifText || '';
+      if (rawText) {
+        try {
+          const s = getCachedStructureBioSummary(rawText);
+          if (s.nResidues === struct.length) atomGranularity = s.atomGranularity;
+        } catch {
+          /* ignore */
+        }
+      }
+    }
     return {
       missingBackboneCount: missingCount,
       isCaOnly,
       completeBackboneCount: completeCount,
+      ...(atomGranularity ? { atomGranularity } : {}),
     };
   }
   const rawStructureText = struct.pdbText || struct.cifText || '';
@@ -300,10 +407,12 @@ function inspectArtifactBackboneCoverage(struct: StructureArtifact): {
         const isCaOnly =
           summary.isCaOnly ||
           (struct.atomGranularity === 'ca-only' && completeBackboneCount === 0);
+        const atomGranularity = struct.atomGranularity ?? summary.atomGranularity;
         return {
           missingBackboneCount: summary.missingBackboneCount,
           isCaOnly,
           completeBackboneCount,
+          ...(atomGranularity ? { atomGranularity } : {}),
         };
       }
     } catch {
@@ -315,12 +424,14 @@ function inspectArtifactBackboneCoverage(struct: StructureArtifact): {
       missingBackboneCount: struct.length,
       isCaOnly: true,
       completeBackboneCount: 0,
+      atomGranularity: 'ca-only',
     };
   }
   return {
     missingBackboneCount: 0,
     isCaOnly: false,
     completeBackboneCount: struct.length,
+    ...(struct.atomGranularity ? { atomGranularity: struct.atomGranularity } : {}),
   };
 }
 
@@ -533,12 +644,32 @@ export interface NodeBioProfile {
   missingBackboneCount?: number;
   /** True when the upstream structure is Cα-only (e.g. Genie 3 or a Cα-trace PDB). */
   isCaOnly?: boolean;
+  /** Atomic granularity of emitted coordinates when statically or dynamically known. */
+  atomGranularity?: AtomGranularity;
   /** True when the upstream generator is Genie 3 (for tailored Cα-only guidance). */
   fromGenie3?: boolean;
   /** True when the complex contains a locked target chain (e.g. de novo binder design). */
   hasLockedTarget?: boolean;
   /** True when the upstream sequence/structure originates from a natural/uploaded protein rather than a de novo generator. */
   fromNaturalProtein?: boolean;
+}
+
+export function toInferredArtifactProfile(p: NodeBioProfile): InferredArtifactProfile {
+  return {
+    entities: [...p.entities],
+    stoichiometry: p.stoichiometry,
+    chainCount: p.chainCount,
+    ...(p.proteinChainCount !== undefined ? { proteinChainCount: p.proteinChainCount } : {}),
+    estimatedTokens: p.estimatedTokens,
+    ...(p.looksLikeDnaSequence !== undefined ? { looksLikeDnaSequence: p.looksLikeDnaSequence } : {}),
+    ...(p.strippedNonProtein !== undefined ? { strippedNonProtein: [...p.strippedNonProtein] } : {}),
+    ...(p.missingBackboneCount !== undefined ? { missingBackboneCount: p.missingBackboneCount } : {}),
+    ...(p.isCaOnly !== undefined ? { isCaOnly: p.isCaOnly } : {}),
+    ...(p.atomGranularity !== undefined ? { atomGranularity: p.atomGranularity } : {}),
+    ...(p.fromGenie3 !== undefined ? { fromGenie3: p.fromGenie3 } : {}),
+    ...(p.hasLockedTarget !== undefined ? { hasLockedTarget: p.hasLockedTarget } : {}),
+    ...(p.fromNaturalProtein !== undefined ? { fromNaturalProtein: p.fromNaturalProtein } : {}),
+  };
 }
 
 const MULTICHAIN_RFD4_PRESETS = new Set(['ppi_pdl1', 'yaml_5o45_binder']);
@@ -872,17 +1003,14 @@ function parseContigTemplateSpans(contig: string): SimpleResidueSpan[] {
     if (!tok || /^\d+(?:-\d+)?$/.test(tok)) continue;
     // Skip RFD4 named de novo segment tokens like `h1:16-16P` or bare `/0`
     if (/^[A-Za-z][A-Za-z0-9_]*:\d+-\d+[A-Za-z]$/.test(tok)) continue;
-    // Require explicit chain prefix (single letter like A16-35 / A55 or colon form AA:10-20)
-    const m =
-      /^(?:([A-Za-z0-9_]+):|([A-Za-z_]))(-?\d+)[A-Za-z]?(?:-(?:[A-Za-z0-9_]+:|[A-Za-z_])?(-?\d+)[A-Za-z]?)?$/.exec(
-        tok,
-      );
-    if (!m) continue;
-    const chain = (m[1] ?? m[2] ?? '').toUpperCase();
-    const a = Number(m[3]);
-    const b = m[4] !== undefined ? Number(m[4]) : a;
-    if (!chain || !Number.isFinite(a) || !Number.isFinite(b)) continue;
-    out.push({ chain, start: Math.min(a, b), end: Math.max(a, b) });
+    if (!/^[A-Za-z]/.test(tok) && !tok.includes(':')) continue;
+    for (const r of parseResidueRangeTokens(tok)) {
+      out.push({
+        chain: r.chain.toUpperCase(),
+        start: Math.min(r.start, r.end),
+        end: Math.max(r.start, r.end),
+      });
+    }
   }
   return out;
 }
@@ -1155,6 +1283,8 @@ function inferNodeOutputProfile(
         diag.chainCount + (diag.hasNucleicAcids ? diag.nucleicAcidChains.length : 0),
       );
       const coverage = inspectArtifactBackboneCoverage(liveStruct);
+      const effectiveGranularity =
+        liveStruct.atomGranularity ?? (coverage.isCaOnly ? 'ca-only' : undefined);
       profile = {
         entities,
         stoichiometry: totalChains > 1 ? 'multimer' : 'monomer',
@@ -1163,6 +1293,7 @@ function inferNodeOutputProfile(
         estimatedTokens: liveStruct.length > 0 ? liveStruct.length : (bench?.approxTokens ?? 80),
         missingBackboneCount: coverage.missingBackboneCount,
         isCaOnly: coverage.isCaOnly,
+        ...(effectiveGranularity ? { atomGranularity: effectiveGranularity } : {}),
         ...(isNaturalPdb ? { fromNaturalProtein: true } : {}),
       };
     } else if ((mode === 'custom' || mode === 'pdb-id' || mode === 'alphafold-db') && pdbText.length > 0) {
@@ -1190,6 +1321,7 @@ function inferNodeOutputProfile(
           estimatedTokens: summary.nResidues > 0 ? summary.nResidues : (bench?.approxTokens ?? 80),
           missingBackboneCount: summary.missingBackboneCount,
           isCaOnly: summary.isCaOnly,
+          ...(summary.isCaOnly ? { atomGranularity: 'ca-only' as const } : {}),
           fromNaturalProtein: true,
         };
       } catch {
@@ -1481,6 +1613,7 @@ function inferNodeOutputProfile(
       chainCount,
       estimatedTokens,
       isCaOnly: true,
+      atomGranularity: 'ca-only',
       missingBackboneCount: estimatedTokens,
       fromGenie3: true,
       ...(isBinderTask ? { hasLockedTarget: true } : {}),
@@ -1691,13 +1824,226 @@ function inferNodeOutputProfile(
       chainCount: 1,
       estimatedTokens: est,
       isCaOnly: true,
+      atomGranularity: 'ca-only',
       missingBackboneCount: est,
+    };
+  } else if (node.adapterId === 'artios-backbone') {
+    const tpl = upstreamProfileForPort('structure');
+    const tplEdge = graph.edges.find((e) => e.toNode === node.id && e.toPort === 'structure');
+    const tplNode = tplEdge ? graph.nodes.find((n) => n.id === tplEdge.fromNode) : null;
+    const defaultLen = getSchemaDefaultLength('artios-backbone', 100);
+    const rawLen = Number(node.params.length ?? defaultLen);
+    const designedLen =
+      Number.isFinite(rawLen) && rawLen > 0 ? Math.max(30, Math.min(512, Math.round(rawLen))) : defaultLen;
+    const includeLigand = node.params.includeLigand !== false;
+    const liveStruct = outputsByNode?.[node.id]?.structure as StructureArtifact | undefined;
+
+    if (liveStruct && liveStruct.kind === 'StructureArtifact') {
+      const diag = liveStruct.diagnostics;
+      const entities = new Set<BioEntityKind>(['protein']);
+      if (diag?.hasLigands) entities.add('ligand');
+      const coverage = inspectArtifactBackboneCoverage(liveStruct);
+      const strippedSet = new Set<BioEntityKind>(tpl?.strippedNonProtein ?? []);
+      if (tpl) {
+        for (const e of tpl.entities) {
+          if (e !== 'protein' && !entities.has(e)) strippedSet.add(e);
+        }
+      }
+      profile = {
+        entities,
+        stoichiometry: (diag?.chainCount ?? 1) > 1 ? 'multimer' : 'monomer',
+        chainCount: Math.max(1, diag?.chainCount ?? 1),
+        proteinChainCount: Math.max(1, diag?.chainCount ?? 1),
+        estimatedTokens:
+          (liveStruct.length > 0 ? liveStruct.length : designedLen) +
+          (diag?.ligandNames.length ?? 0),
+        missingBackboneCount: coverage.missingBackboneCount,
+        isCaOnly: coverage.isCaOnly,
+        atomGranularity: liveStruct.atomGranularity ?? 'backbone4',
+        ...(strippedSet.size > 0 ? { strippedNonProtein: [...strippedSet] } : {}),
+      };
+    } else {
+      const entities = new Set<BioEntityKind>(['protein']);
+      let estimatedTokens = designedLen;
+      const tplInfo = tplNode
+        ? resolveTemplateArtifactsAndEntities({
+            contig: '',
+            hbondSelection: '',
+            tplNode,
+            outputsByNode,
+          })
+        : null;
+      if (includeLigand) {
+        if (tplInfo && tplInfo.retainedLigands.length > 0) {
+          entities.add('ligand');
+          estimatedTokens += tplInfo.retainedLigands.length;
+        } else if (tpl?.entities.has('ligand')) {
+          entities.add('ligand');
+          estimatedTokens += 1;
+        }
+      }
+      const strippedSet = new Set<BioEntityKind>(tpl?.strippedNonProtein ?? []);
+      if (tpl) {
+        for (const e of tpl.entities) {
+          if (e !== 'protein' && !entities.has(e)) strippedSet.add(e);
+        }
+      }
+      profile = {
+        entities,
+        stoichiometry: 'monomer',
+        chainCount: 1,
+        proteinChainCount: 1,
+        estimatedTokens,
+        isCaOnly: false,
+        missingBackboneCount: 0,
+        atomGranularity: 'backbone4',
+        ...(strippedSet.size > 0 ? { strippedNonProtein: [...strippedSet] } : {}),
+      };
+    }
+  } else if (node.adapterId === 'cg2all') {
+    const st = upstreamProfileForPort('structure');
+    const preserveLigands = node.params.preserveLigands !== false;
+    const liveStruct = outputsByNode?.[node.id]?.structure as StructureArtifact | undefined;
+
+    if (liveStruct && liveStruct.kind === 'StructureArtifact') {
+      const diag = liveStruct.diagnostics;
+      const entities = new Set<BioEntityKind>(['protein']);
+      if (diag?.hasLigands) entities.add('ligand');
+      if (diag?.hasNucleicAcids) entities.add('dna');
+      const protChains = Math.max(1, diag?.chainCount ?? st?.proteinChainCount ?? st?.chainCount ?? 1);
+      const naChains = diag?.hasNucleicAcids ? diag.nucleicAcidChains.length : 0;
+      const chainCount = Math.max(1, protChains + naChains);
+      const coverage = inspectArtifactBackboneCoverage(liveStruct);
+      const strippedSet = new Set<BioEntityKind>(st?.strippedNonProtein ?? []);
+      if (st) {
+        for (const e of st.entities) {
+          if (e !== 'protein' && !entities.has(e)) strippedSet.add(e);
+        }
+      }
+      profile = {
+        entities,
+        stoichiometry: chainCount > 1 ? 'multimer' : 'monomer',
+        chainCount,
+        proteinChainCount: protChains,
+        estimatedTokens: liveStruct.length > 0 ? liveStruct.length : (st?.estimatedTokens ?? 80),
+        missingBackboneCount: coverage.missingBackboneCount,
+        isCaOnly: coverage.isCaOnly,
+        atomGranularity: liveStruct.atomGranularity ?? 'all-atom',
+        ...(strippedSet.size > 0 ? { strippedNonProtein: [...strippedSet] } : {}),
+        ...(st?.hasLockedTarget ? { hasLockedTarget: true } : {}),
+        ...(st?.fromNaturalProtein ? { fromNaturalProtein: true } : {}),
+      };
+    } else {
+      const entities = new Set<BioEntityKind>(['protein']);
+      const strippedSet = new Set<BioEntityKind>(st?.strippedNonProtein ?? []);
+      const protChains = Math.max(1, st?.proteinChainCount ?? st?.chainCount ?? 1);
+      let chainCount = protChains;
+      if (st) {
+        if (preserveLigands) {
+          for (const e of st.entities) entities.add(e);
+          chainCount = Math.max(protChains, st.chainCount);
+        } else {
+          for (const e of st.entities) {
+            if (e !== 'protein') strippedSet.add(e);
+          }
+        }
+      }
+      profile = {
+        entities,
+        stoichiometry: chainCount > 1 ? 'multimer' : 'monomer',
+        chainCount,
+        proteinChainCount: protChains,
+        estimatedTokens: st?.estimatedTokens ?? 80,
+        isCaOnly: false,
+        missingBackboneCount: 0,
+        atomGranularity: 'all-atom',
+        ...(strippedSet.size > 0 ? { strippedNonProtein: [...strippedSet] } : {}),
+        ...(st?.hasLockedTarget ? { hasLockedTarget: true } : {}),
+        ...(st?.fromNaturalProtein ? { fromNaturalProtein: true } : {}),
+      };
+    }
+  } else if (node.adapterId === 'pulchra') {
+    const st = upstreamProfileForPort('structure');
+    const reconstructBb = node.params.reconstructBackbone !== false;
+    const reconstructSc = node.params.reconstructSidechains !== false;
+    const liveStruct = outputsByNode?.[node.id]?.structure as StructureArtifact | undefined;
+
+    if (liveStruct && liveStruct.kind === 'StructureArtifact') {
+      const diag = liveStruct.diagnostics;
+      const entities = new Set<BioEntityKind>(['protein']);
+      if (diag?.hasLigands) entities.add('ligand');
+      if (diag?.hasNucleicAcids) entities.add('dna');
+      const protChains = Math.max(1, diag?.chainCount ?? st?.proteinChainCount ?? st?.chainCount ?? 1);
+      const naChains = diag?.hasNucleicAcids ? diag.nucleicAcidChains.length : 0;
+      const chainCount = Math.max(1, protChains + naChains);
+      const coverage = inspectArtifactBackboneCoverage(liveStruct);
+      profile = {
+        entities,
+        stoichiometry: chainCount > 1 ? 'multimer' : 'monomer',
+        chainCount,
+        proteinChainCount: protChains,
+        estimatedTokens: liveStruct.length > 0 ? liveStruct.length : (st?.estimatedTokens ?? 80),
+        missingBackboneCount: coverage.missingBackboneCount,
+        isCaOnly: coverage.isCaOnly,
+        atomGranularity:
+          liveStruct.atomGranularity ??
+          (reconstructBb ? (reconstructSc ? 'all-atom' : 'backbone4') : 'ca-only'),
+        ...(st?.strippedNonProtein ? { strippedNonProtein: st.strippedNonProtein } : {}),
+        ...(st?.hasLockedTarget ? { hasLockedTarget: true } : {}),
+        ...(st?.fromNaturalProtein ? { fromNaturalProtein: true } : {}),
+      };
+    } else {
+      const entities = new Set<BioEntityKind>(st ? [...st.entities] : ['protein']);
+      const protChains = Math.max(1, st?.proteinChainCount ?? st?.chainCount ?? 1);
+      const chainCount = Math.max(protChains, st?.chainCount ?? 1);
+      const atomGranularity: AtomGranularity = reconstructBb
+        ? reconstructSc
+          ? 'all-atom'
+          : 'backbone4'
+        : (st?.atomGranularity ?? (st?.isCaOnly ? 'ca-only' : 'backbone4'));
+      profile = {
+        entities,
+        stoichiometry: chainCount > 1 ? 'multimer' : 'monomer',
+        chainCount,
+        proteinChainCount: protChains,
+        estimatedTokens: st?.estimatedTokens ?? 80,
+        isCaOnly: reconstructBb ? false : Boolean(st?.isCaOnly),
+        missingBackboneCount: reconstructBb ? 0 : (st?.missingBackboneCount ?? 0),
+        atomGranularity,
+        ...(st?.strippedNonProtein ? { strippedNonProtein: st.strippedNonProtein } : {}),
+        ...(st?.hasLockedTarget ? { hasLockedTarget: true } : {}),
+        ...(st?.fromNaturalProtein ? { fromNaturalProtein: true } : {}),
+      };
+    }
+  } else if (node.adapterId === 'artios-potts') {
+    const st = upstreamProfileForPort('structure');
+    const entities = new Set<BioEntityKind>(['protein']);
+    if (st) {
+      for (const e of st.entities) {
+        if (e !== 'protein') entities.add(e);
+      }
+    }
+    const proteinChainCount = Math.max(1, st?.proteinChainCount ?? st?.chainCount ?? 1);
+    const proteinStoichiometry: 'monomer' | 'multimer' =
+      proteinChainCount > 1 ? 'multimer' : 'monomer';
+    const hasLockedTarget =
+      Boolean(st?.hasLockedTarget) ||
+      (proteinStoichiometry === 'multimer' && Boolean(String(node.params.fixedPositions ?? '').trim()));
+    profile = {
+      entities,
+      stoichiometry: proteinStoichiometry,
+      chainCount: proteinChainCount,
+      proteinChainCount,
+      estimatedTokens: st?.estimatedTokens ?? 80,
+      ...(st?.strippedNonProtein ? { strippedNonProtein: st.strippedNonProtein } : {}),
+      ...(hasLockedTarget ? { hasLockedTarget: true } : {}),
     };
   } else if (
     node.adapterId === 'web-protein-mpnn' ||
     node.adapterId === 'ligandmpnn' ||
     node.adapterId === 'lasermpnn' ||
-    node.adapterId === 'antifold-esmif1'
+    node.adapterId === 'antifold-esmif1' ||
+    node.adapterId === 'proton-pottsmpnn'
   ) {
     const st = upstreamProfileForPort('structure');
     const strippedSet = new Set<BioEntityKind>(st?.strippedNonProtein ?? []);
@@ -2045,15 +2391,26 @@ const STRUCTURE_ORIGIN_ADAPTERS = new Set([
   'proteina',
   'sid-protein',
   'genie2',
+  'artios-backbone',
+  'cg2all',
+  'pulchra',
   'localfold-af2',
 ]);
 
-function hasUpstreamStructureOrigin(graph: WorkflowGraph, targetNodeId: string): boolean {
+function hasUpstreamStructureOrigin(
+  graph: WorkflowGraph,
+  targetNodeId: string,
+  onlyToPort?: string,
+): boolean {
   const visited = new Set<string>([targetNodeId]);
   const queue: string[] = [];
   const nodeById = new Map(graph.nodes.map((n) => [n.id, n]));
   for (const e of graph.edges) {
-    if (e.toNode === targetNodeId && !visited.has(e.fromNode)) {
+    if (
+      e.toNode === targetNodeId &&
+      (!onlyToPort || e.toPort === onlyToPort) &&
+      !visited.has(e.fromNode)
+    ) {
       queue.push(e.fromNode);
     }
   }
@@ -2086,7 +2443,7 @@ export function extractUpstreamHoloHints(
   const ligands = new Set<string>();
   const dnas = new Set<string>();
   const visited = new Set<string>();
-  const queue = [targetNodeId];
+  const queue: Array<{ id: string; dropNucleic: boolean }> = [{ id: targetNodeId, dropNucleic: false }];
   const nodeById = new Map(graph.nodes.map((n) => [n.id, n]));
   let needs7m5wFallback = false;
 
@@ -2103,12 +2460,14 @@ export function extractUpstreamHoloHints(
 
   while (queue.length > 0) {
     const cur = queue.shift()!;
-    if (visited.has(cur)) continue;
-    visited.add(cur);
-    const n = nodeById.get(cur);
+    const visitKey = `${cur.id}:${cur.dropNucleic ? 1 : 0}`;
+    if (visited.has(visitKey)) continue;
+    visited.add(visitKey);
+    const n = nodeById.get(cur.id);
     let skipUpstreamEdges = false;
+    let childDropNucleic = cur.dropNucleic;
 
-    if (n && cur !== targetNodeId) {
+    if (n && cur.id !== targetNodeId) {
       if (n.adapterId === 'pdb-input') {
         const mode = String(n.params.mode ?? 'demo-bundle');
         const bmId = String(n.params.benchmarkId ?? '').trim();
@@ -2121,15 +2480,17 @@ export function extractUpstreamHoloHints(
 
         if (liveStruct && liveStruct.kind === 'StructureArtifact') {
           addFilteredLigands(liveStruct.diagnostics?.ligandNames, filterOpts);
-          const liveText = liveStruct.cifText || liveStruct.pdbText || '';
-          const liveDnas = liveText ? extractNucleicAcidSequencesFromStructureText(liveText) : [];
-          for (const seq of liveDnas) dnas.add(seq);
-          if (
-            bm?.id === 'rfd4_7m5w_bdna' &&
-            liveDnas.length === 0 &&
-            (!liveStruct.diagnostics || liveStruct.diagnostics.hasNucleicAcids)
-          ) {
-            needs7m5wFallback = true;
+          if (!cur.dropNucleic) {
+            const liveText = liveStruct.cifText || liveStruct.pdbText || '';
+            const liveDnas = liveText ? extractNucleicAcidSequencesFromStructureText(liveText) : [];
+            for (const seq of liveDnas) dnas.add(seq);
+            if (
+              bm?.id === 'rfd4_7m5w_bdna' &&
+              liveDnas.length === 0 &&
+              (!liveStruct.diagnostics || liveStruct.diagnostics.hasNucleicAcids)
+            ) {
+              needs7m5wFallback = true;
+            }
           }
         } else if (mode !== 'demo-bundle' && rawPdbText.length > 0) {
           let effectiveText = rawPdbText;
@@ -2146,17 +2507,19 @@ export function extractUpstreamHoloHints(
           } catch {
             /* ignore malformed un-run pdbText */
           }
-          const textDnas = extractNucleicAcidSequencesFromStructureText(effectiveText);
-          for (const seq of textDnas) dnas.add(seq);
-          if (bm?.id === 'rfd4_7m5w_bdna' && textDnas.length === 0) {
-            needs7m5wFallback = true;
+          if (!cur.dropNucleic) {
+            const textDnas = extractNucleicAcidSequencesFromStructureText(effectiveText);
+            for (const seq of textDnas) dnas.add(seq);
+            if (bm?.id === 'rfd4_7m5w_bdna' && textDnas.length === 0) {
+              needs7m5wFallback = true;
+            }
           }
         } else if (mode !== 'demo-bundle') {
           const crop = rawCrop || String(bm?.cropSegments ?? '').trim();
           if (crop) {
             addFilteredLigands(summarizeCropSegments(crop).ligandNames, filterOpts);
           }
-          if (bm?.id === 'rfd4_7m5w_bdna') {
+          if (!cur.dropNucleic && bm?.id === 'rfd4_7m5w_bdna') {
             needs7m5wFallback = true;
           }
         }
@@ -2172,9 +2535,11 @@ export function extractUpstreamHoloHints(
 
         if (liveStruct && liveStruct.kind === 'StructureArtifact') {
           addFilteredLigands(liveStruct.diagnostics?.ligandNames, filterOpts);
-          const liveText = liveStruct.cifText || liveStruct.pdbText || '';
-          const liveDnas = liveText ? extractNucleicAcidSequencesFromStructureText(liveText) : [];
-          for (const seq of liveDnas) dnas.add(seq);
+          if (!cur.dropNucleic) {
+            const liveText = liveStruct.cifText || liveStruct.pdbText || '';
+            const liveDnas = liveText ? extractNucleicAcidSequencesFromStructureText(liveText) : [];
+            for (const seq of liveDnas) dnas.add(seq);
+          }
           // When RFD4 has a live output with diagnostics, prefer its live entities over ignored/older templates
           if (liveStruct.diagnostics && mode === 'preset') {
             skipUpstreamEdges = true;
@@ -2185,7 +2550,7 @@ export function extractUpstreamHoloHints(
           const presetId = String(n.params.presetId ?? '');
           if (LIGAND_RFD4_PRESETS.has(presetId)) {
             ligands.add('SAM');
-          } else if (DNA_RFD4_PRESETS.has(presetId)) {
+          } else if (!cur.dropNucleic && DNA_RFD4_PRESETS.has(presetId)) {
             needs7m5wFallback = true;
           }
         } else if (mode === 'unconditional') {
@@ -2215,18 +2580,38 @@ export function extractUpstreamHoloHints(
           }
           if (liveStruct && liveStruct.kind === 'StructureArtifact') {
             addFilteredLigands(liveStruct.diagnostics?.ligandNames, filterOpts);
-            const liveText = liveStruct.cifText || liveStruct.pdbText || '';
-            const liveDnas = liveText ? extractNucleicAcidSequencesFromStructureText(liveText) : [];
-            for (const seq of liveDnas) dnas.add(seq);
+            if (!cur.dropNucleic) {
+              const liveText = liveStruct.cifText || liveStruct.pdbText || '';
+              const liveDnas = liveText ? extractNucleicAcidSequencesFromStructureText(liveText) : [];
+              for (const seq of liveDnas) dnas.add(seq);
+            }
           }
+        }
+      } else if (n.adapterId === 'artios-backbone') {
+        const liveStruct = outputsByNode?.[n.id]?.structure as StructureArtifact | undefined;
+        if (n.params.includeLigand === false) {
+          skipUpstreamEdges = true;
+        } else if (liveStruct && liveStruct.kind === 'StructureArtifact') {
+          addFilteredLigands(liveStruct.diagnostics?.ligandNames);
+          skipUpstreamEdges = true;
+        } else {
+          // ArtiosBackbone preserves HETATM ligands only (never DNA/RNA ATOM chains)
+          childDropNucleic = true;
+        }
+      } else if (n.adapterId === 'cg2all') {
+        if (n.params.preserveLigands === false) {
+          skipUpstreamEdges = true;
         }
       }
     }
 
     if (!skipUpstreamEdges) {
       for (const e of graph.edges) {
-        if (e.toNode === cur && !visited.has(e.fromNode)) {
-          queue.push(e.fromNode);
+        if (e.toNode === cur.id) {
+          const nextKey = `${e.fromNode}:${childDropNucleic ? 1 : 0}`;
+          if (!visited.has(nextKey)) {
+            queue.push({ id: e.fromNode, dropNucleic: childDropNucleic });
+          }
         }
       }
     }
@@ -2248,22 +2633,68 @@ export interface BioFoldLimitOptions {
   resolveNodeFoldLimits?: (node: WorkflowNode) => { maxFoldResidues?: number | null; isHostGpu?: boolean } | undefined;
 }
 
-/**
- * Layer 1: Static biological capability validation across the workflow graph.
- * Accepts optional materialized `outputsByNode` to inspect live `StructureArtifact.diagnostics`.
- * Returns actionable warnings/errors with 1-click fixes for biological modality mismatches.
- */
-export function validateBioCapabilities(
+export function classifyBioDiagnosticCategory(
+  code: string,
+  message = '',
+): BioDiagnosticCategory {
+  if (
+    code.includes('token-ceiling') ||
+    code.includes('steps') ||
+    code.startsWith('param-warn-below')
+  ) {
+    return 'compute-limit';
+  }
+  if (code.includes('msa')) return 'msa';
+  if (code.includes('multimer') || code.includes('stoichiometry')) return 'stoichiometry';
+  if (code.includes('numbering')) return 'numbering';
+  if (
+    code.includes('backbone') ||
+    code.includes('ca-only') ||
+    code.includes('propagation') ||
+    code === 'mpnn-non-protein-stripped'
+  ) {
+    return 'backbone';
+  }
+  if (
+    code.includes('dna') ||
+    code.includes('rna') ||
+    code.includes('nucleic') ||
+    /\b(?:DNA|RNA)\b/.test(message)
+  ) {
+    return 'nucleic';
+  }
+  if (
+    code.includes('ligand') ||
+    code.includes('holo') ||
+    code.includes('apo') ||
+    code.startsWith('gnina-') ||
+    code === 'crop-dropped-ligands' ||
+    code === 'artios-potts-no-context-atoms'
+  ) {
+    return 'ligand';
+  }
+  return 'conditioning';
+}
+
+type RawBioIssue = BioCompatibilityIssue & {
+  category?: BioDiagnosticCategory;
+  affectedPorts?: string[];
+  metadata?: Record<string, unknown>;
+};
+
+function validateBioCapabilitiesCore(
   graph: WorkflowGraph,
   outputsByNode?: Record<string, Record<string, CanonicalArtifact>>,
   foldLimitOpts?: BioFoldLimitOptions,
-): BioCompatibilityIssue[] {
-  const issues: BioCompatibilityIssue[] = [];
+): { issues: BioDiagnostic[]; nodeProfiles: Record<string, InferredArtifactProfile> } {
+  const issues: RawBioIssue[] = [];
+  const nodeProfiles: Record<string, InferredArtifactProfile> = {};
   const cache = new Map<string, NodeBioProfile>();
   const visiting = new Set<string>();
 
   for (const node of graph.nodes) {
     const ownProfile = inferNodeOutputProfile(node, graph, cache, visiting, outputsByNode);
+    nodeProfiles[node.id] = toInferredArtifactProfile(ownProfile);
 
     // Generic schema-driven `field.warnBelow` guardrails (respecting `field.modes` & `warnBelow.modes`)
     const manifest = ADAPTER_REGISTRY[node.adapterId];
@@ -2768,11 +3199,52 @@ export function validateBioCapabilities(
       }
     }
 
+    if (node.adapterId === 'artios-backbone') {
+      const rawMotifContig = String(node.params.motifContig ?? '').trim();
+      const tplEdge = graph.edges.find((e) => e.toNode === node.id && e.toPort === 'structure');
+      const tplNode = tplEdge ? graph.nodes.find((n) => n.id === tplEdge.fromNode) : null;
+      if (rawMotifContig && !tplNode) {
+        issues.push({
+          severity: 'error',
+          code: 'artios-backbone-missing-template',
+          nodeId: node.id,
+          affectedPorts: ['structure'],
+          message: `${node.label ?? 'ArtiosBackbone'} has motifContig "${rawMotifContig}" configured without an upstream structure input on its "structure" port (connect a PDB/structure node or clear motifContig for unconditional generation).`,
+        });
+      } else if (
+        rawMotifContig &&
+        tplNode?.adapterId === 'pdb-input' &&
+        String(tplNode.params.mode ?? 'demo-bundle') !== 'demo-bundle'
+      ) {
+        const cropSpec = String(tplNode.params.cropSegments ?? '').trim();
+        const cropSpans = cropSpec ? parseProteinCropSpans(cropSpec) : [];
+        const motifSpans = parseContigTemplateSpans(rawMotifContig);
+        if (cropSpans.length > 0 && motifSpans.length > 0) {
+          const completelyDisjoint = !residueSpansOverlapAny(motifSpans, cropSpans);
+          const uncoveredInCrop = completelyDisjoint
+            ? []
+            : findUncoveredSpansOnCoveredChains(motifSpans, cropSpans);
+          if (completelyDisjoint || uncoveredInCrop.length > 0) {
+            issues.push({
+              severity: 'warning',
+              code: 'motif-span-disjoint-from-crop',
+              nodeId: node.id,
+              message: completelyDisjoint
+                ? `${node.label ?? 'ArtiosBackbone'} motifContig "${rawMotifContig}" is completely disjoint from upstream cropSegments "${cropSpec}".`
+                : `${node.label ?? 'ArtiosBackbone'} motifContig "${rawMotifContig}" includes residue(s) ${uncoveredInCrop.join(', ')} outside upstream cropSegments "${cropSpec}".`,
+            });
+          }
+        }
+      }
+    }
+
     const isFullBackboneConsumer =
       (node.adapterId === 'web-protein-mpnn' &&
         String(node.params.family ?? 'solublempnn') !== 'ca') ||
       node.adapterId === 'ligandmpnn' ||
       node.adapterId === 'lasermpnn' ||
+      node.adapterId === 'artios-potts' ||
+      node.adapterId === 'proton-pottsmpnn' ||
       node.adapterId === 'antifold-esmif1' ||
       node.adapterId === 'thermompnn' ||
       node.adapterId === 'gnina';
@@ -2787,32 +3259,37 @@ export function validateBioCapabilities(
             node.label ??
             (node.adapterId === 'web-protein-mpnn'
               ? 'ProteinMPNN'
-              : node.adapterId === 'antifold-esmif1'
-                ? String(node.params.variant ?? 'antifold') === 'esmif1'
-                  ? 'ESM-IF1'
-                  : 'AntiFold'
-                : node.adapterId);
+              : node.adapterId === 'artios-potts'
+                ? 'ArtiosPotts'
+                : node.adapterId === 'proton-pottsmpnn'
+                  ? 'ProtonPottsMPNN'
+                  : node.adapterId === 'antifold-esmif1'
+                    ? String(node.params.variant ?? 'antifold') === 'esmif1'
+                      ? 'ESM-IF1'
+                      : 'AntiFold'
+                    : node.adapterId);
           const srcName = up.fromGenie3 ? 'Genie 3' : 'Upstream structure';
           let msg: string;
           if (node.adapterId === 'web-protein-mpnn') {
             msg = up.fromGenie3
-              ? `Genie 3 outputs Cα-only coordinates, whereas ${consumerName} requires full backbone coordinates. Switch to Cα-ProteinMPNN.`
+              ? `Genie 3 outputs Cα-only coordinates, whereas ${consumerName} requires full backbone coordinates. Switch to Cα-ProteinMPNN or insert PULCHRA / cg2all.`
               : up.isCaOnly
-                ? `Upstream structure is Cα-only, whereas ${consumerName} requires full backbone coordinates. Switch to Cα-ProteinMPNN.`
+                ? `Upstream structure is Cα-only, whereas ${consumerName} requires full backbone coordinates. Switch to Cα-ProteinMPNN or insert PULCHRA / cg2all.`
                 : `Upstream structure has ${up.missingBackboneCount} residue(s) with incomplete backbone coordinates — ${consumerName} requires full backbone coordinates. Switch to Cα-ProteinMPNN.`;
           } else if (node.adapterId === 'thermompnn') {
             msg = up.isCaOnly
-              ? `${srcName} outputs Cα-only coordinates, whereas ${consumerName} requires full N/CA/C/O backbone atoms. Use a full-backbone generator or refold via LocalFold first.`
+              ? `${srcName} outputs Cα-only coordinates, whereas ${consumerName} requires full N/CA/C/O backbone atoms. Insert PULCHRA / cg2all, use a full-backbone generator, or refold via LocalFold first.`
               : `Upstream structure has ${up.missingBackboneCount} residue(s) with incomplete backbone coordinates — ${consumerName} requires full N/CA/C/O backbone coordinates.`;
           } else {
             msg = up.isCaOnly
-              ? `${srcName} outputs Cα-only coordinates, whereas ${consumerName} requires full N/CA/C/O backbone atoms. Switch upstream to a full-backbone generator (RFD4-Proteina, RFdiffusion3, RFdiffusion, ProtPardelle-1c, BoltzGen-1, or La-Proteina) or replace ${consumerName} with Cα-ProteinMPNN.`
+              ? `${srcName} outputs Cα-only coordinates, whereas ${consumerName} requires full N/CA/C/O backbone atoms. Insert PULCHRA or cg2all downstream, switch upstream to a full-backbone generator (RFD4-Proteina, RFdiffusion3, RFdiffusion, ProtPardelle-1c, BoltzGen-1, ArtiosBackbone, or La-Proteina), or replace ${consumerName} with Cα-ProteinMPNN.`
               : `Upstream structure has ${up.missingBackboneCount} residue(s) with incomplete backbone coordinates — ${consumerName} requires full N/CA/C/O backbone coordinates.`;
           }
           issues.push({
             severity: up.isCaOnly ? 'error' : 'warning',
             code: 'mpnn-ca-only-backbone',
             nodeId: node.id,
+            affectedPorts: ['structure'],
             message: msg,
             ...(node.adapterId === 'web-protein-mpnn'
               ? {
@@ -2829,18 +3306,21 @@ export function validateBioCapabilities(
       }
     }
 
-    if (node.adapterId === 'web-protein-mpnn') {
+    if (node.adapterId === 'web-protein-mpnn' || node.adapterId === 'proton-pottsmpnn') {
       const edge = graph.edges.find((e) => e.toNode === node.id && e.toPort === 'structure');
       const src = edge ? graph.nodes.find((n) => n.id === edge.fromNode) : null;
       if (src) {
         const up = inferNodeOutputProfile(src, graph, cache, visiting, outputsByNode);
         if (up.entities.has('ligand') || up.entities.has('dna') || up.entities.has('rna')) {
           const nonProt = [...up.entities].filter((e) => e !== 'protein').join('/');
+          const defaultLabel =
+            node.adapterId === 'proton-pottsmpnn' ? 'ProtonPottsMPNN' : 'ProteinMPNN';
           issues.push({
             severity: 'warning',
             code: 'mpnn-non-protein-stripped',
             nodeId: node.id,
-            message: `${node.label ?? 'ProteinMPNN'} designs protein chains only — upstream ${nonProt.toUpperCase()} coordinates will be ignored during inverse folding.`,
+            affectedPorts: ['structure'],
+            message: `${node.label ?? defaultLabel} designs protein chains only — upstream ${nonProt.toUpperCase()} coordinates will be ignored during inverse folding.`,
           });
         }
       }
@@ -2875,6 +3355,7 @@ export function validateBioCapabilities(
             src.adapterId === 'rfdiffusion' ||
             src.adapterId === 'boltzgen' ||
             src.adapterId === 'la-proteina' ||
+            src.adapterId === 'artios-backbone' ||
             src.adapterId === 'proteina' ||
             src.adapterId === 'sid-protein' ||
             src.adapterId === 'genie2' ||
@@ -2965,15 +3446,24 @@ export function validateBioCapabilities(
       }
     }
 
-    if (node.adapterId === 'ligandmpnn' || node.adapterId === 'lasermpnn') {
+    if (
+      node.adapterId === 'ligandmpnn' ||
+      node.adapterId === 'lasermpnn' ||
+      node.adapterId === 'artios-potts'
+    ) {
       const useLigCtx =
-        node.adapterId === 'lasermpnn' ? true : node.params.useLigandContext !== false;
+        node.adapterId === 'lasermpnn'
+          ? true
+          : node.adapterId === 'artios-potts'
+            ? Number(node.params.cfgScale ?? 0) > 0 || Number(node.params.ligandCutoff ?? 0) > 0
+            : node.params.useLigandContext !== false;
       if (useLigCtx) {
         const edge = graph.edges.find((e) => e.toNode === node.id && e.toPort === 'structure');
         const src = edge ? graph.nodes.find((n) => n.id === edge.fromNode) : null;
         if (src) {
           const up = inferNodeOutputProfile(src, graph, cache, visiting, outputsByNode);
           const hasNonProt = up.entities.has('ligand') || up.entities.has('dna') || up.entities.has('rna');
+          let emittedCropDrop = false;
           if (!hasNonProt && src.adapterId === 'pdb-input') {
             const cropSpec = String(src.params.cropSegments ?? '').trim();
             if (cropSpec) {
@@ -2995,6 +3485,7 @@ export function validateBioCapabilities(
                   severity: 'warning',
                   code: 'crop-dropped-ligands',
                   nodeId: node.id,
+                  affectedPorts: ['structure'],
                   message: `${node.label ?? node.adapterId} has ligand context enabled, but upstream crop "${cropSpec}" dropped ${droppedLigands.join(', ')} (running apo protein-only).`,
                   fix: {
                     label: `Keep ${droppedLigands.join(', ')} in crop`,
@@ -3002,8 +3493,23 @@ export function validateBioCapabilities(
                     paramsPatch: { cropSegments: keepSpec },
                   },
                 });
+                emittedCropDrop = true;
               }
             }
+          }
+          if (
+            node.adapterId === 'artios-potts' &&
+            !hasNonProt &&
+            !emittedCropDrop &&
+            !(src.adapterId === 'pdb-input' && String(src.params.mode ?? 'demo-bundle') === 'demo-bundle')
+          ) {
+            issues.push({
+              severity: 'warning',
+              code: 'artios-potts-no-context-atoms',
+              nodeId: node.id,
+              affectedPorts: ['structure'],
+              message: `${node.label ?? 'ArtiosPotts'} has ligand/context conditioning enabled (cfgScale=${Number(node.params.cfgScale ?? 0)}, ligandCutoff=${Number(node.params.ligandCutoff ?? 0)} Å), but upstream "${src.label ?? src.id}" has no non-protein ligands or nucleic acids (conditioning signal will be inactive).`,
+            });
           }
 
           // #82: Warn LASErMPNN strictly when an organic-ligand HETATM lacks explicit hydrogens
@@ -3329,6 +3835,16 @@ export function validateBioCapabilities(
       } else {
         const src = graph.nodes.find((n) => n.id === structEdge.fromNode);
         if (src) {
+          const upGnina = inferNodeOutputProfile(src, graph, cache, visiting, outputsByNode);
+          if (!upGnina.isCaOnly && upGnina.atomGranularity === 'backbone4') {
+            issues.push({
+              severity: 'error',
+              code: 'gnina-backbone-only-receptor',
+              nodeId: node.id,
+              affectedPorts: ['structure'],
+              message: `${node.label ?? 'GNINA 1.3'} requires all-atom receptor coordinates (including side chains), whereas "${src.label ?? src.id}" outputs 4-atom backbone coordinates only. Insert PULCHRA or cg2all downstream before GNINA 1.3.`,
+            });
+          }
           const liveStruct = outputsByNode?.[src.id]?.[structEdge.fromPort] as StructureArtifact | undefined;
           let ligandNames: string[] | null = null;
           let knownApo = false;
@@ -3526,19 +4042,60 @@ export function validateBioCapabilities(
         const liveX0 = tplNode
           ? (outputsByNode?.[tplNode.id]?.structure as StructureArtifact | undefined)
           : undefined;
+        const x0Profile = tplNode
+          ? inferNodeOutputProfile(tplNode, graph, cache, visiting, outputsByNode)
+          : null;
+        let inlineGranularity: AtomGranularity | undefined;
+        if (!tplNode && inlineTplText.length > 0) {
+          try {
+            inlineGranularity = getCachedStructureBioSummary(inlineTplText).atomGranularity;
+          } catch {
+            inlineGranularity = undefined;
+          }
+        }
+        let pdbStaticGranularity: AtomGranularity | undefined;
+        if (
+          !liveX0 &&
+          tplNode?.adapterId === 'pdb-input' &&
+          String(tplNode.params.mode ?? 'demo-bundle') !== 'demo-bundle'
+        ) {
+          const tplRawPdb = String(tplNode.params.pdbText ?? '').trim();
+          if (tplRawPdb) {
+            try {
+              pdbStaticGranularity = getCachedStructureBioSummary(
+                tplRawPdb,
+                String(tplNode.params.cropSegments ?? '').trim(),
+              ).atomGranularity;
+            } catch {
+              pdbStaticGranularity = undefined;
+            }
+          }
+        }
+        const liveX0Granularity = liveX0
+          ? (liveX0.atomGranularity ?? inspectArtifactBackboneCoverage(liveX0).atomGranularity)
+          : undefined;
+        const x0Granularity =
+          liveX0Granularity ??
+          x0Profile?.atomGranularity ??
+          pdbStaticGranularity ??
+          inlineGranularity ??
+          (x0Profile?.isCaOnly ? 'ca-only' : undefined);
+        const x0Label = liveX0?.label ?? tplNode?.label ?? tplNode?.id ?? 'uploaded template';
         if (!hasAnyTemplate) {
           issues.push({
             severity: 'error',
             code: 'bioemu2-propagation-missing-structure',
             nodeId: node.id,
+            affectedPorts: ['template'],
             message: `${modelDisplay} MD propagation requires an all-atom starting structure. Connect a Fold, PULCHRA, cg2all, or PDB node to the template port, or upload a PDB/mmCIF in the inspector.`,
           });
-        } else if (liveX0?.atomGranularity && liveX0.atomGranularity !== 'all-atom') {
+        } else if (x0Granularity && x0Granularity !== 'all-atom') {
           issues.push({
             severity: 'error',
             code: 'bioemu2-propagation-not-all-atom',
             nodeId: node.id,
-            message: `${modelDisplay} MD propagation requires an all-atom starting structure, but "${liveX0.label}" is ${liveX0.atomGranularity}. Rebuild side chains first (PULCHRA or cg2all), or connect a Fold / PDB node.`,
+            affectedPorts: ['template'],
+            message: `${modelDisplay} MD propagation requires an all-atom starting structure, but "${x0Label}" is ${x0Granularity}. Rebuild side chains first (PULCHRA or cg2all), or connect a Fold / PDB node.`,
           });
         }
       } else if (hasAnyTemplate && !isLocalFoldTemplateCapable(modelId)) {
@@ -3743,13 +4300,21 @@ export function validateBioCapabilities(
         const hasUpstreamHoloHints = hintLigands.length > 0 || hintDnas.length > 0;
         const cfgLigands = lfCfg.ligandCcdCodes;
         const cfgDnas = lfCfg.dnaSeqs;
+        const cfgRnas = lfCfg.rnaSeqs;
+        const cfgSmiles = lfCfg.ligandSmiles;
 
         if (hasUpstreamHoloHints) {
+          const allowPropagationSmilesProxy =
+            meta.family === 'bioemu2' &&
+            isPropagation &&
+            cfgSmiles.length > 0 &&
+            cfgLigands.length === 0;
           const cfgLigSet = new Set(cfgLigands.map((c) => c.toUpperCase()));
           const hintLigSet = new Set(hintLigands.map((c) => c.toUpperCase()));
           const ligandsMatch =
-            cfgLigSet.size === hintLigSet.size &&
-            [...hintLigSet].every((c) => cfgLigSet.has(c));
+            allowPropagationSmilesProxy ||
+            (cfgLigSet.size === hintLigSet.size &&
+              [...hintLigSet].every((c) => cfgLigSet.has(c)));
           const cfgDnaSet = new Set(cfgDnas.map((s) => s.toUpperCase()));
           const hintDnaSet = new Set(hintDnas.map((s) => s.toUpperCase()));
           const dnasMatch =
@@ -3759,7 +4324,11 @@ export function validateBioCapabilities(
           if (!ligandsMatch || !dnasMatch) {
             const cfgDesc = [
               cfgLigands.length > 0 ? cfgLigands.join(', ') : '',
+              cfgSmiles.length > 0
+                ? `${cfgSmiles.length} ligand SMILES`
+                : '',
               cfgDnas.length > 0 ? `${cfgDnas.length} DNA strand${cfgDnas.length === 1 ? '' : 's'}` : '',
+              cfgRnas.length > 0 ? `${cfgRnas.length} RNA strand${cfgRnas.length === 1 ? '' : 's'}` : '',
             ]
               .filter(Boolean)
               .join(' + ');
@@ -3787,12 +4356,19 @@ export function validateBioCapabilities(
           }
         } else if (
           nonProtEntities.size === 0 &&
-          hasUpstreamStructureOrigin(graph, node.id) &&
-          (cfgLigands.length > 0 || cfgDnas.length > 0)
+          hasUpstreamStructureOrigin(graph, node.id, 'sequences') &&
+          (cfgLigands.length > 0 ||
+            cfgDnas.length > 0 ||
+            cfgRnas.length > 0 ||
+            cfgSmiles.length > 0)
         ) {
           const cfgDesc = [
             cfgLigands.length > 0 ? cfgLigands.join(', ') : '',
+            cfgSmiles.length > 0
+              ? `${cfgSmiles.length} ligand SMILES`
+              : '',
             cfgDnas.length > 0 ? `${cfgDnas.length} DNA strand${cfgDnas.length === 1 ? '' : 's'}` : '',
+            cfgRnas.length > 0 ? `${cfgRnas.length} RNA strand${cfgRnas.length === 1 ? '' : 's'}` : '',
           ]
             .filter(Boolean)
             .join(' + ');
@@ -3804,7 +4380,12 @@ export function validateBioCapabilities(
             fix: {
               label: 'Clear stale holo params',
               nodeId: node.id,
-              paramsPatch: { ligandCcdCodes: '', dnaSequences: '' },
+              paramsPatch: {
+                ligandCcdCodes: '',
+                dnaSequences: '',
+                ...(cfgRnas.length > 0 ? { rnaSequences: '' } : {}),
+                ...(cfgSmiles.length > 0 ? { ligandSmiles: '' } : {}),
+              },
             },
           });
         }
@@ -3827,7 +4408,7 @@ export function validateBioCapabilities(
       }
 
       const msaMode = String(node.params.msaMode ?? 'single');
-      if (msaMode === 'single' && meta.family !== 'esmfold2') {
+      if (msaMode === 'single' && meta.family !== 'esmfold2' && !isPropagation) {
         if (up.stoichiometry === 'multimer' && up.hasLockedTarget) {
           issues.push({
             severity: 'warning',
@@ -3903,30 +4484,131 @@ export function validateBioCapabilities(
     }
   }
 
-  return issues;
+  const diagnostics: BioDiagnostic[] = issues.map((issue) => ({
+    ...issue,
+    category: issue.category ?? classifyBioDiagnosticCategory(issue.code, issue.message),
+  }));
+  return { issues: diagnostics, nodeProfiles };
+}
+
+export function validateBioCapabilitiesReport(
+  graph: WorkflowGraph,
+  outputsByNode?: Record<string, Record<string, CanonicalArtifact>>,
+  foldLimitOpts?: BioFoldLimitOptions,
+): BioValidationReport {
+  const { issues, nodeProfiles } = validateBioCapabilitiesCore(graph, outputsByNode, foldLimitOpts);
+  let errorCount = 0;
+  let warningCount = 0;
+  for (const issue of issues) {
+    if (issue.severity === 'error') errorCount++;
+    else warningCount++;
+  }
+  return {
+    ok: errorCount === 0,
+    errorCount,
+    warningCount,
+    issues,
+    nodeProfiles,
+  };
 }
 
 /**
- * Layer 2: Pre-dispatch runtime input guard executed in scheduler.ts BEFORE
- * spawning a WebGPU worker or downloading 97–612 MB of weights.
+ * Layer 1: Static biological capability validation across the workflow graph.
+ * Accepts optional materialized `outputsByNode` to inspect live `StructureArtifact.diagnostics`.
+ * Returns actionable warnings/errors with 1-click fixes for biological modality mismatches.
  */
-export function validateRuntimeNodeInputs(
+export function validateBioCapabilities(
+  graph: WorkflowGraph,
+  outputsByNode?: Record<string, Record<string, CanonicalArtifact>>,
+  foldLimitOpts?: BioFoldLimitOptions,
+): BioCompatibilityIssue[] {
+  return validateBioCapabilitiesCore(graph, outputsByNode, foldLimitOpts).issues.map(
+    ({ severity, code, nodeId, message, fix }) => ({
+      severity,
+      code,
+      nodeId,
+      message,
+      ...(fix ? { fix } : {}),
+    }),
+  );
+}
+
+/**
+ * Layer 2 (structured): Non-throwing runtime input verification for pre-dispatch
+ * scheduling and UI previews. Collects typed `BioDiagnostic` errors & warnings.
+ */
+function verifyRuntimeNodeInputsCore(
   node: WorkflowNode,
   inputs: Record<string, CanonicalArtifact>,
   foldLimitOpts?: BioFoldLimitOptions,
-): {
-  warnings: string[];
-  excludedCandidates?: ExcludedCandidateRecord[];
-  selectedCandidateIds?: string[];
-} {
-  const warnings: string[] = [];
+): { result: RuntimeInputVerificationResult; primaryOriginalError?: Error } {
+  const errors: BioDiagnostic[] = [];
+  const warnings: BioDiagnostic[] = [];
   let excludedCandidates: ExcludedCandidateRecord[] | undefined;
   let selectedCandidateIds: string[] | undefined;
+  let primaryOriginalError: Error | undefined;
+
+  const pushError = (
+    code: string,
+    category: BioDiagnosticCategory,
+    message: string,
+    affectedPorts?: string[],
+    metadata?: Record<string, unknown>,
+    originalErr?: unknown,
+  ) => {
+    if (!primaryOriginalError && originalErr instanceof Error && originalErr.constructor !== Error) {
+      primaryOriginalError = originalErr;
+    }
+    errors.push({
+      severity: 'error',
+      code,
+      category,
+      nodeId: node.id,
+      message,
+      ...(affectedPorts ? { affectedPorts } : {}),
+      ...(metadata ? { metadata } : {}),
+    });
+  };
+
+  const pushWarning = (
+    code: string,
+    category: BioDiagnosticCategory,
+    message: string,
+    affectedPorts?: string[],
+    metadata?: Record<string, unknown>,
+  ) => {
+    warnings.push({
+      severity: 'warning',
+      code,
+      category,
+      nodeId: node.id,
+      message,
+      ...(affectedPorts ? { affectedPorts } : {}),
+      ...(metadata ? { metadata } : {}),
+    });
+  };
+
+  const finish = (): { result: RuntimeInputVerificationResult; primaryOriginalError?: Error } => ({
+    result: {
+      ok: errors.length === 0,
+      errors,
+      warnings,
+      ...(excludedCandidates ? { excludedCandidates } : {}),
+      ...(selectedCandidateIds ? { selectedCandidateIds } : {}),
+    },
+    ...(primaryOriginalError ? { primaryOriginalError } : {}),
+  });
 
   if (node.adapterId === 'localfold-af2') {
     const seqSet = inputs.sequences as SequenceSet | undefined;
     if (!seqSet?.candidates?.length) {
-      throw new Error('LocalFold requires an upstream SequenceSet with at least one sequence.');
+      pushError(
+        'localfold-missing-sequences',
+        'stoichiometry',
+        'LocalFold requires an upstream SequenceSet with at least one sequence.',
+        ['sequences'],
+      );
+      return finish();
     }
     const modelId = String(node.params.model ?? 'monomer').trim();
     const meta = LOCALFOLD_MODEL_OPTIONS.find((m) => m.id === modelId) ?? LOCALFOLD_MODEL_OPTIONS[0];
@@ -3942,7 +4624,7 @@ export function validateRuntimeNodeInputs(
     const hardLimit = customMax !== null ? customMax : defaultHardLimit;
     if (meta.family === 'esmfold2') {
       const issue = esmfold2ParamIssue(node.params);
-      if (issue) throw new Error(issue);
+      if (issue) pushError('esmfold2-invalid-params', 'conditioning', issue);
     }
 
     // Resolve the EXACT same candidate subset that localfold.worker.ts will execute.
@@ -3950,7 +4632,9 @@ export function validateRuntimeNodeInputs(
     selectedCandidateIds = work.selected.map((c) => c.id);
     if (work.excludedCandidates.length > 0) {
       excludedCandidates = work.excludedCandidates;
-      warnings.push(
+      pushWarning(
+        'localfold-candidates-excluded',
+        'compute-limit',
         `LocalFold maxSequences=${work.maxSequences} excludes ${work.excludedCandidates.length} candidate(s): ${work.excludedCandidates.map((c) => c.id).join(', ')}.`,
       );
     }
@@ -3976,7 +4660,13 @@ export function validateRuntimeNodeInputs(
     for (const cand of work.selected) {
       const len = cand.sequence.replace(/[\s/:,]+/g, '').length;
       if (len < 5) {
-        throw new Error(`Refusing to fold "${cand.id}": sequence is too short (${len} aa; minimum 5 aa).`);
+        pushError(
+          'localfold-sequence-too-short',
+          'stoichiometry',
+          `Refusing to fold "${cand.id}": sequence is too short (${len} aa; minimum 5 aa).`,
+          ['sequences'],
+        );
+        continue;
       }
       const totalTokens = len + extraPolymerTokens;
       if (totalTokens > hardLimit) {
@@ -3984,13 +4674,29 @@ export function validateRuntimeNodeInputs(
           extraPolymerTokens > 0
             ? `${len} aa + ${extraPolymerTokens} nucleic/ligand = ${totalTokens} tokens`
             : `${len} aa`;
-        throw new Error(
+        pushError(
+          'webgpu-token-ceiling',
+          'compute-limit',
           `Refusing to fold "${cand.id}" (${sizeDesc}) with ${meta.shortLabel}: exceeds ${isHostGpu ? 'host' : 'browser'} WebGPU memory ceiling (${hardLimit} residues). Raise "Max fold len" in the GPU / Compute menu${isHostGpu ? '' : ', switch to Self-Hosted,'} or crop the target domain before running.`,
+          ['sequences'],
         );
       }
-      if (meta.family === 'esmfold2') esmfold2Chains(cand, hardLimit);
+      if (meta.family === 'esmfold2') {
+        try {
+          esmfold2Chains(cand, hardLimit);
+        } catch (err) {
+          pushError(
+            'esmfold2-invalid-chains',
+            'stoichiometry',
+            err instanceof Error ? err.message : String(err),
+            ['sequences'],
+          );
+        }
+      }
       if (cand.chainLengths && cand.chainLengths.length > 1 && meta.family === 'af2') {
-        warnings.push(
+        pushWarning(
+          'multimer-into-af2-monomer',
+          'stoichiometry',
           `Folding ${cand.chainLengths.length}-chain complex (${cand.chainLengths.join(' + ')} aa) with AF2 monomer (using unpaired multi-chain A3M); consider AF2-Multimer v3 or Boltz-2 for accurate interface scoring.`,
         );
       }
@@ -4001,55 +4707,154 @@ export function validateRuntimeNodeInputs(
       hasTemplatePortInput || hasInlineTemplateOrExpectation(node.params);
     const isPropagation = isBioemu2PropagationParams(node.params);
     if (isPropagation && !hasRawTemplateInput) {
-      throw new Error(
+      pushError(
+        'bioemu2-propagation-missing-structure',
+        'backbone',
         `Refusing to run ${meta.shortLabel} MD propagation without a starting structure. Connect a Fold, PULCHRA, cg2all, or PDB node to the template port, or upload an all-atom PDB/mmCIF.`,
+        ['template'],
       );
     }
+    if (isPropagation && hasTemplatePortInput) {
+      const tplStruct = inputs.template as StructureArtifact;
+      const tplCov = inspectArtifactBackboneCoverage(tplStruct);
+      const tplGran =
+        tplStruct.atomGranularity ??
+        tplCov.atomGranularity ??
+        (tplCov.isCaOnly ? 'ca-only' : undefined);
+      if (tplGran && tplGran !== 'all-atom') {
+        pushError(
+          'bioemu2-propagation-not-all-atom',
+          'backbone',
+          `Refusing to run ${meta.shortLabel} MD propagation without an all-atom starting structure: "${tplStruct.label ?? tplStruct.id}" is ${tplGran}. Rebuild side chains first (PULCHRA or cg2all).`,
+          ['template'],
+        );
+      }
+    } else if (isPropagation && hasRawTemplateInput) {
+      const inlineText = String(node.params.templatePdbText ?? '').trim();
+      if (inlineText) {
+        try {
+          const inlineGran = getCachedStructureBioSummary(inlineText).atomGranularity;
+          if (inlineGran && inlineGran !== 'all-atom') {
+            pushError(
+              'bioemu2-propagation-not-all-atom',
+              'backbone',
+              `Refusing to run ${meta.shortLabel} MD propagation without an all-atom starting structure: inline template is ${inlineGran}. Rebuild side chains first (PULCHRA or cg2all).`,
+              ['template'],
+            );
+          }
+        } catch {
+          /* malformed inline templates are reported by template integrity checks below */
+        }
+      }
+    }
     if (hasRawTemplateInput && !isPropagation && !isLocalFoldTemplateCapable(modelId)) {
-      throw new Error(
+      pushError(
+        'localfold-template-unsupported-model',
+        'conditioning',
         meta.family === 'bioemu2'
           ? `Refusing to fold with template on "${modelId}" (${meta.shortLabel} is template-free). Switch BioEmu2 to MD propagation mode to start from this structure, or remove the template.`
           : `Refusing to fold with template on "${modelId}" (${meta.shortLabel} is template-free). Switch to AF2 Model 1–2, AF2-Multimer, or an AF3-family model, or remove the template.`,
+        ['template'],
       );
     }
 
-    assertInlineTemplateIntegrity(node.params, hasTemplatePortInput);
+    try {
+      assertInlineTemplateIntegrity(node.params, hasTemplatePortInput);
+    } catch (err) {
+      pushError(
+        'localfold-template-invalid',
+        'conditioning',
+        err instanceof Error ? err.message : String(err),
+        ['template'],
+        undefined,
+        err,
+      );
+    }
 
-    const tplSource = resolveLocalFoldTemplateSource({
-      templateInput: inputs.template as StructureArtifact | undefined,
-      params: node.params,
-    });
+    let tplSource: ReturnType<typeof resolveLocalFoldTemplateSource> = null;
+    try {
+      tplSource = resolveLocalFoldTemplateSource({
+        templateInput: inputs.template as StructureArtifact | undefined,
+        params: node.params,
+      });
+    } catch (err) {
+      pushError(
+        'localfold-template-invalid',
+        'conditioning',
+        err instanceof Error ? err.message : String(err),
+        ['template'],
+        undefined,
+        err,
+      );
+    }
     // In propagation mode the structure is x0; the worker matches it atom-by-atom.
     if (tplSource && isPropagation) {
-      warnings.push(...tplSource.warnings);
+      for (const w of tplSource.warnings) {
+        pushWarning('localfold-template-both-sources', 'conditioning', w, ['template']);
+      }
     } else if (tplSource) {
-      warnings.push(...tplSource.warnings);
-      const policy = getLocalFoldTemplateDialectPolicy(modelId);
-      const parsedTpl = parseTemplateStructure(tplSource.text, {
-        altlocFirst: policy.altlocFirst,
-        arginines: localFoldTemplateFamily(modelId) === 'af3',
-      });
-      for (const cand of work.selected) {
-        const parsedCand = parseCandidateProteinChains(cand.sequence, cand.chainLengths);
-        const queryChains = parsedCand.chainSeqs
-          .map((seq, idx) => ({
-            chainId:
-              cand.chainIds?.[idx]?.trim() ||
-              (idx < 26 ? String.fromCharCode(65 + idx) : `C${idx + 1}`),
-            sequence: seq,
-          }))
-          .filter((c) => c.sequence.length > 0);
-        const alignment = alignQueryToTemplate(queryChains, parsedTpl);
-        for (const w of alignment.warnings) {
-          warnings.push(`[${cand.id}] ${w}`);
+      for (const w of tplSource.warnings) {
+        pushWarning('localfold-template-both-sources', 'conditioning', w, ['template']);
+      }
+      try {
+        const policy = getLocalFoldTemplateDialectPolicy(modelId);
+        const parsedTpl = parseTemplateStructure(tplSource.text, {
+          altlocFirst: policy.altlocFirst,
+          arginines: localFoldTemplateFamily(modelId) === 'af3',
+        });
+        for (const cand of work.selected) {
+          const parsedCand = parseCandidateProteinChains(cand.sequence, cand.chainLengths);
+          const queryChains = parsedCand.chainSeqs
+            .map((seq, idx) => ({
+              chainId:
+                cand.chainIds?.[idx]?.trim() ||
+                (idx < 26 ? String.fromCharCode(65 + idx) : `C${idx + 1}`),
+              sequence: seq,
+            }))
+            .filter((c) => c.sequence.length > 0);
+          try {
+            const alignment = alignQueryToTemplate(queryChains, parsedTpl);
+            for (const w of alignment.warnings) {
+              pushWarning('localfold-template-alignment', 'conditioning', `[${cand.id}] ${w}`, [
+                'template',
+              ]);
+            }
+          } catch (err) {
+            pushError(
+              'localfold-template-mismatch',
+              'conditioning',
+              err instanceof Error ? err.message : String(err),
+              ['template'],
+              undefined,
+              err,
+            );
+            break;
+          }
         }
+      } catch (err) {
+        pushError(
+          'localfold-template-invalid',
+          'conditioning',
+          err instanceof Error ? err.message : String(err),
+          ['template'],
+          undefined,
+          err,
+        );
       }
     }
   }
 
-  if (node.adapterId === 'ligandmpnn' || node.adapterId === 'lasermpnn') {
+  if (
+    node.adapterId === 'ligandmpnn' ||
+    node.adapterId === 'lasermpnn' ||
+    node.adapterId === 'artios-potts'
+  ) {
     const useLigCtx =
-      node.adapterId === 'lasermpnn' ? true : node.params.useLigandContext !== false;
+      node.adapterId === 'lasermpnn'
+        ? true
+        : node.adapterId === 'artios-potts'
+          ? Number(node.params.cfgScale ?? 0) > 0 || Number(node.params.ligandCutoff ?? 0) > 0
+          : node.params.useLigandContext !== false;
     const tpl = inputs.structure as StructureArtifact | undefined;
     if (useLigCtx && tpl) {
       const hasLig = Boolean(tpl.diagnostics?.hasLigands || (tpl.diagnostics?.ligandNames?.length ?? 0) > 0);
@@ -4057,15 +4862,30 @@ export function validateRuntimeNodeInputs(
         tpl.diagnostics?.hasNucleicAcids || (tpl.diagnostics?.nucleicAcidChains?.length ?? 0) > 0,
       );
       if (!hasLig && !hasNa) {
-        warnings.push(
-          `${node.label ?? node.adapterId} has ligand context enabled, but the input structure contains 0 ligands/ions/nucleic acids — running protein-only (apo).`,
-        );
+        if (node.adapterId === 'artios-potts') {
+          pushWarning(
+            'artios-potts-no-context-atoms',
+            'ligand',
+            `${node.label ?? 'ArtiosPotts'} has ligand/context conditioning enabled (cfgScale=${Number(node.params.cfgScale ?? 0)}, ligandCutoff=${Number(node.params.ligandCutoff ?? 0)} Å), but the input structure contains 0 ligands/ions/nucleic acids.`,
+            ['structure'],
+          );
+        } else {
+          pushWarning(
+            'ligandmpnn-apo-context',
+            'ligand',
+            `${node.label ?? node.adapterId} has ligand context enabled, but the input structure contains 0 ligands/ions/nucleic acids — running protein-only (apo).`,
+            ['structure'],
+          );
+        }
       } else if (node.adapterId === 'lasermpnn') {
         const rawText = tpl.cifText || tpl.pdbText || '';
         const unprot = inspectUnprotonatedOrganicLigands(rawText);
         if (unprot.hasUnprotonated) {
-          warnings.push(
+          pushWarning(
+            'lasermpnn-unprotonated-ligand',
+            'ligand',
             `${node.label ?? 'LASErMPNN'} expects explicit hydrogens on small-molecule organic ligands (${unprot.unprotonatedLigands.join(', ')} has 0 H atoms).`,
+            ['structure'],
           );
         }
       }
@@ -4083,19 +4903,48 @@ export function validateRuntimeNodeInputs(
       !condArtifact?.inputCif &&
       !condArtifact?.cifUrl
     ) {
-      throw new Error(
+      pushError(
+        'rfd4-missing-template',
+        'conditioning',
         `RFD4-Proteina (${mode} mode) requires a wired structure input (e.g. from PDB Input).`,
+        ['structure'],
+      );
+    } else {
+      try {
+        validateRfd4InputsAgainstTemplate(node.params, tpl, condArtifact, node.label);
+      } catch (err) {
+        pushError(
+          'rfd4-template-validation-error',
+          'conditioning',
+          err instanceof Error ? err.message : String(err),
+          ['structure', 'condition'],
+        );
+      }
+    }
+  }
+
+  if (node.adapterId === 'artios-backbone') {
+    const rawMotifContig = String(node.params.motifContig ?? '').trim();
+    const tpl = inputs.structure as StructureArtifact | undefined;
+    if (rawMotifContig && !tpl?.cifText && !tpl?.pdbText) {
+      pushError(
+        'artios-backbone-missing-template',
+        'conditioning',
+        `${node.label ?? 'ArtiosBackbone'} has motifContig "${rawMotifContig}" configured, which requires a wired structure input.`,
+        ['structure'],
       );
     }
-    validateRfd4InputsAgainstTemplate(node.params, tpl, condArtifact, node.label);
   }
 
   if (node.adapterId === 'rfd3') {
     const mode = String(node.params.mode ?? 'unconditional').trim().toLowerCase();
     const tpl = inputs.structure as StructureArtifact | undefined;
     if ((mode === 'motif' || mode === 'binder' || mode === 'partial') && !tpl?.cifText && !tpl?.pdbText) {
-      throw new Error(
+      pushError(
+        'rfd3-missing-template',
+        'conditioning',
         `RFdiffusion3 (${mode} mode) requires a wired structure input (e.g. from PDB Input).`,
+        ['structure'],
       );
     }
   }
@@ -4119,17 +4968,18 @@ export function validateRuntimeNodeInputs(
         hasNucleicAcids: tpl.diagnostics?.hasNucleicAcids,
       });
       if (policy.action === 'hard-block') {
-        throw new Error(policy.message);
-      }
-      if (policy.action === 'warn' && policy.message) {
-        warnings.push(policy.message);
+        pushError('dna-into-protein-only', 'nucleic', policy.message ?? 'Protein-only generator blocked non-protein structure.', ['structure']);
+      } else if (policy.action === 'warn' && policy.message) {
+        pushWarning('protein-only-non-protein-stripped', 'ligand', policy.message, ['structure']);
       }
     }
     const inlineLock = String(node.params.lockChain ?? '').trim();
     const inlineMotif = String(node.params.motifSpan ?? '').trim();
     const inlineContig = String(node.params.contig ?? '').trim();
     if (taskMode === 'motif' && !inlineMotif && !inlineContig) {
-      throw new Error(
+      pushError(
+        'genie3-empty-motif',
+        'conditioning',
         'Genie 3 motif mode requires a motifSpan (e.g. A16-35) or contig specifying motif residues.',
       );
     }
@@ -4138,8 +4988,11 @@ export function validateRuntimeNodeInputs(
       !tpl?.cifText &&
       !tpl?.pdbText
     ) {
-      throw new Error(
+      pushError(
+        'genie3-missing-template',
+        'conditioning',
         `Genie 3 (${taskMode} mode) requires a wired structure input (e.g. from PDB Input).`,
+        ['structure'],
       );
     }
   }
@@ -4147,33 +5000,123 @@ export function validateRuntimeNodeInputs(
   if (node.adapterId === 'web-protein-mpnn') {
     const struct = inputs.structure as StructureArtifact | undefined;
     if (!struct?.pdbText) {
-      throw new Error('ProteinMPNN requires an upstream 3D structure.');
+      pushError('mpnn-missing-structure', 'backbone', 'ProteinMPNN requires an upstream 3D structure.', [
+        'structure',
+      ]);
+    } else {
+      if (struct.length < 3) {
+        pushError(
+          'mpnn-too-short',
+          'backbone',
+          `ProteinMPNN requires at least 3 protein residues (received ${struct.length}). Upstream non-protein ligand/DNA-only structures cannot be inverse-folded directly.`,
+          ['structure'],
+        );
+      }
+      const family = String(node.params.family ?? 'solublempnn');
+      if (family !== 'ca') {
+        const cov = inspectArtifactBackboneCoverage(struct);
+        if (cov.isCaOnly || (struct.length >= 3 && cov.completeBackboneCount < 3)) {
+          pushError(
+            'mpnn-ca-only-backbone',
+            'backbone',
+            `Upstream structure is Cα-only (${cov.completeBackboneCount}/${struct.length} full-backbone residues), whereas ${node.label ?? 'ProteinMPNN'} requires full backbone N/CA/C/O coordinates. Switch ProteinMPNN to Cα-ProteinMPNN (family: "ca").`,
+            ['structure'],
+          );
+        } else if (cov.missingBackboneCount > 0) {
+          pushWarning(
+            'mpnn-ca-only-backbone',
+            'backbone',
+            `Upstream structure has ${cov.missingBackboneCount} residue(s) missing N/C backbone atoms; consider switching to Cα-ProteinMPNN.`,
+            ['structure'],
+          );
+        }
+      }
+      if (struct.diagnostics?.hasLigands || struct.diagnostics?.hasNucleicAcids) {
+        const extras = [
+          ...(struct.diagnostics.hasLigands ? [`ligands (${struct.diagnostics.ligandNames.join(', ')})`] : []),
+          ...(struct.diagnostics.hasNucleicAcids ? [`nucleic acid chains (${struct.diagnostics.nucleicAcidChains.join(', ')})`] : []),
+        ];
+        pushWarning(
+          'mpnn-non-protein-stripped',
+          'backbone',
+          `ProteinMPNN ignores non-protein ${extras.join(' and ')} and designs protein residues only.`,
+          ['structure'],
+        );
+      }
     }
-    if (struct.length < 3) {
-      throw new Error(
-        `ProteinMPNN requires at least 3 protein residues (received ${struct.length}). Upstream non-protein ligand/DNA-only structures cannot be inverse-folded directly.`,
+  }
+
+  if (node.adapterId === 'artios-potts' || node.adapterId === 'proton-pottsmpnn') {
+    const struct = inputs.structure as StructureArtifact | undefined;
+    const consumerName =
+      node.label ?? (node.adapterId === 'artios-potts' ? 'ArtiosPotts' : 'ProtonPottsMPNN');
+    if (!struct || (!struct.pdbText && !struct.cifText)) {
+      pushError(
+        'mpnn-missing-structure',
+        'backbone',
+        `${consumerName} requires an upstream 3D structure.`,
+        ['structure'],
       );
-    }
-    const family = String(node.params.family ?? 'solublempnn');
-    if (family !== 'ca') {
+    } else {
+      if (struct.length < 3) {
+        pushError(
+          'mpnn-too-short',
+          'backbone',
+          `${consumerName} requires at least 3 protein residues (received ${struct.length}).`,
+          ['structure'],
+        );
+      }
       const cov = inspectArtifactBackboneCoverage(struct);
       if (cov.isCaOnly || (struct.length >= 3 && cov.completeBackboneCount < 3)) {
-        throw new Error(
-          `Upstream structure is Cα-only (${cov.completeBackboneCount}/${struct.length} full-backbone residues), whereas ${node.label ?? 'ProteinMPNN'} requires full backbone N/CA/C/O coordinates. Switch ProteinMPNN to Cα-ProteinMPNN (family: "ca").`,
+        pushError(
+          'mpnn-ca-only-backbone',
+          'backbone',
+          `Upstream structure is Cα-only (${cov.completeBackboneCount}/${struct.length} full-backbone residues), whereas ${consumerName} requires full N/CA/C/O backbone atoms. Insert PULCHRA or cg2all downstream, or use Cα-ProteinMPNN.`,
+          ['structure'],
+        );
+      } else if (cov.missingBackboneCount > 0) {
+        pushWarning(
+          'mpnn-ca-only-backbone',
+          'backbone',
+          `Upstream structure has ${cov.missingBackboneCount} residue(s) missing backbone atoms; ${consumerName} requires full backbone coordinates.`,
+          ['structure'],
         );
       }
-      if (cov.missingBackboneCount > 0) {
-        warnings.push(
-          `Upstream structure has ${cov.missingBackboneCount} residue(s) missing N/C backbone atoms; consider switching to Cα-ProteinMPNN.`,
+      if (
+        node.adapterId === 'proton-pottsmpnn' &&
+        (struct.diagnostics?.hasLigands || struct.diagnostics?.hasNucleicAcids)
+      ) {
+        const extras = [
+          ...(struct.diagnostics.hasLigands ? [`ligands (${struct.diagnostics.ligandNames.join(', ')})`] : []),
+          ...(struct.diagnostics.hasNucleicAcids ? [`nucleic acid chains (${struct.diagnostics.nucleicAcidChains.join(', ')})`] : []),
+        ];
+        pushWarning(
+          'mpnn-non-protein-stripped',
+          'backbone',
+          `${consumerName} ignores non-protein ${extras.join(' and ')} and designs protein residues only.`,
+          ['structure'],
         );
       }
     }
-    if (struct.diagnostics?.hasLigands || struct.diagnostics?.hasNucleicAcids) {
-      const extras = [
-        ...(struct.diagnostics.hasLigands ? [`ligands (${struct.diagnostics.ligandNames.join(', ')})`] : []),
-        ...(struct.diagnostics.hasNucleicAcids ? [`nucleic acid chains (${struct.diagnostics.nucleicAcidChains.join(', ')})`] : []),
-      ];
-      warnings.push(`ProteinMPNN ignores non-protein ${extras.join(' and ')} and designs protein residues only.`);
+  }
+
+  if (node.adapterId === 'cg2all' || node.adapterId === 'pulchra') {
+    const struct = inputs.structure as StructureArtifact | undefined;
+    const displayName = node.label ?? (node.adapterId === 'cg2all' ? 'cg2all' : 'PULCHRA');
+    if (!struct || (!struct.pdbText && !struct.cifText)) {
+      pushError(
+        'backmapper-missing-structure',
+        'backbone',
+        `${displayName} requires an upstream 3D structure.`,
+        ['structure'],
+      );
+    } else if (struct.length < 1) {
+      pushError(
+        'backmapper-empty-structure',
+        'backbone',
+        `${displayName} received an empty upstream structure (0 residues).`,
+        ['structure'],
+      );
     }
   }
 
@@ -4195,13 +5138,18 @@ export function validateRuntimeNodeInputs(
             : 'AntiFold'
           : node.adapterId);
       if (cov.isCaOnly || (struct.length >= 3 && cov.completeBackboneCount < 3)) {
-        throw new Error(
-          `Upstream structure is Cα-only (${cov.completeBackboneCount}/${struct.length} full-backbone residues), whereas ${consumerName} requires full N/CA/C/O backbone atoms. Use a full-backbone generator or Cα-ProteinMPNN.`,
+        pushError(
+          'mpnn-ca-only-backbone',
+          'backbone',
+          `Upstream structure is Cα-only (${cov.completeBackboneCount}/${struct.length} full-backbone residues), whereas ${consumerName} requires full N/CA/C/O backbone atoms. Use a full-backbone generator, insert PULCHRA/cg2all, or use Cα-ProteinMPNN.`,
+          ['structure'],
         );
-      }
-      if (cov.missingBackboneCount > 0) {
-        warnings.push(
+      } else if (cov.missingBackboneCount > 0) {
+        pushWarning(
+          'mpnn-ca-only-backbone',
+          'backbone',
           `Upstream structure has ${cov.missingBackboneCount} residue(s) missing backbone atoms; ${consumerName} requires full backbone coordinates.`,
+          ['structure'],
         );
       }
       if (node.adapterId === 'gnina') {
@@ -4211,9 +5159,13 @@ export function validateRuntimeNodeInputs(
             : [struct];
         for (const item of items) {
           if (item.atomGranularity === 'ca-only' || item.atomGranularity === 'backbone4') {
-            throw new Error(
+            pushError(
+              'gnina-backbone-only-receptor',
+              'backbone',
               `GNINA 1.3 requires all-atom receptor coordinates (including side chains), but "${item.label}" is ${item.atomGranularity}.`,
+              ['structure'],
             );
+            break;
           }
         }
       }
@@ -4240,17 +5192,63 @@ export function validateRuntimeNodeInputs(
         hasNucleicAcids: tpl.diagnostics?.hasNucleicAcids,
       });
       if (policy.action === 'hard-block') {
-        throw new Error(policy.message);
-      }
-      if (policy.action === 'warn' && policy.message) {
-        warnings.push(policy.message);
+        pushError(
+          'dna-into-protein-only',
+          'nucleic',
+          policy.message ?? 'Protein-only generator blocked non-protein structure.',
+          [node.adapterId === 'genie2' ? 'template' : 'structure'],
+        );
+      } else if (policy.action === 'warn' && policy.message) {
+        pushWarning('protein-only-non-protein-stripped', 'ligand', policy.message, [
+          node.adapterId === 'genie2' ? 'template' : 'structure',
+        ]);
       }
     }
   }
 
+  return finish();
+}
+
+/**
+ * Layer 2 (structured): Non-throwing runtime input verification for pre-dispatch
+ * scheduling and UI previews. Collects typed `BioDiagnostic` errors & warnings.
+ */
+export function verifyRuntimeNodeInputs(
+  node: WorkflowNode,
+  inputs: Record<string, CanonicalArtifact>,
+  foldLimitOpts?: BioFoldLimitOptions,
+): RuntimeInputVerificationResult {
+  return verifyRuntimeNodeInputsCore(node, inputs, foldLimitOpts).result;
+}
+
+/**
+ * Layer 2: Pre-dispatch runtime input guard executed in scheduler.ts BEFORE
+ * spawning a WebGPU worker or downloading 97–612 MB of weights.
+ */
+export function validateRuntimeNodeInputs(
+  node: WorkflowNode,
+  inputs: Record<string, CanonicalArtifact>,
+  foldLimitOpts?: BioFoldLimitOptions,
+): {
+  warnings: string[];
+  excludedCandidates?: ExcludedCandidateRecord[];
+  selectedCandidateIds?: string[];
+} {
+  const { result, primaryOriginalError } = verifyRuntimeNodeInputsCore(node, inputs, foldLimitOpts);
+  if (!result.ok) {
+    if (primaryOriginalError) {
+      throw primaryOriginalError;
+    }
+    const primary = result.errors[0];
+    throw new BioRuntimeValidationError(primary.message, {
+      code: primary.code,
+      nodeId: node.id,
+      issues: [...result.errors, ...result.warnings],
+    });
+  }
   return {
-    warnings,
-    ...(excludedCandidates ? { excludedCandidates } : {}),
-    ...(selectedCandidateIds ? { selectedCandidateIds } : {}),
+    warnings: result.warnings.map((w) => w.message),
+    ...(result.excludedCandidates ? { excludedCandidates: result.excludedCandidates } : {}),
+    ...(result.selectedCandidateIds ? { selectedCandidateIds: result.selectedCandidateIds } : {}),
   };
 }
