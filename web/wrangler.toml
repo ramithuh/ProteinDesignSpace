@@ -1,0 +1,25 @@
+# Cloudflare Pages configuration for denovo.run (Root directory: web/)
+# - Preserves FEEDBACK_KV across Preview & Production.
+# - Binds SESSIONS_R2 (denovo-sessions) and SESSIONS_DEPLOY_ENV="production"
+#   STRICTLY in Production so Preview deployments stay isolated.
+# - Secrets (SESSIONS_ID_HMAC_SECRET, optional SESSIONS_ADMIN_TOKEN / SESSIONS_TURNSTILE_SECRET)
+#   are managed via `wrangler pages secret put` and never committed here.
+
+name = "denovo-run"
+pages_build_output_dir = "build"
+compatibility_date = "2026-11-21"
+
+[[kv_namespaces]]
+id = "9895bdb53e7d4bcbadfe10358ba7fd44"
+binding = "FEEDBACK_KV"
+
+[[env.production.kv_namespaces]]
+id = "9895bdb53e7d4bcbadfe10358ba7fd44"
+binding = "FEEDBACK_KV"
+
+[[env.production.r2_buckets]]
+binding = "SESSIONS_R2"
+bucket_name = "denovo-sessions"
+
+[env.production.vars]
+SESSIONS_DEPLOY_ENV = "production"
