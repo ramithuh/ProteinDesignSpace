@@ -35,6 +35,9 @@ export interface PlannerPluginSummary {
   domainId: string;
   displayName: string;
   shortName: string;
+  shortCode: string;
+  runtime: string;
+  conciseRole: string;
   stage: string;
   secondaryStages: readonly string[];
   roles: readonly KernelPlannerRole[];
@@ -53,6 +56,8 @@ export interface PlannerCatalogIndex {
   getGeneratorIds(): string[];
   getSequenceDesignerIds(): string[];
   getPredictorIds(): string[];
+  getScorerIds(): string[];
+  getOptimizerIds(): string[];
   applyRepairRules(
     node: KernelWorkflowNode,
     issue: KernelCompatibilityIssue,
@@ -81,6 +86,7 @@ export function buildPlannerCatalogIndex(registry: PluginRegistry): PlannerCatal
   const byId = new Map<string, PlannerPluginSummary>();
   const byRole = new Map<KernelPlannerRole, PlannerPluginSummary[]>();
   const tokenToPlugins = new Map<string, Set<string>>();
+  const searchCorpusById = new Map<string, string>();
   const supportedBlockTokens = new Set<string>();
 
   const registerToken = (pluginId: string, rawToken: string) => {
@@ -105,12 +111,17 @@ export function buildPlannerCatalogIndex(registry: PluginRegistry): PlannerCatal
       ...(plugin.catalog.searchKeywords ?? []),
     ];
     const capabilities = [...(plugin.planner?.capabilities ?? [])];
+    const shortCode = plugin.share?.shortCode ?? plugin.id;
+    const conciseRole = plugin.catalog?.conciseRole ?? '';
 
     const summary: PlannerPluginSummary = {
       id: plugin.id,
       domainId: plugin.domainId,
       displayName: plugin.manifest.displayName,
       shortName: plugin.manifest.shortName,
+      shortCode,
+      runtime: plugin.manifest.runtime,
+      conciseRole,
       stage: plugin.manifest.stage,
       secondaryStages: [...(plugin.manifest.secondaryStages ?? [])],
       roles,
@@ -120,6 +131,20 @@ export function buildPlannerCatalogIndex(registry: PluginRegistry): PlannerCatal
 
     summaries.push(summary);
     byId.set(plugin.id, summary);
+    searchCorpusById.set(
+      plugin.id,
+      transliterateBlockName(
+        [
+          plugin.id,
+          shortCode,
+          plugin.manifest.shortName,
+          plugin.manifest.displayName,
+          conciseRole,
+          ...keywords,
+          ...capabilities,
+        ].join(' '),
+      ),
+    );
 
     for (const role of roles) {
       let arr = byRole.get(role);
@@ -153,22 +178,48 @@ export function buildPlannerCatalogIndex(registry: PluginRegistry): PlannerCatal
     findByKeyword(query: string) {
       const full = transliterateBlockName(query).replace(/[^a-z0-9]+/g, '');
       const stripped = normalizeBlockToken(query);
-      const matchedIds = new Set<string>();
+      const scores = new Map<string, number>();
+      const bump = (id: string, delta: number) => {
+        scores.set(id, Math.max(scores.get(id) ?? 0, delta));
+      };
       for (const tok of [full, stripped]) {
         if (!tok) continue;
         const exact = tokenToPlugins.get(tok);
         if (exact) {
-          for (const id of exact) matchedIds.add(id);
+          for (const id of exact) {
+            const s = byId.get(id);
+            const exactId = s && normalizeBlockToken(s.id) === tok;
+            bump(id, exactId ? 100 : 80);
+          }
         }
         // Also match substring containment on normalized keywords/ids
         for (const [k, ids] of tokenToPlugins.entries()) {
           if (tok.length >= 3 && (k.includes(tok) || tok.includes(k))) {
-            for (const id of ids) matchedIds.add(id);
+            for (const id of ids) bump(id, 50);
           }
         }
       }
-      return [...matchedIds]
-        .map((id) => byId.get(id))
+      // Multi-word and capability/conciseRole search
+      const words = transliterateBlockName(query)
+        .split(/[\s,;/]+/)
+        .map((w) => w.replace(/[^a-z0-9-]+/g, ''))
+        .filter((w) => w.length >= 2);
+      if (words.length > 0) {
+        for (const summary of summaries) {
+          const corpus = searchCorpusById.get(summary.id) ?? '';
+          const normCorpus = corpus.replace(/[^a-z0-9]+/g, '');
+          const allMatch = words.every((w) => {
+            const nw = w.replace(/[^a-z0-9]+/g, '');
+            return corpus.includes(w) || (nw.length >= 3 && normCorpus.includes(nw));
+          });
+          if (allMatch) {
+            bump(summary.id, words.length > 1 ? 65 : 40);
+          }
+        }
+      }
+      return [...scores.entries()]
+        .sort((a, b) => b[1] - a[1])
+        .map(([id]) => byId.get(id))
         .filter((s): s is PlannerPluginSummary => Boolean(s));
     },
     isSupportedBlockName(raw: string) {
@@ -187,6 +238,12 @@ export function buildPlannerCatalogIndex(registry: PluginRegistry): PlannerCatal
     },
     getPredictorIds() {
       return (byRole.get('predictor') ?? []).map((p) => p.id);
+    },
+    getScorerIds() {
+      return (byRole.get('scorer') ?? []).map((p) => p.id);
+    },
+    getOptimizerIds() {
+      return (byRole.get('optimizer') ?? []).map((p) => p.id);
     },
     applyRepairRules(node: KernelWorkflowNode, issue: KernelCompatibilityIssue) {
       const plugin = registry.getPlugin(node.adapterId);

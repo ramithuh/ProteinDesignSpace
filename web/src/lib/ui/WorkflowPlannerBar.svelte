@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
+  import { compile_and_validate, query_catalog } from '$lib/engine/agent-tools';
   import {
     compileLocalStarterPlan,
     LOCAL_EXAMPLE_PLANS,
@@ -36,10 +37,80 @@
     onClose,
   }: Props = $props();
 
+  const EXTRA_LOCAL_STARTERS: readonly LocalStarterExample[] = [
+    {
+      id: 'artios-bioemu2-ensemble',
+      label: 'Artios + BioEmu2 ensemble',
+      prompt: 'Design an 80aa backbone with ArtiosBackbone, sequence with ArtiosPotts, and sample BioEmu2',
+      plan: {
+        kind: 'de_novo',
+        generators: ['artios-backbone'],
+        length: 80,
+        numDesigns: 1,
+        sequenceDesigners: ['artios-potts'],
+        numSequences: 4,
+        topK: null,
+        refold: true,
+        foldModels: ['bioemu2'],
+        score: true,
+        stabilityScan: false,
+        summary: '80aa de novo: ArtiosBackbone → ArtiosPotts → BioEmu2',
+      },
+    },
+    {
+      id: 'proton-potts-1ubq',
+      label: 'pH-aware design (1UBQ · Proton-PottsMPNN)',
+      prompt: 'Design pH-selective sequences for 1UBQ with Proton-PottsMPNN',
+      plan: {
+        kind: 'pdb',
+        pdbId: '1UBQ',
+        crop: null,
+        tasks: ['proton-pottsmpnn'],
+        targetChain: null,
+        regions: null,
+        numSequences: 4,
+        topK: null,
+        refold: false,
+        foldModels: [],
+        stabilityScan: false,
+        summary: '1UBQ → Proton-PottsMPNN pH-selective design',
+      },
+    },
+  ];
+
+  let catalogEntries = $derived.by(() => query_catalog());
+
   let examples = $derived.by(() => {
     const hasNodes = graph.nodes.length > 0;
-    return LOCAL_EXAMPLE_PLANS.filter((ex) => !ex.requiresExisting || hasNodes).slice(0, 3);
+    return [...LOCAL_EXAMPLE_PLANS, ...EXTRA_LOCAL_STARTERS]
+      .filter((ex) => !ex.requiresExisting || hasNodes)
+      .slice(0, 4);
   });
+
+  function clonePlainGraph(src: WorkflowGraph): WorkflowGraph {
+    try {
+      return structuredClone(src);
+    } catch {
+      return {
+        id: src.id,
+        name: src.name,
+        ...(src.description !== undefined ? { description: src.description } : {}),
+        nodes: src.nodes.map((n) => ({
+          id: n.id,
+          adapterId: n.adapterId,
+          ...(n.label !== undefined ? { label: n.label } : {}),
+          params: JSON.parse(JSON.stringify(n.params ?? {})) as Record<string, unknown>,
+          ...(n.position ? { position: { x: n.position.x, y: n.position.y } } : {}),
+        })),
+        edges: src.edges.map((e) => ({
+          fromNode: e.fromNode,
+          fromPort: e.fromPort,
+          toNode: e.toNode,
+          toPort: e.toPort,
+        })),
+      };
+    }
+  }
 
   interface UnsupportedNotice {
     reason: string;
@@ -78,6 +149,11 @@
   );
   let showCharCount = $derived(prompt.length > 220 && !draftPreview);
   let isAiDraft = $derived(Boolean(draftPreview && draftPreview.model !== 'local-preset'));
+  let draftValidation = $derived.by(() => {
+    if (!draftPreview) return null;
+    const plainDraft = clonePlainGraph($state.snapshot(draftPreview.graph) as WorkflowGraph);
+    return compile_and_validate({ graph: plainDraft, autoRepair: false });
+  });
 
   $effect(() => {
     onPromptStateChange?.(trimmedPrompt.length > 0, loading);
@@ -206,8 +282,18 @@
 
     try {
       const snapshotGraph =
-        graph.nodes.length > 0 ? ($state.snapshot(graph) as WorkflowGraph) : undefined;
+        graph.nodes.length > 0 ? clonePlainGraph($state.snapshot(graph) as WorkflowGraph) : undefined;
       const planned = compileLocalStarterPlan(example.plan, snapshotGraph);
+      const checked = compile_and_validate({
+        graph: clonePlainGraph(planned.graph),
+        autoRepair: false,
+      });
+      if (checked.graphErrors.length > 0) {
+        errorMsg = checked.graphErrors[0];
+        errorShowCatalog = Boolean(onOpenCatalog);
+        focusInput();
+        return;
+      }
       onDraftChange(planned);
     } catch (err) {
       errorMsg = err instanceof Error ? err.message : 'Failed to compile starter workflow.';
@@ -242,11 +328,21 @@
 
     try {
       const snapshotGraph =
-        graph.nodes.length > 0 ? ($state.snapshot(graph) as WorkflowGraph) : undefined;
+        graph.nodes.length > 0 ? clonePlainGraph($state.snapshot(graph) as WorkflowGraph) : undefined;
       const planned = await requestWorkflowPlan(text, {
         currentGraph: snapshotGraph,
         signal: abortCtrl.signal,
       });
+      const checked = compile_and_validate({
+        graph: clonePlainGraph(planned.graph),
+        autoRepair: false,
+      });
+      if (checked.graphErrors.length > 0) {
+        errorMsg = checked.graphErrors[0];
+        errorShowCatalog = Boolean(onOpenCatalog);
+        focusInput();
+        return;
+      }
       onDraftChange(planned);
     } catch (err) {
       if ((err as Error)?.name === 'AbortError') return;
@@ -282,7 +378,7 @@
 
   function applyDraft() {
     if (!draftPreview || disabled) return;
-    const nextGraph = $state.snapshot(draftPreview.graph) as WorkflowGraph;
+    const nextGraph = clonePlainGraph($state.snapshot(draftPreview.graph) as WorkflowGraph);
     const summary = draftPreview.plan.summary;
     const aiDraft = draftPreview.model !== 'local-preset';
     onDraftChange(null);
@@ -419,6 +515,22 @@
           </span>
         </div>
       {/if}
+      {#if draftValidation && (draftValidation.graphErrors.length > 0 || draftValidation.bioIssues.length > 0)}
+        {@const firstMsg =
+          draftValidation.graphErrors[0] ?? draftValidation.bioIssues[0]?.message ?? ''}
+        {@const totalCount =
+          draftValidation.graphErrors.length + draftValidation.bioIssues.length}
+        <div
+          class="warn-pill"
+          role="status"
+          title={firstMsg}
+        >
+          <span class="warn-icon" aria-hidden="true">⚠</span>
+          <span>
+            {firstMsg}{#if totalCount > 1} <strong>(+{totalCount - 1} more)</strong>{/if}
+          </span>
+        </div>
+      {/if}
       {#if draftPreview.notes.length > 0}
         <div class="note-pill">
           <button
@@ -505,8 +617,8 @@
         rows="1"
         maxlength="320"
         placeholder={graph.nodes.length > 0
-          ? 'Describe a workflow or edit this graph…'
-          : 'Describe your protein design workflow…'}
+          ? 'Describe a workflow edit (e.g. add BioEmu2, switch to ArtiosPotts)…'
+          : `Describe a workflow across ${catalogEntries.length} models (RFD3/4, Artios, BioEmu2, Proton-Potts)…`}
         disabled={disabled || loading}
         oninput={handleTextareaInput}
         onkeydown={onTextareaKeydown}

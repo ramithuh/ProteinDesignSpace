@@ -158,9 +158,19 @@ describe('Phase 4 contract: PlannerCatalogIndex & Plugin #27 auto-discovery', ()
     const idx = buildPlannerCatalogIndex(reg);
     expect(idx.plugins).toHaveLength(34);
     expect(idx.getGeneratorIds()).toContain('superdiff-27');
+    expect(idx.getGeneratorIds()).toContain('artios-backbone');
+    expect(idx.getSequenceDesignerIds()).toContain('artios-potts');
+    expect(idx.getSequenceDesignerIds()).toContain('proton-pottsmpnn');
+    expect(idx.getOptimizerIds()).toContain('cg2all');
+    expect(idx.getOptimizerIds()).toContain('pulchra');
+    expect(idx.getScorerIds()).toContain('artios-potts');
+    expect(idx.getScorerIds()).toContain('proton-pottsmpnn');
     expect(idx.findByKeyword('superdiff').map((p) => p.id)).toContain('superdiff-27');
+    expect(idx.findByKeyword('all-atom backmapping').map((p) => p.id)).toContain('cg2all');
+    expect(idx.findByKeyword('ph selective').map((p) => p.id)).toContain('proton-pottsmpnn');
     expect(idx.isSupportedBlockName('SuperDiff-27')).toBe(true);
     expect(idx.isSupportedBlockName('diffusion27')).toBe(true);
+    expect(idx.plugins.find((p) => p.id === 'artios-backbone')?.shortCode).toBe('ab');
 
     // Multi-role omni plugin appears in BOTH predictor and scorer role queries
     expect(idx.findByRole('predictor').map((p) => p.id)).toContain('omni-fold-score-28');

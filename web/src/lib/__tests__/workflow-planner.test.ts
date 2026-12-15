@@ -1414,4 +1414,339 @@ describe('WorkflowPlan R1–R4 regressions & Q1–Q10 reconciliation', () => {
     const repaired = repairDraftedWorkflowFromBioFeedback(paddedSiblingGraph).graph;
     expect(repaired.nodes.find((n) => n.id === 'af3_2')!.params.ligandCcdCodes).toBe('ATP');
   });
+
+  it('M1: covers artios-backbone, artios-potts, proton-pottsmpnn, cg2all, pulchra, bioemu2 across de_novo, conditioned_design, pdb, block_graph, and edit_current', () => {
+    // 1. de_novo with artios-backbone + artios-potts + bioemu2 (no invalid mode/omitAminoAcids, numSequences<=64)
+    const artiosDeNovo = compileWorkflowPlanToGraph({
+      kind: 'de_novo',
+      generators: ['artios-backbone'],
+      length: 96,
+      numDesigns: 2,
+      sequenceDesigners: ['artios-potts'],
+      numSequences: 24,
+      omitAminoAcids: 'CM',
+      topK: null,
+      refold: true,
+      foldModels: ['bioemu2'],
+      score: true,
+      stabilityScan: false,
+      summary: '96aa ArtiosBackbone -> ArtiosPotts -> BioEmu2',
+    });
+    expect(validateGraph(artiosDeNovo.graph)).toEqual([]);
+    const ab = artiosDeNovo.graph.nodes.find((n) => n.adapterId === 'artios-backbone')!;
+    const ap = artiosDeNovo.graph.nodes.find((n) => n.adapterId === 'artios-potts')!;
+    const bio = artiosDeNovo.graph.nodes.find((n) => n.adapterId === 'localfold-af2')!;
+    expect(ab.params).not.toHaveProperty('mode');
+    expect(ab.params.length).toBe(96);
+    expect(ap.params.numSequences).toBe(24);
+    expect(ap.params.omitAAs).toBe('CM');
+    expect(ap.params).not.toHaveProperty('omitAminoAcids');
+    expect(bio.params.model).toBe('bioemu2');
+    expect(bio.params.bioemu2Mode).toBe('equilibrium');
+
+    // 2. pdb with proton-pottsmpnn + cg2all + pulchra
+    const pdbMulti = compileWorkflowPlanToGraph({
+      kind: 'pdb',
+      pdbId: '1UBQ',
+      crop: null,
+      tasks: ['proton-pottsmpnn', 'cg2all'],
+      targetChain: null,
+      regions: null,
+      numSequences: 16,
+      omitAminoAcids: 'C',
+      topK: null,
+      refold: false,
+      foldModels: [],
+      stabilityScan: false,
+      summary: '1UBQ -> Proton-PottsMPNN & cg2all',
+    });
+    expect(validateGraph(pdbMulti.graph)).toEqual([]);
+    const pm = pdbMulti.graph.nodes.find((n) => n.adapterId === 'proton-pottsmpnn')!;
+    expect(pm.params.numSequences).toBe(16);
+    expect(pm.params.omitAAs).toBe('C');
+    expect(pdbMulti.graph.nodes.some((n) => n.adapterId === 'cg2all')).toBe(true);
+
+    // 3. block_graph normalizes omitAminoAcids -> omitAAs on artios-potts and steps -> numSteps on artios-backbone
+    const bgCompiled = compileWorkflowPlanToGraph({
+      kind: 'block_graph',
+      mode: 'new',
+      nodes: [
+        { id: 'ab_1', adapter: 'artios-backbone', label: 'ArtiosBackbone', params: { length: 80, steps: 150 } },
+        { id: 'ap_1', adapter: 'artios-potts', label: 'ArtiosPotts', params: { omitAminoAcids: 'CW', steps: 100 } },
+      ],
+      edges: [['ab_1', 'ap_1']],
+      unsupported: ['bioemu2', 'artios-backbone', 'cg2all', 'pulchra', 'UnknownModel99'],
+      summary: 'Artios block_graph normalization',
+    });
+    expect(bgCompiled.unsupported).toEqual(['UnknownModel99']);
+    expect(bgCompiled.graph.nodes.find((n) => n.id === 'ab_1')?.params.numSteps).toBe(150);
+    expect(bgCompiled.graph.nodes.find((n) => n.id === 'ap_1')?.params.omitAAs).toBe('CW');
+    expect(bgCompiled.graph.nodes.find((n) => n.id === 'ap_1')?.params.numSteps).toBe(100);
+
+    // 4. edit_current: update_params on artios-backbone, artios-potts, and bioemu2 + add_gnina empty note + multi-input remove_nodes splice
+    const edited = compileWorkflowPlanToGraph(
+      {
+        kind: 'edit_current',
+        operations: [
+          {
+            action: 'update_params',
+            attachToNodeId: null,
+            model: 'artios-backbone',
+            foldModels: [],
+            topK: null,
+            numSequences: null,
+            targetChain: null,
+            regions: null,
+            score: false,
+            numSteps: 120,
+          },
+          {
+            action: 'update_params',
+            attachToNodeId: null,
+            model: 'artios-potts',
+            foldModels: [],
+            topK: null,
+            numSequences: 48,
+            targetChain: null,
+            regions: null,
+            score: false,
+            omitAminoAcids: 'CMW',
+          },
+          {
+            action: 'update_params',
+            attachToNodeId: null,
+            model: 'bioemu2',
+            foldModels: [],
+            topK: null,
+            numSequences: null,
+            targetChain: null,
+            regions: null,
+            score: false,
+            bioemu2Mode: 'equilibrium',
+            numSamples: 8,
+          },
+          {
+            action: 'add_sequence_designer',
+            attachToNodeId: null,
+            model: 'proton-pottsmpnn',
+            foldModels: [],
+            topK: null,
+            numSequences: 12,
+            targetChain: null,
+            regions: null,
+            score: false,
+          },
+        ],
+        summary: 'Update Artios & BioEmu2 params and add Proton-PottsMPNN',
+      },
+      artiosDeNovo.graph,
+    );
+    expect(validateGraph(edited.graph)).toEqual([]);
+    expect(edited.graph.nodes.find((n) => n.adapterId === 'artios-backbone')?.params.numSteps).toBe(120);
+    expect(edited.graph.nodes.find((n) => n.adapterId === 'artios-potts')?.params.numSequences).toBe(48);
+    expect(edited.graph.nodes.find((n) => n.adapterId === 'artios-potts')?.params.omitAAs).toBe('CMW');
+    expect(edited.graph.nodes.find((n) => n.adapterId === 'localfold-af2')?.params.numSamples).toBe(8);
+    expect(edited.graph.nodes.some((n) => n.adapterId === 'proton-pottsmpnn')).toBe(true);
+
+    // 5. remove_nodes splices multi-input fan-in on structure-compare.structures
+    const cmpBase: WorkflowGraph = {
+      id: 'cmp-splice',
+      name: 'Compare Splice',
+      nodes: [
+        { id: 'g3', adapterId: 'genie3', params: { taskMode: 'unconditional', length: 60 } },
+        { id: 'cg', adapterId: 'cg2all', params: { variant: 'ca' } },
+        { id: 'r4', adapterId: 'rfd4-proteina', params: { mode: 'unconditional', length: 60 } },
+        { id: 'cmp', adapterId: 'structure-compare', params: { layout: 'overlay' } },
+      ],
+      edges: [
+        { fromNode: 'g3', fromPort: 'structure', toNode: 'cg', toPort: 'structure' },
+        { fromNode: 'cg', fromPort: 'structure', toNode: 'cmp', toPort: 'structures' },
+        { fromNode: 'r4', fromPort: 'structure', toNode: 'cmp', toPort: 'structures' },
+      ],
+    };
+    const cmpSpliced = compileWorkflowPlanToGraph(
+      {
+        kind: 'edit_current',
+        operations: [
+          {
+            action: 'remove_nodes',
+            attachToNodeId: null,
+            model: null,
+            foldModels: [],
+            topK: null,
+            numSequences: null,
+            targetChain: null,
+            regions: null,
+            score: false,
+            targetNodeIds: ['cg'],
+          },
+        ],
+        summary: 'Remove cg2all while preserving both compare branches',
+      },
+      cmpBase,
+    );
+    expect(validateGraph(cmpSpliced.graph)).toEqual([]);
+    expect(
+      cmpSpliced.graph.edges.filter((e) => e.toNode === 'cmp' && e.toPort === 'structures').map((e) => e.fromNode).sort(),
+    ).toEqual(['g3', 'r4']);
+
+    // 6. reconcilePlannedWorkflow does not hijack BIOEMU2 / ARTIOSPOTTS as sequences and extracts bioemu2 fold model
+    const rec = reconcilePlannedWorkflow(
+      {
+        kind: 'sequence',
+        sequences: ['MKTAYIAKQRQISFVKSHFSRQ'],
+        foldModels: ['monomer'],
+        summary: 'Fold sequence with BioEmu2',
+      },
+      'Fold MKTAYIAKQRQISFVKSHFSRQ with BIOEMU2 and ARTIOSPOTTS',
+    ) as SequenceWorkflowPlan;
+    expect(rec.sequences).toEqual(['MKTAYIAKQRQISFVKSHFSRQ']);
+    expect(rec.foldModels).toEqual(['bioemu2']);
+
+    // 7. add_gnina emits a clear note if no structure node exists
+    const seqOnlyBase = compileWorkflowPlanToGraph({
+      kind: 'sequence',
+      sequences: ['MKTAYIAKQRQISFVKSHFSRQ'],
+      foldModels: ['monomer'],
+      summary: 'Seq only',
+    }).graph;
+    const removedFold = {
+      ...seqOnlyBase,
+      nodes: [seqOnlyBase.nodes[0]],
+      edges: [],
+    };
+    const gninaSkipped = compileWorkflowPlanToGraph(
+      {
+        kind: 'edit_current',
+        operations: [
+          {
+            action: 'add_gnina',
+            attachToNodeId: null,
+            model: null,
+            foldModels: [],
+            topK: null,
+            numSequences: null,
+            targetChain: null,
+            regions: null,
+            score: false,
+          },
+        ],
+        summary: 'Add GNINA',
+      },
+      removedFold,
+    );
+    expect(gninaSkipped.notes.some((n) => /Skipped GNINA/i.test(n))).toBe(true);
+
+    // 8. solublempnn keyword targets only family==='solublempnn' when multiple MPNN nodes exist
+    const dualMpnn: WorkflowGraph = {
+      id: 'dual-mpnn',
+      name: 'Dual MPNN',
+      nodes: [
+        { id: 'pdb', adapterId: 'pdb-input', params: { mode: 'demo-bundle' } },
+        { id: 'sol', adapterId: 'web-protein-mpnn', params: { family: 'solublempnn', temperature: 0.1 } },
+        { id: 'prot', adapterId: 'web-protein-mpnn', params: { family: 'proteinmpnn', temperature: 0.1 } },
+      ],
+      edges: [
+        { fromNode: 'pdb', fromPort: 'structure', toNode: 'sol', toPort: 'structure' },
+        { fromNode: 'pdb', fromPort: 'structure', toNode: 'prot', toPort: 'structure' },
+      ],
+    };
+    const solEdit = parseDeterministicEditOperations('set SolubleMPNN temperature to 0.25', dualMpnn)!;
+    const solUpdated = compileWorkflowPlanToGraph(solEdit, dualMpnn).graph;
+    expect(solUpdated.nodes.find((n) => n.id === 'sol')?.params.temperature).toBe(0.25);
+    expect(solUpdated.nodes.find((n) => n.id === 'prot')?.params.temperature).toBe(0.1);
+
+    // 9. Gate 2 regression: artios-backbone + binder benchmark skips unsupported contig fallback
+    const abBinderCompiled = compileWorkflowPlanToGraph({
+      kind: 'conditioned_design',
+      pdbId: '5O45',
+      benchmarkId: 'pdl1_5o45',
+      crop: null,
+      designTask: 'binder',
+      generators: ['artios-backbone'],
+      length: 75,
+      numDesigns: 1,
+      sequenceDesigners: ['artios-potts'],
+      numSequences: 2,
+      topK: null,
+      refold: false,
+      foldModels: ['monomer'],
+      score: true,
+      stabilityScan: false,
+      summary: 'ArtiosBackbone on binder benchmark',
+    });
+    expect(validateGraph(abBinderCompiled.graph)).toEqual([]);
+    const abBinderNode = abBinderCompiled.graph.nodes.find((n) => n.adapterId === 'artios-backbone')!;
+    expect(abBinderNode.params.motifContig).toBe('');
+
+    // 10. Gate 2 regression: Proton-Potts + ArtiosPotts collision, RFD4-Proteina exclusion, temperature=0, add_esmc/add_dyna1
+    const multiPottsGraph: WorkflowGraph = {
+      id: 'multi-potts',
+      name: 'Multi Potts',
+      nodes: [
+        { id: 'rfd4', adapterId: 'rfd4-proteina', params: { length: 80 } },
+        { id: 'ap', adapterId: 'artios-potts', params: { temperature: 0.2 } },
+        { id: 'pm', adapterId: 'proton-pottsmpnn', params: { temperature: 0.2 } },
+      ],
+      edges: [
+        { fromNode: 'rfd4', fromPort: 'structure', toNode: 'ap', toPort: 'structure' },
+        { fromNode: 'rfd4', fromPort: 'structure', toNode: 'pm', toPort: 'structure' },
+      ],
+    };
+    const bothPottsEdit = parseDeterministicEditOperations(
+      'remove Proton-PottsMPNN and ArtiosPotts',
+      multiPottsGraph,
+    )!;
+    const bothPottsOp = bothPottsEdit.operations.find((o) => o.action === 'remove_nodes')!;
+    expect(bothPottsOp.targetNodeIds).toEqual(expect.arrayContaining(['ap', 'pm']));
+
+    const onlyProtonEdit = parseDeterministicEditOperations(
+      'set Proton-PottsMPNN temperature to 0',
+      multiPottsGraph,
+    )!;
+    const onlyProtonOp = onlyProtonEdit.operations.find((o) => o.action === 'update_params')!;
+    expect(onlyProtonOp.targetNodeIds).toEqual(['pm']);
+    expect(onlyProtonOp.temperature).toBe(0);
+    const zeroTempGraph = compileWorkflowPlanToGraph(onlyProtonEdit, multiPottsGraph).graph;
+    expect(zeroTempGraph.nodes.find((n) => n.id === 'pm')?.params.temperature).toBe(0);
+    expect(zeroTempGraph.nodes.find((n) => n.id === 'ap')?.params.temperature).toBe(0.2);
+
+    const rfd4RemoveEdit = parseDeterministicEditOperations('remove RFD4-Proteina', multiPottsGraph)!;
+    expect(rfd4RemoveEdit.operations[0].targetAdapterIds).toEqual(['rfd4-proteina']);
+
+    const esmcEdit = parseDeterministicEditOperations('add ESM-C', multiPottsGraph)!;
+    const withEsmc = compileWorkflowPlanToGraph(esmcEdit, multiPottsGraph).graph;
+    expect(withEsmc.nodes.some((n) => n.adapterId === 'esmc')).toBe(true);
+
+    const dynaEdit = parseDeterministicEditOperations('add Dyna-1', multiPottsGraph)!;
+    const withDyna = compileWorkflowPlanToGraph(dynaEdit, multiPottsGraph).graph;
+    expect(withDyna.nodes.some((n) => n.adapterId === 'dyna1')).toBe(true);
+
+    const rule3Both = reconcilePlannedWorkflow(
+      {
+        kind: 'conditioned_design',
+        pdbId: '1UBQ',
+        benchmarkId: null,
+        crop: null,
+        designTask: 'motif',
+        generators: ['rfd4-proteina'],
+        length: 80,
+        numDesigns: 1,
+        numSequences: 2,
+        topK: null,
+        partialFraction: null,
+        sequenceDesigners: ['artios-potts'],
+        foldModels: [],
+        refold: false,
+        score: false,
+        stabilityScan: false,
+        summary: 'test',
+      },
+      'Run ArtiosPotts and Proton-PottsMPNN on 1UBQ',
+    );
+    expect(rule3Both.kind).toBe('pdb');
+    if (rule3Both.kind === 'pdb') {
+      expect(rule3Both.tasks).toEqual(expect.arrayContaining(['proton-pottsmpnn', 'artios-potts']));
+    }
+  });
 });

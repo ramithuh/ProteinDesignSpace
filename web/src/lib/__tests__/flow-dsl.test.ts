@@ -2,12 +2,16 @@ import { describe, expect, it } from 'vitest';
 import { ADAPTER_REGISTRY, LOCALFOLD_MODEL_OPTIONS, WORKFLOW_PRESETS } from '$lib/engine/registry';
 import {
   ADAPTER_TO_SHORT,
+  ALL_ATOM_GENERATORS,
+  CA_ONLY_GENERATORS,
   FLOW_MODEL_ALIASES,
   SHORT_TO_ADAPTER,
   decodeFlowQuery,
   decodeWorkflowQuery,
   encodeCompactShareQuery,
   encodeGraphToFlow,
+  isAllAtomGenerator,
+  isCaOnlyGenerator,
   isMarkdownSafeFlowUrl,
   parseFlowDsl,
   parseRecipeSafe,
@@ -685,5 +689,128 @@ describe('engine/flow-dsl', () => {
     expect(byId.get('d')?.numSteps).toBe(35);
     expect(byId.get('e')?.nSampleStep).toBe(80);
     expect(byId.get('f')?.steps).toBe(60);
+  });
+
+  it('M1: supports bioemu/bioemu-2 aliases, steps=/omit= on non-generate adapters, intra-param commas/semicolons on protonationCentres, and shared generator sets', () => {
+    // 1. bioemu & bioemu-2 top-level aliases resolve to localfold-af2 (model: 'bioemu2')
+    expect(resolveFlowModelAlias('bioemu')).toEqual({
+      adapterId: 'localfold-af2',
+      presetParams: { model: 'bioemu2' },
+    });
+    expect(resolveFlowModelAlias('bioemu-2')).toEqual({
+      adapterId: 'localfold-af2',
+      presetParams: { model: 'bioemu2' },
+    });
+    const bioemuFlow = parseFlowDsl('seq:sequence=MKTAYIAKQRQISFVKSHFSRQ~bioemu');
+    expect(bioemuFlow.ok).toBe(true);
+    expect(bioemuFlow.graph?.nodes[1].params.model).toBe('bioemu2');
+
+    // 2. steps= and omit=/omitAminoAcids= map cleanly onto artios-backbone, artios-potts, proton-pottsmpnn
+    const artiosFlow = parseFlowDsl(
+      'pdb:pdbId=1PRW~ab:length=100,steps=120,motifContig=10-20,A16-35,10-20~ap:steps=80,omit=CMW,numSequences=16',
+    );
+    expect(artiosFlow.ok, JSON.stringify(artiosFlow.errors)).toBe(true);
+    const abNode = artiosFlow.graph!.nodes.find((n) => n.adapterId === 'artios-backbone')!;
+    const apNode = artiosFlow.graph!.nodes.find((n) => n.adapterId === 'artios-potts')!;
+    expect(abNode.params.numSteps).toBe(120);
+    expect(abNode.params).not.toHaveProperty('steps');
+    expect(abNode.params.motifContig).toBe('10-20,A16-35,10-20');
+    expect(apNode.params.numSteps).toBe(80);
+    expect(apNode.params).not.toHaveProperty('steps');
+    expect(apNode.params.omitAAs).toBe('CMW');
+    expect(apNode.params).not.toHaveProperty('omit');
+
+    // 3. Comma-separated and semicolon/pipe-separated protonationCentres / protonationOverrides / tiedPositions
+    const pmComma = parseFlowDsl(
+      'pdb:pdbId=1UBQ~pm:protonationCentres=A42=HIS-P,A58=GLU-P,lambda=0.8,omitAminoAcids=C',
+    );
+    expect(pmComma.ok, JSON.stringify(pmComma.errors)).toBe(true);
+    const pmCommaNode = pmComma.graph!.nodes[1];
+    expect(pmCommaNode.params.protonationCentres).toBe('A42=HIS-P,A58=GLU-P');
+    expect(pmCommaNode.params.lambda).toBe(0.8);
+    expect(pmCommaNode.params.omitAAs).toBe('C');
+
+    const pmSemi = decodeFlowQuery(
+      'https://denovo.run/?flow=src:pdb:pdbId=1UBQ~pm:protonationCentres=A42=HIS-P%3BA58=GLU-P;src~ap',
+    );
+    expect(pmSemi.ok, JSON.stringify(pmSemi.errors)).toBe(true);
+    expect(pmSemi.graph?.nodes).toHaveLength(3);
+    expect(pmSemi.graph?.nodes.find((n) => n.adapterId === 'proton-pottsmpnn')?.params.protonationCentres).toBe(
+      'A42=HIS-P;A58=GLU-P',
+    );
+
+    const pmPipe = parseFlowDsl(
+      'pdb:pdbId=1UBQ~pm:protonationOverrides=A42=HIS-P|A58=ASP-D,numSequences=12',
+    );
+    expect(pmPipe.ok, JSON.stringify(pmPipe.errors)).toBe(true);
+    expect(pmPipe.graph?.nodes[1].params.protonationOverrides).toBe('A42=HIS-P; A58=ASP-D');
+    expect(pmPipe.graph?.nodes[1].params.numSequences).toBe(12);
+
+    const tiedComma = parseFlowDsl(
+      'pdb:pdbId=1UBQ~m:tiedPositions=A10=B10,A12=B12,numSequences=4',
+    );
+    expect(tiedComma.ok, JSON.stringify(tiedComma.errors)).toBe(true);
+    expect(tiedComma.graph?.nodes[1].params.tiedPositions).toBe('A10=B10,A12=B12');
+    expect(tiedComma.graph?.nodes[1].params.numSequences).toBe(4);
+
+    // Gate 2 regression: mixed , + |, mixed ; + ,, multi-char colon chains, chainless single digits
+    const pmMixedCommaPipe = parseFlowDsl(
+      'pdb:pdbId=1UBQ~pm:protonationCentres=A42=HIS-P,A58=GLU-P|B12=ASP-P,lambda=0.5~af2',
+    );
+    expect(pmMixedCommaPipe.ok, JSON.stringify(pmMixedCommaPipe.errors)).toBe(true);
+    expect(pmMixedCommaPipe.graph?.nodes[1].params.protonationCentres).toBe(
+      'A42=HIS-P,A58=GLU-P; B12=ASP-P',
+    );
+    expect(pmMixedCommaPipe.graph?.nodes[1].params.lambda).toBe(0.5);
+
+    const pmMixedSemiComma = parseFlowDsl(
+      'pdb:pdbId=1UBQ~pm:protonationCentres=A42=HIS-P;A58=GLU-P,A70=ASP-P~af2',
+    );
+    expect(pmMixedSemiComma.ok, JSON.stringify(pmMixedSemiComma.errors)).toBe(true);
+    expect(pmMixedSemiComma.graph?.nodes[1].params.protonationCentres).toBe(
+      'A42=HIS-P;A58=GLU-P,A70=ASP-P',
+    );
+
+    const tiedMixedSemiComma = parseFlowDsl(
+      'pdb:pdbId=1UBQ~m:tiedPositions=A10=B10;A12=B12,A14=B14~af2',
+    );
+    expect(tiedMixedSemiComma.ok, JSON.stringify(tiedMixedSemiComma.errors)).toBe(true);
+    expect(tiedMixedSemiComma.graph?.nodes[1].params.tiedPositions).toBe(
+      'A10=B10;A12=B12,A14=B14',
+    );
+
+    const pmColonChains = parseFlowDsl(
+      'pdb:pdbId=1UBQ~pm:protonationCentres=AA:42=HIS-P;BB:58=GLU-P~af2',
+    );
+    expect(pmColonChains.ok, JSON.stringify(pmColonChains.errors)).toBe(true);
+    expect(pmColonChains.graph?.nodes[1].params.protonationCentres).toBe(
+      'AA:42=HIS-P;BB:58=GLU-P',
+    );
+
+    const pmSingleDigitChainless = parseFlowDsl(
+      'pdb:pdbId=1UBQ~pm:protonationOverrides=5=HIS-P;10=GLU-P~af2',
+    );
+    expect(pmSingleDigitChainless.ok, JSON.stringify(pmSingleDigitChainless.errors)).toBe(true);
+    expect(pmSingleDigitChainless.graph?.nodes[1].params.protonationOverrides).toBe(
+      '5=HIS-P;10=GLU-P',
+    );
+
+    // 4. Shared generator classification sets
+    expect(isCaOnlyGenerator('genie3')).toBe(true);
+    expect(CA_ONLY_GENERATORS.has('sid-protein')).toBe(true);
+    for (const allAtomId of [
+      'rfd4-proteina',
+      'rfd3',
+      'artios-backbone',
+      'la-proteina',
+      'frameflow',
+      'foldflow2',
+      'boltzgen',
+      'protpardelle',
+      'rfdiffusion',
+    ]) {
+      expect(isAllAtomGenerator(allAtomId), `Expected ${allAtomId} in ALL_ATOM_GENERATORS`).toBe(true);
+      expect(ALL_ATOM_GENERATORS.has(allAtomId)).toBe(true);
+    }
   });
 });

@@ -10,10 +10,28 @@ import {
 import {
   UI_TRACKING_PARAM_KEYS,
   applyPlannerBenchmarkSeedingToNode,
+  isBenchmarkSupportedForAdapter,
   isResidueSpecDisjointFromBenchmark,
 } from './benchmark-sync';
 import { extractUpstreamHoloHints, validateBioCapabilities } from './bio-capabilities';
+import {
+  BIOEMU2_DEFAULT_RECYCLES,
+  BIOEMU2_DEFAULT_SAMPLES,
+  BIOEMU2_DEFAULT_STEPS,
+  BIOEMU2_MAX_LAG_NS,
+  BIOEMU2_MAX_PROPAGATION_STEPS,
+  BIOEMU2_MAX_SAMPLES,
+  BIOEMU2_MAX_TRAJECTORIES,
+  BIOEMU2_MIN_LAG_NS,
+  BIOEMU2_MODES,
+} from './bioemu2-constants';
 import { resolveLocalFoldEffectiveConfig } from './conditioning';
+import {
+  ALL_ATOM_GENERATORS,
+  CA_ONLY_GENERATORS,
+  isCaOnlyGenerator,
+  resolveFlowModelAlias,
+} from './flow-dsl';
 import { autoLayoutGraph, defaultParamsForAdapter, validateConnection, validateGraph } from './graph-utils';
 import { sanitizeEvoDiffFixedSequence } from './param-validation';
 import { ADAPTER_REGISTRY, LOCALFOLD_MODEL_OPTIONS } from './registry';
@@ -54,19 +72,43 @@ function isGeneratorAdapter(adapterId: string): boolean {
   return resolvePlannerManifest(adapterId)?.stage === 'generate';
 }
 
-export type GeneratorId = 'rfd4-proteina' | 'genie3' | 'protpardelle' | (string & {});
+export type GeneratorId =
+  | 'rfd4-proteina'
+  | 'genie3'
+  | 'protpardelle'
+  | 'rfd3'
+  | 'boltzgen'
+  | 'artios-backbone'
+  | 'rfdiffusion'
+  | 'la-proteina'
+  | 'proteina'
+  | 'sid-protein'
+  | 'genie2'
+  | 'frameflow'
+  | 'foldflow2'
+  | (string & {});
 export type SequenceDesignerId =
   | 'native'
   | 'web-protein-mpnn'
   | 'solublempnn'
   | 'ligandmpnn'
   | 'lasermpnn'
+  | 'artios-potts'
+  | 'proton-pottsmpnn'
   | 'esmif1'
   | 'antifold'
   | (string & {});
 export type FoldOracleId =
   | 'monomer'
+  | 'monomer-2'
+  | 'monomer-3'
+  | 'monomer-4'
+  | 'monomer-5'
   | 'multimer'
+  | 'multimer-2'
+  | 'multimer-3'
+  | 'multimer-4'
+  | 'multimer-5'
   | 'rosettafold3'
   | 'boltz2'
   | 'protenix2'
@@ -77,12 +119,15 @@ export type FoldOracleId =
   | 'ef2-fast-300m'
   | 'ef2-fast-600m'
   | 'af3'
+  | 'bioemu2'
   | (string & {});
 
 export type PdbTaskId =
   | 'thermompnn'
   | 'ligandmpnn'
   | 'lasermpnn'
+  | 'artios-potts'
+  | 'proton-pottsmpnn'
   | 'antifold'
   | 'esmif1'
   | 'proteinmpnn'
@@ -90,6 +135,8 @@ export type PdbTaskId =
   | 'esmc'
   | 'dyna1'
   | 'gnina'
+  | 'cg2all'
+  | 'pulchra'
   | (string & {});
 
 export type EditActionId =
@@ -121,6 +168,14 @@ export interface GraphEditOperation {
   omitAminoAcids?: string | null;
   numDesigns?: number | null;
   mpnnFamily?: MpnnFamilyId | null;
+  numSteps?: number | null;
+  length?: number | null;
+  motifContig?: string | null;
+  unindexedMotif?: boolean | null;
+  bioemu2Mode?: string | null;
+  numSamples?: number | null;
+  propagationSteps?: number | null;
+  propagationLagNs?: number | null;
 }
 
 export interface DeNovoWorkflowPlan {
@@ -604,6 +659,7 @@ function attachDownstreamEval(opts: {
       const foldId = nextId('fold');
       if (!primaryFoldId) primaryFoldId = foldId;
       const oLabel = oracleShortLabel(oracle);
+      const isBioemu2 = oracle === 'bioemu2';
       nodes.push({
         id: foldId,
         adapterId: 'localfold-af2',
@@ -611,6 +667,14 @@ function attachDownstreamEval(opts: {
         params: {
           ...defaultParamsForAdapter('localfold-af2'),
           model: oracle,
+          ...(isBioemu2
+            ? {
+                bioemu2Mode: 'equilibrium',
+                numSamples: BIOEMU2_DEFAULT_SAMPLES,
+                diffusionSteps: BIOEMU2_DEFAULT_STEPS,
+                recycles: BIOEMU2_DEFAULT_RECYCLES,
+              }
+            : {}),
           ...(msaMode ? { msaMode } : {}),
         },
       });
@@ -748,8 +812,28 @@ function resolveSequenceDesignerNodeSpec(
       extraParams: {},
     };
   }
+  if (designerId === 'artios-potts' || designerId === 'potts') {
+    return {
+      dedupeKey: 'artios-potts',
+      adapterId: 'artios-potts',
+      label: 'ArtiosPotts',
+      extraParams: {},
+    };
+  }
+  if (
+    designerId === 'proton-pottsmpnn' ||
+    designerId === 'proton-potts' ||
+    designerId === 'protonpotts'
+  ) {
+    return {
+      dedupeKey: 'proton-pottsmpnn',
+      adapterId: 'proton-pottsmpnn',
+      label: 'Proton-PottsMPNN',
+      extraParams: {},
+    };
+  }
   // web-protein-mpnn or solublempnn
-  const isCa = CA_ONLY_GENERATORS.has(genId) || mpnnFamily === 'ca';
+  const isCa = isCaOnlyGenerator(genId) || mpnnFamily === 'ca';
   if (isCa) {
     return {
       dedupeKey: 'web-protein-mpnn:ca',
@@ -781,6 +865,35 @@ function resolveSequenceDesignerNodeSpec(
     label: 'ProteinMPNN',
     extraParams: {},
   };
+}
+
+function getSchemaIntegerBounds(
+  adapterId: string,
+  key: string,
+  fallbackMin: number,
+  fallbackMax: number,
+): { min: number; max: number } {
+  const field = resolvePlannerManifest(adapterId)?.paramSchema?.find((f) => f.key === key);
+  return {
+    min: typeof field?.min === 'number' ? field.min : fallbackMin,
+    max: typeof field?.max === 'number' ? field.max : fallbackMax,
+  };
+}
+
+function getGeneratorNodePrefix(genId: string): string {
+  if (genId === 'genie3') return 'genie';
+  if (genId === 'protpardelle') return 'pardelle';
+  if (genId === 'rfd4-proteina') return 'rfd4';
+  if (genId === 'artios-backbone') return 'artios';
+  const cleaned = genId.replace(/[^a-z0-9]/gi, '').slice(0, 8);
+  return cleaned || 'gen';
+}
+
+function getGeneratorLabel(genId: string): string {
+  if (genId === 'genie3') return 'Genie 3';
+  if (genId === 'protpardelle') return 'ProtPardelle-1c';
+  if (genId === 'rfd4-proteina') return 'RFD4-Proteina';
+  return resolvePlannerManifest(genId)?.shortName ?? genId;
 }
 
 function attachGeneratorBranch(opts: {
@@ -826,15 +939,9 @@ function attachGeneratorBranch(opts: {
     dynamicsScan = false,
   } = opts;
 
-  const nodeId = nextId(
-    genId === 'genie3' ? 'genie' : genId === 'protpardelle' ? 'pardelle' : 'rfd4',
-  );
-  const genLabel =
-    genId === 'genie3'
-      ? 'Genie 3'
-      : genId === 'protpardelle'
-        ? 'ProtPardelle-1c'
-        : 'RFD4-Proteina';
+  const genManifest = resolvePlannerManifest(genId);
+  const nodeId = nextId(getGeneratorNodePrefix(genId));
+  const genLabel = getGeneratorLabel(genId);
   nodes.push({
     id: nodeId,
     adapterId: genId,
@@ -846,24 +953,31 @@ function attachGeneratorBranch(opts: {
   });
 
   if (sourcePdbNodeId) {
-    edges.push({
-      fromNode: sourcePdbNodeId,
-      fromPort: 'structure',
-      toNode: nodeId,
-      toPort: 'structure',
-    });
+    const inPort = genManifest && 'template' in genManifest.inputs && !('structure' in genManifest.inputs)
+      ? 'template'
+      : 'structure';
+    if (genManifest && Object.hasOwn(genManifest.inputs, inPort)) {
+      edges.push({
+        fromNode: sourcePdbNodeId,
+        fromPort: 'structure',
+        toNode: nodeId,
+        toPort: inPort,
+      });
+    }
   }
 
   // Decide sequence design branch(es):
-  // - If user explicitly requested 1+ sequenceDesigners (e.g. compare RFD4 native seq vs ProteinMPNN, or ProteinMPNN vs LigandMPNN), fan out!
-  // - 'native' on RFD4 / ProtPardelle uses its built-in co-designed `sequences` port directly; on Genie 3 (Cα-only), falls back to Cα-ProteinMPNN.
-  // - Otherwise Genie 3 gets Cα-ProteinMPNN, and RFD4 / ProtPardelle use their native `sequences` port directly.
+  // - Generators with co-designed `sequences` (RFD4, RFD3, ProtPardelle, La-Proteina) can use native seqs;
+  // - Cα-only generators (Genie 3, Genie 2, Proteina, SiD-Protein) and structure-only generators
+  //   (ArtiosBackbone, BoltzGen, FrameFlow, FoldFlow 2, RFdiffusion) require an inverse folder.
+  const hasNativeSequences = Boolean(genManifest?.outputs?.sequences);
+  const needsInverseFolder = !hasNativeSequences || isCaOnlyGenerator(genId);
   const mappedDesigners: Array<SequenceDesignerId | null> =
     sequenceDesigners.length > 0
       ? sequenceDesigners.map((d) =>
-          d === 'native' ? (genId === 'genie3' ? 'web-protein-mpnn' : null) : d,
+          d === 'native' ? (needsInverseFolder ? 'web-protein-mpnn' : null) : d,
         )
-      : genId === 'genie3'
+      : needsInverseFolder
         ? ['web-protein-mpnn']
         : [null];
 
@@ -880,7 +994,6 @@ function attachGeneratorBranch(opts: {
 
   const sanitizedOmit = sanitizeOmitAminoAcids(omitAminoAcids);
   const clampedTemp = clampTemperature(temperature);
-  const boundedSeqs = Math.max(1, Math.min(8, Math.round(numSequences || 2)));
   const multiDesigner = effectiveDesigners.length > 1;
 
   for (const designerId of effectiveDesigners) {
@@ -890,16 +1003,21 @@ function attachGeneratorBranch(opts: {
     if (designerId) {
       const spec = resolveSequenceDesignerNodeSpec(designerId, genId, mpnnFamily);
       const seqId = nextId('seq');
-      const supportsOmit =
+      const { min: seqMin, max: seqMax } = getSchemaIntegerBounds(spec.adapterId, 'numSequences', 1, 8);
+      const boundedSeqs = Math.max(seqMin, Math.min(seqMax, Math.round(numSequences || 2)));
+      const supportsOmitAminoAcids =
         spec.adapterId === 'web-protein-mpnn' ||
         spec.adapterId === 'ligandmpnn' ||
         spec.adapterId === 'lasermpnn';
+      const supportsOmitAAs =
+        spec.adapterId === 'artios-potts' || spec.adapterId === 'proton-pottsmpnn';
       const designerParams: Record<string, unknown> = {
         ...defaultParamsForAdapter(spec.adapterId),
         ...spec.extraParams,
         numSequences: boundedSeqs,
         ...(clampedTemp !== undefined ? { temperature: clampedTemp } : {}),
-        ...(supportsOmit && sanitizedOmit ? { omitAminoAcids: sanitizedOmit } : {}),
+        ...(supportsOmitAminoAcids && sanitizedOmit ? { omitAminoAcids: sanitizedOmit } : {}),
+        ...(supportsOmitAAs && sanitizedOmit ? { omitAAs: sanitizedOmit } : {}),
       };
       nodes.push({
         id: seqId,
@@ -918,7 +1036,12 @@ function attachGeneratorBranch(opts: {
         subTag = branchTag ? `${branchTag} · ${spec.label}` : spec.label;
       }
     } else if (multiDesigner) {
-      const nativeTag = genId === 'protpardelle' ? 'ProtPardelle seq' : 'RFD4 seq';
+      const nativeTag =
+        genId === 'protpardelle'
+          ? 'ProtPardelle seq'
+          : genId === 'rfd4-proteina'
+            ? 'RFD4 seq'
+            : `${genLabel} seq`;
       subTag = branchTag ? `${branchTag} · ${nativeTag}` : nativeTag;
     }
 
@@ -970,20 +1093,16 @@ function findUpstreamStructureForSeqNode(
   return null;
 }
 
-const FOLD_ORACLE_SET = new Set<string>([
-  'monomer',
-  'multimer',
-  'rosettafold3',
-  'boltz2',
-  'protenix2',
-  'openbind0',
-  'opendde',
-  'mol1',
-  'intellifold2',
-  'ef2-fast-300m',
-  'ef2-fast-600m',
-  'af3',
-]);
+const FOLD_ORACLE_SET = new Set<string>(LOCALFOLD_MODEL_OPTIONS.map((m) => m.id));
+
+function arePortTypesCompatible(
+  outType: string | readonly string[],
+  inType: string | readonly string[],
+): boolean {
+  const outSet = Array.isArray(outType) ? outType : [outType];
+  const inSet = new Set(Array.isArray(inType) ? inType : [inType]);
+  return outSet.some((t) => inSet.has(t));
+}
 
 function matchesTargetSelector(node: WorkflowNode, rawToken: string): boolean {
   const tok = rawToken.trim().toLowerCase();
@@ -995,33 +1114,90 @@ function matchesTargetSelector(node: WorkflowNode, rawToken: string): boolean {
   if (tok === 'esmif1' || tok === 'esm-if1') {
     return node.adapterId === 'antifold-esmif1' && String(node.params.variant ?? 'antifold') === 'esmif1';
   }
-  if (tok === 'solublempnn') {
+  if (tok === 'solublempnn' || tok === 'soluble-mpnn') {
     return node.adapterId === 'web-protein-mpnn' && String(node.params.family ?? 'solublempnn') === 'solublempnn';
   }
-  if (tok === 'proteinmpnn' || tok === 'ca-proteinmpnn' || tok === 'mpnn') {
+  if (tok === 'campnn' || tok === 'ca-mpnn' || tok === 'ca-proteinmpnn' || tok === 'ca-protein-mpnn') {
+    return node.adapterId === 'web-protein-mpnn' && String(node.params.family ?? '') === 'ca';
+  }
+  if (tok === 'proteinmpnn' || tok === 'mpnn') {
     return node.adapterId === 'web-protein-mpnn';
   }
   if (tok === 'esmc' || tok === 'esm-c') return node.adapterId === 'esmc';
   if (tok === 'dyna1' || tok === 'dyna-1') return node.adapterId === 'dyna1';
   if (tok === 'gnina' || tok === 'gnina1.3' || tok === 'gnina-1.3') return node.adapterId === 'gnina';
   if (tok === 'thermompnn') return node.adapterId === 'thermompnn';
-  if (tok === 'ligandmpnn') return node.adapterId === 'ligandmpnn';
-  if (tok === 'lasermpnn') return node.adapterId === 'lasermpnn';
+  if (tok === 'ligandmpnn' || tok === 'ligand-mpnn') return node.adapterId === 'ligandmpnn';
+  if (tok === 'lasermpnn' || tok === 'laser-mpnn') return node.adapterId === 'lasermpnn';
+  if (tok === 'artiospotts' || tok === 'potts') return node.adapterId === 'artios-potts';
+  if (tok === 'proton-potts' || tok === 'protonpotts' || tok === 'proton-mpnn') {
+    return node.adapterId === 'proton-pottsmpnn';
+  }
+  if (tok === 'artiosbackbone' || tok === 'artios-bb' || tok === 'artios-diffusion') {
+    return node.adapterId === 'artios-backbone';
+  }
+  if (tok === 'backmap' || tok === 'cg2all-ca' || tok === 'cg2all-fix') return node.adapterId === 'cg2all';
+  if (tok === 'pulchra-3.06' || tok === 'allatom') return node.adapterId === 'pulchra';
   if (tok === 'topk' || tok === 'top-k' || tok === 'top-k-filter') return node.adapterId === 'top-k-filter';
   if (tok === 'scrmsd' || tok === 'scorer' || tok === 'designability-scorer') {
     return node.adapterId === 'designability-scorer';
   }
+  if (tok === 'rfd4' || tok === 'rfd4proteina' || tok === 'proteina-rfd4') {
+    return node.adapterId === 'rfd4-proteina';
+  }
+  if (tok === 'rfdiffusion3') return node.adapterId === 'rfd3';
+  if (tok === 'rfdiffusion1' || tok === 'rfd1' || tok === 'rfd') return node.adapterId === 'rfdiffusion';
+  if (tok === 'laproteina') return node.adapterId === 'la-proteina';
+  if (tok === 'sid') return node.adapterId === 'sid-protein';
+  if (tok === 'g2' || tok === 'genie-2') return node.adapterId === 'genie2';
+  if (tok === 'g3' || tok === 'genie-3') return node.adapterId === 'genie3';
+  if (tok === 'frame-flow') return node.adapterId === 'frameflow';
+  if (tok === 'foldflow-2' || tok === 'fold-flow-2') return node.adapterId === 'foldflow2';
   if (tok === 'af2' || tok === 'alphafold2') {
     return node.adapterId === 'localfold-af2' && String(node.params.model ?? 'monomer').trim().startsWith('monomer');
   }
-  if (tok === 'rf3' || tok === 'rosettafold3') {
+  if (tok === 'af2-multimer' || tok === 'alphafold2-multimer' || tok === 'multimer') {
+    return node.adapterId === 'localfold-af2' && String(node.params.model ?? '').trim().startsWith('multimer');
+  }
+  if (tok === 'rf3' || tok === 'rosettafold-3' || tok === 'rosettafold3') {
     return node.adapterId === 'localfold-af2' && String(node.params.model ?? '').trim() === 'rosettafold3';
   }
   if (tok === 'boltz-2' || tok === 'boltz2') {
     return node.adapterId === 'localfold-af2' && String(node.params.model ?? '').trim() === 'boltz2';
   }
+  if (tok === 'af3' || tok === 'alphafold3' || tok === 'alphafold-3') {
+    return node.adapterId === 'localfold-af2' && String(node.params.model ?? '').trim() === 'af3';
+  }
+  if (tok === 'bioemu' || tok === 'bioemu-2' || tok === 'bioemu2') {
+    return node.adapterId === 'localfold-af2' && String(node.params.model ?? '').trim() === 'bioemu2';
+  }
+  if (tok === 'esmfold2' || tok === 'ef2' || tok === 'ef2-300m') {
+    return node.adapterId === 'localfold-af2' && String(node.params.model ?? '').trim() === 'ef2-fast-300m';
+  }
+  if (tok === 'ef2-600m') {
+    return node.adapterId === 'localfold-af2' && String(node.params.model ?? '').trim() === 'ef2-fast-600m';
+  }
+  if (tok === 'openfold3' || tok === 'openbind-0') {
+    return node.adapterId === 'localfold-af2' && String(node.params.model ?? '').trim() === 'openbind0';
+  }
+  if (tok === 'protenix-v2') {
+    return node.adapterId === 'localfold-af2' && String(node.params.model ?? '').trim() === 'protenix2';
+  }
+  if (tok === 'mol-1') {
+    return node.adapterId === 'localfold-af2' && String(node.params.model ?? '').trim() === 'mol1';
+  }
+  if (tok === 'intellifold-2') {
+    return node.adapterId === 'localfold-af2' && String(node.params.model ?? '').trim() === 'intellifold2';
+  }
   if (FOLD_ORACLE_SET.has(tok)) {
     return node.adapterId === 'localfold-af2' && String(node.params.model ?? 'monomer').trim() === tok;
+  }
+  const aliasResolved = resolveFlowModelAlias(tok);
+  if (aliasResolved && node.adapterId === aliasResolved.adapterId) {
+    if (!aliasResolved.presetParams) return true;
+    return Object.entries(aliasResolved.presetParams).every(
+      ([k, v]) => String(node.params?.[k] ?? '').trim() === String(v),
+    );
   }
   return false;
 }
@@ -1093,7 +1269,7 @@ function applyEditCurrentPlan(
       const splicedEdges: WorkflowEdge[] = [];
       const findPassThroughSource = (
         removedNodeId: string,
-        neededType: string,
+        neededType: string | readonly string[],
         visited = new Set<string>(),
       ): { fromNode: string; fromPort: string } | null => {
         if (visited.has(removedNodeId)) return null;
@@ -1103,7 +1279,7 @@ function applyEditCurrentPlan(
           const src = nodeById.get(inEdge.fromNode);
           if (!src) continue;
           const outSpec = resolvePlannerManifest(src.adapterId)?.outputs?.[inEdge.fromPort];
-          if (!outSpec || outSpec.type !== neededType) continue;
+          if (!outSpec || !arePortTypesCompatible(outSpec.type, neededType)) continue;
           if (!removedSet.has(src.id)) {
             return { fromNode: src.id, fromPort: inEdge.fromPort };
           }
@@ -1121,13 +1297,30 @@ function applyEditCurrentPlan(
         if (!inSpec) continue;
         const src = findPassThroughSource(outEdge.fromNode, inSpec.type);
         if (!src) continue;
-        const targetPortOccupied =
-          edges.some(
+        const existingInCount =
+          edges.filter(
             (e) =>
               !removedSet.has(e.fromNode) &&
               e.toNode === dst.id &&
               e.toPort === outEdge.toPort,
-          ) || splicedEdges.some((e) => e.toNode === dst.id && e.toPort === outEdge.toPort);
+          ).length + splicedEdges.filter((e) => e.toNode === dst.id && e.toPort === outEdge.toPort).length;
+        const duplicateExact =
+          edges.some(
+            (e) =>
+              !removedSet.has(e.fromNode) &&
+              e.fromNode === src.fromNode &&
+              e.fromPort === src.fromPort &&
+              e.toNode === dst.id &&
+              e.toPort === outEdge.toPort,
+          ) ||
+          splicedEdges.some(
+            (e) =>
+              e.fromNode === src.fromNode &&
+              e.fromPort === src.fromPort &&
+              e.toNode === dst.id &&
+              e.toPort === outEdge.toPort,
+          );
+        const targetPortOccupied = duplicateExact || (inSpec.multiple ? existingInCount >= 6 : existingInCount >= 1);
         if (!targetPortOccupied) {
           splicedEdges.push({
             fromNode: src.fromNode,
@@ -1158,6 +1351,11 @@ function applyEditCurrentPlan(
           edges.push(se);
           lostInputTargets.delete(`${se.toNode}:${se.toPort}`);
         }
+      }
+      // Re-anchor any designability-scorer whose folds survived and structure input was lost due to intermediate removal
+      wireMissingScorerStructureEdges(nodes, edges);
+      for (const e of edges) {
+        lostInputTargets.delete(`${e.toNode}:${e.toPort}`);
       }
 
       // Step C: Cascade delete orphaned downstream nodes whose required input was lost
@@ -1217,6 +1415,8 @@ function applyEditCurrentPlan(
           inferredAdapters.add('web-protein-mpnn');
           inferredAdapters.add('ligandmpnn');
           inferredAdapters.add('lasermpnn');
+          inferredAdapters.add('artios-potts');
+          inferredAdapters.add('proton-pottsmpnn');
         }
         if (op.mpnnFamily) {
           inferredAdapters.add('web-protein-mpnn');
@@ -1225,6 +1425,8 @@ function applyEditCurrentPlan(
           inferredAdapters.add('web-protein-mpnn');
           inferredAdapters.add('ligandmpnn');
           inferredAdapters.add('lasermpnn');
+          inferredAdapters.add('artios-potts');
+          inferredAdapters.add('proton-pottsmpnn');
           inferredAdapters.add('antifold-esmif1');
           inferredAdapters.add('protpardelle');
         }
@@ -1232,6 +1434,8 @@ function applyEditCurrentPlan(
           inferredAdapters.add('web-protein-mpnn');
           inferredAdapters.add('ligandmpnn');
           inferredAdapters.add('lasermpnn');
+          inferredAdapters.add('artios-potts');
+          inferredAdapters.add('proton-pottsmpnn');
           inferredAdapters.add('antifold-esmif1');
         }
         if (op.numDesigns !== undefined && op.numDesigns !== null) {
@@ -1244,6 +1448,41 @@ function applyEditCurrentPlan(
           inferredAdapters.add('rfd4-proteina');
           inferredAdapters.add('genie3');
           inferredAdapters.add('protpardelle');
+          inferredAdapters.add('artios-backbone');
+        }
+        if (op.numSteps !== undefined && op.numSteps !== null) {
+          for (const n of nodes) {
+            const manifest = resolvePlannerManifest(n.adapterId);
+            if (
+              manifest?.paramSchema?.some((f) =>
+                ['steps', 'nsteps', 'numSteps', 'nSampleStep', 'diffusionSteps'].includes(f.key),
+              )
+            ) {
+              inferredAdapters.add(n.adapterId);
+            }
+          }
+        }
+        if (op.length !== undefined && op.length !== null) {
+          for (const n of nodes) {
+            const manifest = resolvePlannerManifest(n.adapterId);
+            if (manifest?.paramSchema?.some((f) => f.key === 'length')) {
+              inferredAdapters.add(n.adapterId);
+            }
+          }
+        }
+        if (op.motifContig !== undefined || op.unindexedMotif !== undefined) {
+          inferredAdapters.add('artios-backbone');
+          inferredAdapters.add('rfd4-proteina');
+          inferredAdapters.add('rfd3');
+          inferredAdapters.add('genie3');
+        }
+        if (
+          op.bioemu2Mode !== undefined ||
+          op.numSamples !== undefined ||
+          op.propagationSteps !== undefined ||
+          op.propagationLagNs !== undefined
+        ) {
+          inferredAdapters.add('localfold-af2');
         }
         if (op.topK !== undefined && op.topK !== null) {
           inferredAdapters.add('top-k-filter');
@@ -1265,6 +1504,7 @@ function applyEditCurrentPlan(
 
       for (const target of targets) {
         const p = target.params;
+        const targetManifest = resolvePlannerManifest(target.adapterId);
         if (op.temperature !== undefined && op.temperature !== null) {
           if (
             target.adapterId === 'web-protein-mpnn' ||
@@ -1274,19 +1514,33 @@ function applyEditCurrentPlan(
           ) {
             const t = clampTemperature(op.temperature, 0.01, 1.5);
             if (t !== undefined) p.temperature = t;
+          } else if (target.adapterId === 'artios-potts') {
+            const t = clampTemperature(op.temperature, 0.01, 2.0);
+            if (t !== undefined) p.temperature = t;
+          } else if (target.adapterId === 'proton-pottsmpnn') {
+            const t = Number.isFinite(op.temperature)
+              ? Math.max(0, Math.min(2.0, Number(op.temperature)))
+              : undefined;
+            if (t !== undefined) p.temperature = t;
           } else if (target.adapterId === 'protpardelle') {
             const t = clampTemperature(op.temperature, 0.05, 2.0);
             if (t !== undefined) p.temperature = t;
           }
         }
         if (op.omitAminoAcids !== undefined && op.omitAminoAcids !== null) {
+          const cleanOmit =
+            op.omitAminoAcids === '' ? '' : sanitizeOmitAminoAcids(op.omitAminoAcids) ?? '';
           if (
             target.adapterId === 'web-protein-mpnn' ||
             target.adapterId === 'ligandmpnn' ||
             target.adapterId === 'lasermpnn'
           ) {
-            p.omitAminoAcids =
-              op.omitAminoAcids === '' ? '' : sanitizeOmitAminoAcids(op.omitAminoAcids) ?? '';
+            p.omitAminoAcids = cleanOmit;
+          } else if (
+            target.adapterId === 'artios-potts' ||
+            target.adapterId === 'proton-pottsmpnn'
+          ) {
+            p.omitAAs = cleanOmit;
           }
         }
         if (op.numSequences !== undefined && op.numSequences !== null) {
@@ -1294,14 +1548,16 @@ function applyEditCurrentPlan(
             target.adapterId === 'web-protein-mpnn' ||
             target.adapterId === 'ligandmpnn' ||
             target.adapterId === 'lasermpnn' ||
-            target.adapterId === 'antifold-esmif1'
+            target.adapterId === 'antifold-esmif1' ||
+            target.adapterId === 'artios-potts' ||
+            target.adapterId === 'proton-pottsmpnn'
           ) {
-            p.numSequences = Math.max(1, Math.min(8, Math.round(op.numSequences)));
+            const { min: minS, max: maxS } = getSchemaIntegerBounds(target.adapterId, 'numSequences', 1, 8);
+            p.numSequences = Math.max(minS, Math.min(maxS, Math.round(op.numSequences)));
           }
         }
         if (op.numDesigns !== undefined && op.numDesigns !== null) {
-          const manifest = resolvePlannerManifest(target.adapterId);
-          const numDesignsSpec = manifest?.paramSchema?.find((f) => f.key === 'numDesigns');
+          const numDesignsSpec = targetManifest?.paramSchema?.find((f) => f.key === 'numDesigns');
           if (numDesignsSpec) {
             const minD = typeof numDesignsSpec.min === 'number' ? numDesignsSpec.min : 1;
             const maxD = typeof numDesignsSpec.max === 'number' ? numDesignsSpec.max : 16;
@@ -1310,6 +1566,67 @@ function applyEditCurrentPlan(
             p.numDesigns = Math.max(1, Math.min(16, Math.round(op.numDesigns)));
           } else if (target.adapterId === 'protpardelle') {
             p.numDesigns = Math.max(1, Math.min(8, Math.round(op.numDesigns)));
+          }
+        }
+        if (op.length !== undefined && op.length !== null) {
+          const lenSpec = targetManifest?.paramSchema?.find((f) => f.key === 'length');
+          if (lenSpec) {
+            const minL = typeof lenSpec.min === 'number' ? lenSpec.min : 12;
+            const maxL = typeof lenSpec.max === 'number' ? lenSpec.max : 512;
+            p.length = Math.max(minL, Math.min(maxL, Math.round(op.length)));
+          }
+        }
+        if (op.numSteps !== undefined && op.numSteps !== null) {
+          const stepKey = ['numSteps', 'steps', 'nsteps', 'nSampleStep', 'diffusionSteps'].find((k) =>
+            targetManifest?.paramSchema?.some((f) => f.key === k),
+          );
+          if (stepKey) {
+            const { min: minSt, max: maxSt } = getSchemaIntegerBounds(target.adapterId, stepKey, 1, 1000);
+            p[stepKey] = Math.max(minSt, Math.min(maxSt, Math.round(op.numSteps)));
+          }
+        }
+        if (op.motifContig !== undefined && op.motifContig !== null) {
+          if (target.adapterId === 'artios-backbone') {
+            p.motifContig = op.motifContig.trim();
+          } else if (targetManifest?.paramSchema?.some((f) => f.key === 'contig')) {
+            p.contig = op.motifContig.trim();
+          }
+        }
+        if (op.unindexedMotif !== undefined && op.unindexedMotif !== null) {
+          if (targetManifest?.paramSchema?.some((f) => f.key === 'unindexedMotif')) {
+            p.unindexedMotif = Boolean(op.unindexedMotif);
+          }
+        }
+        if (target.adapterId === 'localfold-af2' && String(p.model ?? '').trim() === 'bioemu2') {
+          if (op.bioemu2Mode !== undefined && op.bioemu2Mode !== null) {
+            const bm = op.bioemu2Mode.trim().toLowerCase();
+            if ((BIOEMU2_MODES as readonly string[]).includes(bm)) {
+              p.bioemu2Mode = bm;
+            }
+          }
+          if (op.numSamples !== undefined && op.numSamples !== null && Number.isFinite(op.numSamples)) {
+            const maxSamples = p.bioemu2Mode === 'propagation' ? BIOEMU2_MAX_TRAJECTORIES : BIOEMU2_MAX_SAMPLES;
+            p.numSamples = Math.max(1, Math.min(maxSamples, Math.round(op.numSamples)));
+          }
+          if (
+            op.propagationSteps !== undefined &&
+            op.propagationSteps !== null &&
+            Number.isFinite(op.propagationSteps)
+          ) {
+            p.propagationSteps = Math.max(
+              1,
+              Math.min(BIOEMU2_MAX_PROPAGATION_STEPS, Math.round(op.propagationSteps)),
+            );
+          }
+          if (
+            op.propagationLagNs !== undefined &&
+            op.propagationLagNs !== null &&
+            Number.isFinite(op.propagationLagNs)
+          ) {
+            p.propagationLagNs = Math.max(
+              BIOEMU2_MIN_LAG_NS,
+              Math.min(BIOEMU2_MAX_LAG_NS, Number(op.propagationLagNs)),
+            );
           }
         }
         if (op.mpnnFamily && target.adapterId === 'web-protein-mpnn') {
@@ -1351,8 +1668,16 @@ function applyEditCurrentPlan(
     if (op.action === 'add_stability_scan') {
       let target = resolveNode(op.attachToNodeId);
       if (!target || !hasOutputPort(target, 'structure')) {
-        // Prefer full-backbone structures: LocalFold > LASErMPNN > RFD4 > PDB Input > any structure
-        const priority = ['localfold-af2', 'lasermpnn', 'rfd4-proteina', 'pdb-input'];
+        // Prefer full-backbone structures: LocalFold > LASErMPNN > cg2all > PULCHRA > ArtiosBackbone > RFD4 > PDB Input > any structure
+        const priority = [
+          'localfold-af2',
+          'lasermpnn',
+          'cg2all',
+          'pulchra',
+          'artios-backbone',
+          'rfd4-proteina',
+          'pdb-input',
+        ];
         for (const aid of priority) {
           const matches = nodes.filter((n) => n.adapterId === aid && hasOutputPort(n, 'structure'));
           if (matches.length > 0) {
@@ -1368,9 +1693,9 @@ function applyEditCurrentPlan(
         notes.push('Skipped ThermoMPNN: no structure-producing block exists on the canvas yet.');
         continue;
       }
-      if (target.adapterId === 'genie3') {
+      if (isCaOnlyGenerator(target.adapterId)) {
         notes.push(
-          'Attached ThermoMPNN to Genie 3 (note: Genie 3 is Cα-only; add AF2 first for full-backbone ΔΔG scores).',
+          `Attached ThermoMPNN to ${target.label ?? target.adapterId} (note: Cα-only; add cg2all, PULCHRA, or AF2 first for full-backbone ΔΔG scores).`,
         );
       }
       const thermoId = nextId('thermo');
@@ -1397,9 +1722,13 @@ function applyEditCurrentPlan(
           'web-protein-mpnn',
           'ligandmpnn',
           'lasermpnn',
+          'artios-potts',
+          'proton-pottsmpnn',
           'antifold-esmif1',
           'rfd4-proteina',
           'rfd3',
+          'la-proteina',
+          'protpardelle',
           'sequence-input',
           'genie3',
         ];
@@ -1437,8 +1766,11 @@ function applyEditCurrentPlan(
       if (!structTarget || !hasOutputPort(structTarget, 'structure')) {
         const structPriority = [
           'pdb-input',
+          'cg2all',
+          'pulchra',
           'rfd4-proteina',
           'rfd3',
+          'artios-backbone',
           'genie3',
           'boltzgen',
           'protpardelle',
@@ -1472,14 +1804,22 @@ function applyEditCurrentPlan(
           ? 'ligandmpnn'
           : m === 'lasermpnn'
             ? 'lasermpnn'
-            : m === 'antifold' || m === 'esmif1'
-              ? 'antifold-esmif1'
-              : m === 'thermompnn'
-                ? 'thermompnn'
-                : 'web-protein-mpnn';
+            : m === 'artios-potts' || m === 'potts'
+              ? 'artios-potts'
+              : m === 'proton-pottsmpnn' || m === 'proton-potts' || m === 'protonpotts'
+                ? 'proton-pottsmpnn'
+                : m === 'cg2all'
+                  ? 'cg2all'
+                  : m === 'pulchra'
+                    ? 'pulchra'
+                    : m === 'antifold' || m === 'esmif1'
+                      ? 'antifold-esmif1'
+                      : m === 'thermompnn'
+                        ? 'thermompnn'
+                        : 'web-protein-mpnn';
       const isCa =
         adapterId === 'web-protein-mpnn' &&
-        (CA_ONLY_GENERATORS.has(structTarget.adapterId) || op.mpnnFamily === 'ca');
+        (isCaOnlyGenerator(structTarget.adapterId) || op.mpnnFamily === 'ca');
       const useSoluble =
         adapterId === 'web-protein-mpnn' &&
         !isCa &&
@@ -1489,24 +1829,40 @@ function applyEditCurrentPlan(
           ? 'LigandMPNN'
           : adapterId === 'lasermpnn'
             ? 'LASErMPNN'
-            : adapterId === 'thermompnn'
-              ? 'ThermoMPNN'
-              : adapterId === 'antifold-esmif1'
-                ? m === 'esmif1'
-                  ? 'ESM-IF1'
-                  : 'AntiFold'
-                : isCa
-                  ? 'Cα-ProteinMPNN'
-                  : useSoluble
-                    ? 'SolubleMPNN'
-                    : 'ProteinMPNN';
+            : adapterId === 'artios-potts'
+              ? 'ArtiosPotts'
+              : adapterId === 'proton-pottsmpnn'
+                ? 'Proton-PottsMPNN'
+                : adapterId === 'cg2all'
+                  ? 'cg2all'
+                  : adapterId === 'pulchra'
+                    ? 'PULCHRA'
+                    : adapterId === 'thermompnn'
+                      ? 'ThermoMPNN'
+                      : adapterId === 'antifold-esmif1'
+                        ? m === 'esmif1'
+                          ? 'ESM-IF1'
+                          : 'AntiFold'
+                        : isCa
+                          ? 'Cα-ProteinMPNN'
+                          : useSoluble
+                            ? 'SolubleMPNN'
+                            : 'ProteinMPNN';
       const newId = nextId(m);
-      const clampedTemp = clampTemperature(op.temperature);
+      const clampedTemp =
+        adapterId === 'proton-pottsmpnn' && typeof op.temperature === 'number' && Number.isFinite(op.temperature)
+          ? Math.max(0, Math.min(2.0, Number(op.temperature)))
+          : clampTemperature(op.temperature);
       const sanitizedOmit = sanitizeOmitAminoAcids(op.omitAminoAcids);
-      const supportsOmit =
+      const supportsOmitAminoAcids =
         adapterId === 'web-protein-mpnn' ||
         adapterId === 'ligandmpnn' ||
         adapterId === 'lasermpnn';
+      const supportsOmitAAs =
+        adapterId === 'artios-potts' || adapterId === 'proton-pottsmpnn';
+      const hasNumSeq =
+        adapterId !== 'thermompnn' && adapterId !== 'cg2all' && adapterId !== 'pulchra';
+      const { min: seqMin, max: seqMax } = getSchemaIntegerBounds(adapterId, 'numSequences', 1, 8);
       const params: Record<string, unknown> = {
         ...defaultParamsForAdapter(adapterId),
         ...(isCa
@@ -1517,11 +1873,12 @@ function applyEditCurrentPlan(
               ? { family: op.mpnnFamily, modelName: 'v_48_020' }
               : {}),
         ...(adapterId === 'antifold-esmif1' ? { variant: m } : {}),
-        ...(op.numSequences && adapterId !== 'thermompnn'
-          ? { numSequences: Math.max(1, Math.min(8, Math.round(op.numSequences))) }
+        ...(op.numSequences && hasNumSeq
+          ? { numSequences: Math.max(seqMin, Math.min(seqMax, Math.round(op.numSequences))) }
           : {}),
-        ...(clampedTemp !== undefined && adapterId !== 'thermompnn' ? { temperature: clampedTemp } : {}),
-        ...(supportsOmit && sanitizedOmit ? { omitAminoAcids: sanitizedOmit } : {}),
+        ...(clampedTemp !== undefined && hasNumSeq ? { temperature: clampedTemp } : {}),
+        ...(supportsOmitAminoAcids && sanitizedOmit ? { omitAminoAcids: sanitizedOmit } : {}),
+        ...(supportsOmitAAs && sanitizedOmit ? { omitAAs: sanitizedOmit } : {}),
         ...(op.targetChain && adapterId === 'antifold-esmif1' ? { targetChain: op.targetChain } : {}),
         ...(op.targetChain && adapterId === 'thermompnn' ? { chain: op.targetChain } : {}),
         ...(op.regions && m === 'antifold' ? { regions: op.regions } : {}),
@@ -1609,29 +1966,44 @@ function applyEditCurrentPlan(
     } else if (op.action === 'add_gnina') {
       let target = resolveNode(op.attachToNodeId);
       if (!target || !hasOutputPort(target, 'structure')) {
-        for (const aid of ['localfold-af2', 'pdb-input', 'lasermpnn', 'rfd4-proteina', 'rfd3', 'protpardelle']) {
+        for (const aid of [
+          'localfold-af2',
+          'pdb-input',
+          'lasermpnn',
+          'cg2all',
+          'pulchra',
+          'artios-backbone',
+          'rfd4-proteina',
+          'rfd3',
+          'protpardelle',
+        ]) {
           const matches = nodes.filter((n) => n.adapterId === aid && hasOutputPort(n, 'structure'));
           if (matches.length > 0) {
             target = matches[matches.length - 1];
             break;
           }
         }
+        if (!target) {
+          target = [...nodes].reverse().find((n) => hasOutputPort(n, 'structure'));
+        }
       }
-      if (target) {
-        const gnId = nextId('gnina');
-        nodes.push({
-          id: gnId,
-          adapterId: 'gnina',
-          label: 'GNINA 1.3',
-          params: { ...defaultParamsForAdapter('gnina') },
-        });
-        edges.push({
-          fromNode: target.id,
-          fromPort: 'structure',
-          toNode: gnId,
-          toPort: 'structure',
-        });
+      if (!target) {
+        notes.push('Skipped GNINA 1.3: no structure-producing block exists on the canvas yet.');
+        continue;
       }
+      const gnId = nextId('gnina');
+      nodes.push({
+        id: gnId,
+        adapterId: 'gnina',
+        label: 'GNINA 1.3',
+        params: { ...defaultParamsForAdapter('gnina') },
+      });
+      edges.push({
+        fromNode: target.id,
+        fromPort: 'structure',
+        toNode: gnId,
+        toPort: 'structure',
+      });
     } else if (op.action === 'add_esmc' || op.action === 'add_dyna1') {
       const isDyna = op.action === 'add_dyna1';
       const adapterId = isDyna ? 'dyna1' : 'esmc';
@@ -1642,8 +2014,15 @@ function applyEditCurrentPlan(
           ? [
               'localfold-af2',
               'pdb-input',
+              'cg2all',
+              'pulchra',
+              'artios-backbone',
               'rfd4-proteina',
+              'rfd3',
+              'la-proteina',
               'protpardelle',
+              'artios-potts',
+              'proton-pottsmpnn',
               'top-k-filter',
               'web-protein-mpnn',
               'ligandmpnn',
@@ -1653,12 +2032,19 @@ function applyEditCurrentPlan(
             ]
           : [
               'top-k-filter',
+              'artios-potts',
+              'proton-pottsmpnn',
               'web-protein-mpnn',
               'ligandmpnn',
               'lasermpnn',
               'antifold-esmif1',
+              'artios-backbone',
               'rfd4-proteina',
+              'rfd3',
+              'la-proteina',
               'protpardelle',
+              'cg2all',
+              'pulchra',
               'sequence-input',
               'pdb-input',
               'localfold-af2',
@@ -1674,6 +2060,11 @@ function applyEditCurrentPlan(
             target = matches[matches.length - 1];
             break;
           }
+        }
+        if (!target) {
+          target = [...nodes]
+            .reverse()
+            .find((n) => hasOutputPort(n, 'sequences') || hasOutputPort(n, 'structure'));
         }
       }
       if (!target) {
@@ -1712,19 +2103,21 @@ function applyEditCurrentPlan(
     }
   }
 
-  const nextGraph: WorkflowGraph = {
+  const nextGraphRaw: WorkflowGraph = {
     id: currentGraph.id,
     name: currentGraph.name,
     ...(currentGraph.description !== undefined ? { description: currentGraph.description } : {}),
     nodes,
     edges,
   };
-  const errors = validateGraph(nextGraph);
+  const { graph: repairedGraph, notes: repairNotes } = repairDraftedWorkflowFromBioFeedback(nextGraphRaw);
+  notes.push(...repairNotes);
+  const errors = validateGraph(repairedGraph);
   if (errors.length > 0) {
     throw new Error(`Edited workflow failed validation: ${errors.join('; ')}`);
   }
   return {
-    graph: autoLayoutGraph(nextGraph),
+    graph: autoLayoutGraph(repairedGraph),
     notes,
   };
 }
@@ -1920,6 +2313,16 @@ const SUPPORTED_BLOCK_NAMES: ReadonlySet<string> = (() => {
     'foldflow2',
     'boltzgen',
     'boltzgen1',
+    'artios',
+    'artiosbackbone',
+    'artiospotts',
+    'protonpotts',
+    'protonpottsmpnn',
+    'pottsmpnn',
+    'cg2all',
+    'pulchra',
+    'bioemu',
+    'bioemu2',
     'protpardelle',
     'protpardelle1c',
     'rfdiffusion',
@@ -1945,6 +2348,10 @@ const SUPPORTED_BLOCK_NAMES: ReadonlySet<string> = (() => {
     'gnina',
     'gnina13',
   ]);
+  for (const opt of LOCALFOLD_MODEL_OPTIONS) {
+    const norm = normalizeBlockName(opt.id);
+    if (norm) names.add(norm);
+  }
   for (const manifest of Object.values(ADAPTER_REGISTRY)) {
     for (const candidate of [manifest.id, manifest.shortName, manifest.displayName]) {
       const full = transliterateBlockChars(candidate).replace(/[^a-z0-9]+/g, '');
@@ -2059,6 +2466,33 @@ function sanitizeRawBlockParamEntries(
       }
       continue;
     }
+    if (k === 'omitAminoAcids' && !allowedKeys.has('omitAminoAcids') && allowedKeys.has('omitAAs')) {
+      if (rawParams.omitAAs == null) {
+        sanitized.omitAAs =
+          typeof v === 'string' ? (v.trim() === '' ? '' : sanitizeOmitAminoAcids(v) ?? '') : v;
+      }
+      continue;
+    }
+    if (k === 'omitAAs' && !allowedKeys.has('omitAAs') && allowedKeys.has('omitAminoAcids')) {
+      if (rawParams.omitAminoAcids == null) {
+        sanitized.omitAminoAcids =
+          typeof v === 'string' ? (v.trim() === '' ? '' : sanitizeOmitAminoAcids(v) ?? '') : v;
+      }
+      continue;
+    }
+    if (
+      adapterId !== 'localfold-af2' &&
+      ['steps', 'nsteps', 'numSteps', 'nSampleStep'].includes(k) &&
+      !allowedKeys.has(k)
+    ) {
+      const canonicalStep = ['steps', 'nsteps', 'numSteps', 'nSampleStep'].find(
+        (cand) => allowedKeys.has(cand) && rawParams[cand] == null,
+      );
+      if (canonicalStep) {
+        sanitized[canonicalStep] = v;
+      }
+      continue;
+    }
     if (k === 'mode' && !allowedKeys.has('mode') && modeKey === 'taskMode') {
       const rawTask = rawParams.taskMode;
       const hasValidPrimary = rawTask != null && (!validModes || validModes.has(String(rawTask)));
@@ -2137,15 +2571,6 @@ function sanitizeBlockNodeParams(
   }
   return merged;
 }
-
-const CA_ONLY_GENERATORS = new Set(['genie3', 'genie2', 'proteina', 'sid-protein']);
-
-const ALL_ATOM_GENERATORS = new Set([
-  'rfd4-proteina',
-  'rfdiffusion',
-  'boltzgen',
-  'protpardelle',
-]);
 
 const PASS2_AF3_MODELS = new Set(
   LOCALFOLD_MODEL_OPTIONS.filter((m) => m.family === 'af3').map((m) => m.id),
@@ -3108,38 +3533,38 @@ export function compileWorkflowPlanToGraph(
           : []
     ).slice(0, MAX_SEQUENCE_DESIGNERS);
     const boundedFoldModels = (plan.foldModels ?? []).slice(0, MAX_FOLD_MODELS);
-    const deNovoLength = Math.max(20, Math.min(512, Math.round(plan.length || 80)));
 
     for (const genId of gens) {
+      const genManifest = resolvePlannerManifest(genId);
       const branchTag = multiBranch
         ? genId === 'genie3'
           ? 'Genie 3'
           : genId === 'protpardelle'
             ? 'ProtPardelle'
-            : 'RFD4'
+            : genId === 'rfd4-proteina'
+              ? 'RFD4'
+              : genManifest?.shortName ?? genId
         : '';
-      const genNumDesigns =
-        genId === 'protpardelle'
-          ? Math.max(1, Math.min(8, Math.round(plan.numDesigns || 1)))
-          : Math.max(1, Math.min(16, Math.round(plan.numDesigns || 1)));
-      const paramsOverride: Record<string, unknown> =
-        genId === 'genie3'
-          ? {
-              taskMode: 'unconditional',
-              length: deNovoLength,
-              numDesigns: genNumDesigns,
-            }
-          : genId === 'protpardelle'
-            ? {
-                taskMode: 'unconditional',
-                length: deNovoLength,
-                numDesigns: genNumDesigns,
-              }
-            : {
-                mode: 'unconditional',
-                length: deNovoLength,
-                numDesigns: genNumDesigns,
-              };
+      const { min: minDesigns, max: maxDesigns } = getSchemaIntegerBounds(genId, 'numDesigns', 1, 16);
+      const genNumDesigns = Math.max(minDesigns, Math.min(maxDesigns, Math.round(plan.numDesigns || 1)));
+      const { min: minLen, max: maxLen } = getSchemaIntegerBounds(genId, 'length', 20, 512);
+      const deNovoLength = Math.max(minLen, Math.min(maxLen, Math.round(plan.length || 80)));
+
+      const paramsOverride: Record<string, unknown> = {
+        length: deNovoLength,
+        numDesigns: genNumDesigns,
+      };
+      const modeKey = genManifest?.modeParamKey;
+      const supportsUnconditional =
+        Boolean(modeKey) &&
+        (!genManifest?.modes?.length || genManifest.modes.some((m) => m.id === 'unconditional'));
+      if (modeKey && supportsUnconditional) {
+        paramsOverride[modeKey] = 'unconditional';
+      }
+
+      const hasNativeSequences = Boolean(genManifest?.outputs?.sequences);
+      const needsDefaultMpnn =
+        genId === 'rfd4-proteina' || !hasNativeSequences || isCaOnlyGenerator(genId);
 
       attachGeneratorBranch({
         nextId,
@@ -3152,7 +3577,7 @@ export function compileWorkflowPlanToGraph(
         sequenceDesigners:
           explicitDesigners.length > 0
             ? explicitDesigners
-            : genId === 'rfd4-proteina'
+            : needsDefaultMpnn
               ? ['web-protein-mpnn']
               : [],
         numSequences: plan.numSequences,
@@ -3288,17 +3713,18 @@ export function compileWorkflowPlanToGraph(
         : null;
 
     for (const genId of gens) {
+      const genManifest = resolvePlannerManifest(genId);
       const branchTag = multiBranch
         ? genId === 'genie3'
           ? 'Genie 3'
           : genId === 'protpardelle'
             ? 'ProtPardelle'
-            : 'RFD4'
+            : genId === 'rfd4-proteina'
+              ? 'RFD4'
+              : genManifest?.shortName ?? genId
         : '';
-      const genNumDesigns =
-        genId === 'protpardelle'
-          ? Math.max(1, Math.min(8, Math.round(plan.numDesigns || 1)))
-          : Math.max(1, Math.min(16, Math.round(plan.numDesigns || 1)));
+      const { min: minDesigns, max: maxDesigns } = getSchemaIntegerBounds(genId, 'numDesigns', 1, 16);
+      const genNumDesigns = Math.max(minDesigns, Math.min(maxDesigns, Math.round(plan.numDesigns || 1)));
       let paramsOverride: Record<string, unknown>;
 
       if (genId === 'protpardelle' && isPartial) {
@@ -3314,28 +3740,36 @@ export function compileWorkflowPlanToGraph(
           numDesigns: genNumDesigns,
           ...(bench ? { autoSeededBenchmarkId: bench.id } : {}),
         };
+      } else if (genId === 'rfd3' && isPartial) {
+        paramsOverride = {
+          mode: 'partial',
+          numDesigns: genNumDesigns,
+        };
       } else {
+        const draftParams: Record<string, unknown> = {
+          numDesigns: genNumDesigns,
+          ...(explicitPlanLength !== null ? { length: explicitPlanLength } : {}),
+        };
+        const modeKey = genManifest?.modeParamKey;
+        const desiredMode =
+          plan.designTask === 'binder' || bench?.category === 'binder' ? 'binder' : 'motif';
+        if (modeKey && genManifest?.modes?.length) {
+          const validMode = genManifest.modes.some((m) => m.id === desiredMode)
+            ? desiredMode
+            : genManifest.modes.some((m) => m.id === 'motif')
+              ? 'motif'
+              : genManifest.modes[0]?.id;
+          if (validMode) draftParams[modeKey] = validMode;
+        }
+        if (genId === 'artios-backbone' && bench && isBenchmarkSupportedForAdapter('artios-backbone', bench)) {
+          const motifSpec = bench.conditionParams.motifSpan?.trim();
+          if (motifSpec) draftParams.motifContig = motifSpec;
+          draftParams.includeLigand = true;
+        }
         const draftNode: WorkflowNode = {
           id: '__draft__',
           adapterId: genId,
-          params:
-            genId === 'genie3'
-              ? {
-                  taskMode: plan.designTask === 'binder' || bench?.category === 'binder' ? 'binder' : 'motif',
-                  numDesigns: genNumDesigns,
-                  ...(explicitPlanLength !== null ? { length: explicitPlanLength } : {}),
-                }
-              : genId === 'protpardelle'
-                ? {
-                    taskMode: 'motif',
-                    numDesigns: genNumDesigns,
-                    ...(explicitPlanLength !== null ? { length: explicitPlanLength } : {}),
-                  }
-                : {
-                    mode: plan.designTask === 'binder' || bench?.category === 'binder' ? 'binder' : 'motif',
-                    numDesigns: genNumDesigns,
-                    ...(explicitPlanLength !== null ? { length: explicitPlanLength } : {}),
-                  },
+          params: draftParams,
         };
         if (bench) {
           applyPlannerBenchmarkSeedingToNode(draftNode, bench, {
@@ -3409,7 +3843,9 @@ export function compileWorkflowPlanToGraph(
         t === 'proteinmpnn' ||
         t === 'solublempnn' ||
         t === 'ligandmpnn' ||
-        t === 'lasermpnn',
+        t === 'lasermpnn' ||
+        t === 'artios-potts' ||
+        t === 'proton-pottsmpnn',
     );
     let attachedPdbThermo = taskList.includes('thermompnn');
     let attachedNonInvSeqEval = false;
@@ -3733,13 +4169,70 @@ export function compileWorkflowPlanToGraph(
             });
           }
         }
+      } else if (task === 'cg2all' || task === 'pulchra') {
+        const refId = nextId(task);
+        const refLabel = task === 'cg2all' ? 'cg2all' : 'PULCHRA';
+        nodes.push({
+          id: refId,
+          adapterId: task,
+          label: refLabel,
+          params: { ...defaultParamsForAdapter(task) },
+        });
+        edges.push({
+          fromNode: pdbNodeId,
+          fromPort: 'structure',
+          toNode: refId,
+          toPort: 'structure',
+        });
+        if (!hasSeqTask && wantsDownstreamEval && !attachedNonInvSeqEval) {
+          attachedNonInvSeqEval = true;
+          const seqId = nextId('solublempnn');
+          nodes.push({
+            id: seqId,
+            adapterId: 'web-protein-mpnn',
+            label: 'SolubleMPNN',
+            params: {
+              ...defaultParamsForAdapter('web-protein-mpnn'),
+              family: 'solublempnn',
+              modelName: 'v_48_020',
+              ...(plan.numSequences ? { numSequences: Math.max(1, Math.min(8, Math.round(plan.numSequences))) } : {}),
+              ...(clampedTemp !== undefined ? { temperature: clampedTemp } : {}),
+              ...(sanitizedOmit ? { omitAminoAcids: sanitizedOmit } : {}),
+            },
+          });
+          edges.push({
+            fromNode: refId,
+            fromPort: 'structure',
+            toNode: seqId,
+            toPort: 'structure',
+          });
+          attachDownstreamEval({
+            nextId,
+            nodes,
+            edges,
+            branchTag: multiTask ? refLabel : '',
+            backboneNodeId: refId,
+            seqSourceNodeId: seqId,
+            topK: plan.topK,
+            refold: effectiveRefold,
+            foldModels: boundedFoldModels,
+            score: plan.score ?? effectiveRefold,
+            stabilityScan: Boolean(plan.stabilityScan && effectiveRefold && !attachedPdbThermo),
+            esmcScore: Boolean(plan.esmcScore) && !taskList.includes('esmc'),
+            dynamicsScan: Boolean(plan.dynamicsScan) && !taskList.includes('dyna1'),
+          });
+        }
       } else {
         const adapterId =
           task === 'ligandmpnn'
             ? 'ligandmpnn'
             : task === 'lasermpnn'
               ? 'lasermpnn'
-              : 'web-protein-mpnn';
+              : task === 'artios-potts'
+                ? 'artios-potts'
+                : task === 'proton-pottsmpnn'
+                  ? 'proton-pottsmpnn'
+                  : 'web-protein-mpnn';
         const useSoluble =
           adapterId === 'web-protein-mpnn' &&
           (task === 'solublempnn' || plan.mpnnFamily === 'solublempnn');
@@ -3749,12 +4242,22 @@ export function compileWorkflowPlanToGraph(
             ? 'LigandMPNN'
             : adapterId === 'lasermpnn'
               ? 'LASErMPNN'
-              : useCa
-                ? 'Cα-ProteinMPNN'
-                : useSoluble
-                  ? 'SolubleMPNN'
-                  : 'ProteinMPNN';
+              : adapterId === 'artios-potts'
+                ? 'ArtiosPotts'
+                : adapterId === 'proton-pottsmpnn'
+                  ? 'Proton-PottsMPNN'
+                  : useCa
+                    ? 'Cα-ProteinMPNN'
+                    : useSoluble
+                      ? 'SolubleMPNN'
+                      : 'ProteinMPNN';
         const seqNodeId = nextId(task);
+        const { min: seqMin, max: seqMax } = getSchemaIntegerBounds(adapterId, 'numSequences', 1, 8);
+        const supportsOmitAAs = adapterId === 'artios-potts' || adapterId === 'proton-pottsmpnn';
+        const effectiveTemp =
+          adapterId === 'proton-pottsmpnn' && typeof plan.temperature === 'number' && Number.isFinite(plan.temperature)
+            ? Math.max(0, Math.min(2.0, Number(plan.temperature)))
+            : clampedTemp;
         nodes.push({
           id: seqNodeId,
           adapterId,
@@ -3772,10 +4275,14 @@ export function compileWorkflowPlanToGraph(
                     }
                   : {}),
             ...(plan.numSequences
-              ? { numSequences: Math.max(1, Math.min(8, Math.round(plan.numSequences))) }
+              ? { numSequences: Math.max(seqMin, Math.min(seqMax, Math.round(plan.numSequences))) }
               : {}),
-            ...(clampedTemp !== undefined ? { temperature: clampedTemp } : {}),
-            ...(sanitizedOmit ? { omitAminoAcids: sanitizedOmit } : {}),
+            ...(effectiveTemp !== undefined ? { temperature: effectiveTemp } : {}),
+            ...(sanitizedOmit
+              ? supportsOmitAAs
+                ? { omitAAs: sanitizedOmit }
+                : { omitAminoAcids: sanitizedOmit }
+              : {}),
           },
         });
         edges.push({
@@ -3957,6 +4464,19 @@ const NON_SEQUENCE_UPPERCASE_WORDS = new Set([
   'OPENBIND',
   'OPENBIND0',
   'OPENDDE',
+  'BIOEMU',
+  'BIOEMU2',
+  'ARTIOS',
+  'ARTIOSBACKBONE',
+  'ARTIOSPOTTS',
+  'PROTONPOTTS',
+  'PROTONPOTTSMPNN',
+  'POTTSMPNN',
+  'CG2ALL',
+  'PULCHRA',
+  'BACKMAP',
+  'ENSEMBLE',
+  'CONFORMER',
   'MULTIMER',
   'MONOMER',
   'PROTEINA',
@@ -4271,16 +4791,30 @@ function extractPromptFoldModels(prompt: string): FoldOracleId[] {
       hits.push({ idx: m.index, id });
     }
   };
-  const multiMatch = /\b(?:af2[\s-]*multimer|alphafold2[\s-]*multimer|multimer)\b/i.exec(prompt);
-  if (multiMatch) {
-    hits.push({ idx: multiMatch.index, id: 'multimer' });
+  const multiNumMatch =
+    /\b(?:af2[\s-]*multimer|alphafold2?[\s-]*multimer|multimer)[\s-]*(?:v3[\s-]*)?(?:model[\s-]*)?([2-5])\b/i.exec(
+      prompt,
+    );
+  if (multiNumMatch) {
+    hits.push({ idx: multiNumMatch.index, id: `multimer-${multiNumMatch[1]}` as FoldOracleId });
   } else {
-    check(/\b(?:af2|alphafold[\s-]*2|alphafold(?!\s*3\b))\b/i, 'monomer');
+    const multiMatch = /\b(?:af2[\s-]*multimer|alphafold2[\s-]*multimer|multimer)\b/i.exec(prompt);
+    if (multiMatch) {
+      hits.push({ idx: multiMatch.index, id: 'multimer' });
+    } else {
+      const monoNumMatch =
+        /\b(?:af2|alphafold[\s-]*2|monomer)[\s-]*(?:model[\s-]*)?([2-5])\b/i.exec(prompt);
+      if (monoNumMatch) {
+        hits.push({ idx: monoNumMatch.index, id: `monomer-${monoNumMatch[1]}` as FoldOracleId });
+      } else {
+        check(/\b(?:af2|alphafold[\s-]*2|alphafold(?!\s*3\b))\b/i, 'monomer');
+      }
+    }
   }
   check(/\b(?:boltz[\s-]*2|boltz2)\b/i, 'boltz2');
   check(/\b(?:rf3|rosettafold[\s-]*3|rosettafold3)\b/i, 'rosettafold3');
   check(/\b(?:protenix[\s-]*v?2|protenix2|protenix)\b/i, 'protenix2');
-  check(/\b(?:openbind[\s-]*0|openbind0)\b/i, 'openbind0');
+  check(/\b(?:openbind[\s-]*0|openbind0|openfold[\s-]*3)\b/i, 'openbind0');
   check(/\b(?:opendde)\b/i, 'opendde');
   check(/\b(?:mol[\s-]*1|mol1)\b/i, 'mol1');
   check(/\b(?:intellifold[\s-]*2|intellifold2)\b/i, 'intellifold2');
@@ -4291,6 +4825,7 @@ function extractPromptFoldModels(prompt: string): FoldOracleId[] {
     check(/\b(?:esmfold[\s-]*2|ef2)\b/i, 'ef2-fast-300m');
   }
   check(/\b(?:af3|alphafold[\s-]*3)\b/i, 'af3');
+  check(/\b(?:bioemu[\s-]*2|bioemu)\b/i, 'bioemu2');
   hits.sort((a, b) => a.idx - b.idx);
   return hits.map((h) => h.id).slice(0, MAX_FOLD_MODELS);
 }
@@ -4348,14 +4883,49 @@ function resolveCanvasNodesForKeyword(
   if (/\bthermompnn\b/i.test(clause)) addMatch('thermompnn', (n) => n.adapterId === 'thermompnn');
   if (/\bligandmpnn\b/i.test(clause)) addMatch('ligandmpnn', (n) => n.adapterId === 'ligandmpnn');
   if (/\blasermpnn\b/i.test(clause)) addMatch('lasermpnn', (n) => n.adapterId === 'lasermpnn');
-  if (/\bsoluble\s*mpnn\b/i.test(clause)) {
-    addMatch('solublempnn', (n) => n.adapterId === 'web-protein-mpnn');
-  } else if (/\b(?:protein\s*mpnn|ca-proteinmpnn|mpnn)\b/i.test(clause)) {
+  if (/\bproton[\s-]*potts(?:\s*mpnn)?\b|\bproton[\s-]*mpnn\b/i.test(clause)) {
+    addMatch('proton-pottsmpnn', (n) => n.adapterId === 'proton-pottsmpnn');
+  }
+  if (/\bartios[\s-]*potts\b|(?<!proton[\s-])\bpotts\b/i.test(clause)) {
+    addMatch('artios-potts', (n) => n.adapterId === 'artios-potts');
+  }
+  if (/\bartios[\s-]*backbone\b|\bartios[\s-]*bb\b/i.test(clause)) {
+    addMatch('artios-backbone', (n) => n.adapterId === 'artios-backbone');
+  }
+  if (/\bcg2all\b/i.test(clause)) addMatch('cg2all', (n) => n.adapterId === 'cg2all');
+  if (/\bpulchra\b/i.test(clause)) addMatch('pulchra', (n) => n.adapterId === 'pulchra');
+  if (/\bsoluble[\s-]*mpnn\b/i.test(clause)) {
+    addMatch(
+      'solublempnn',
+      (n) => n.adapterId === 'web-protein-mpnn' && String(n.params.family ?? 'solublempnn') === 'solublempnn',
+    );
+  } else if (/\bc[αa][\s-]*(?:protein[\s-]*)?mpnn\b/i.test(clause)) {
+    addMatch(
+      'ca-mpnn',
+      (n) => n.adapterId === 'web-protein-mpnn' && String(n.params.family ?? '') === 'ca',
+    );
+  } else if (/\b(?:protein[\s-]*mpnn|mpnn)\b/i.test(clause)) {
     addMatch('web-protein-mpnn', (n) => n.adapterId === 'web-protein-mpnn');
   }
   if (/\btop[\s-]*k\b/i.test(clause)) addMatch('top-k-filter', (n) => n.adapterId === 'top-k-filter');
   if (/\b(?:scrmsd|scorer|designability)\b/i.test(clause)) {
     addMatch('designability-scorer', (n) => n.adapterId === 'designability-scorer');
+  }
+  if (/\b(?:rfd4|rfd4[\s-]*proteina)\b/i.test(clause)) addMatch('rfd4-proteina', (n) => n.adapterId === 'rfd4-proteina');
+  if (/\b(?:rfd3|rfdiffusion[\s-]*3)\b/i.test(clause)) addMatch('rfd3', (n) => n.adapterId === 'rfd3');
+  if (/\b(?:rfdiffusion[\s-]*1?|rfd1)\b/i.test(clause)) addMatch('rfdiffusion', (n) => n.adapterId === 'rfdiffusion');
+  if (/\bboltzgen\b/i.test(clause)) addMatch('boltzgen', (n) => n.adapterId === 'boltzgen');
+  if (/\bprotpardelle\b/i.test(clause)) addMatch('protpardelle', (n) => n.adapterId === 'protpardelle');
+  if (/\bgenie[\s-]*3\b/i.test(clause)) addMatch('genie3', (n) => n.adapterId === 'genie3');
+  if (/\bgenie[\s-]*2\b/i.test(clause)) addMatch('genie2', (n) => n.adapterId === 'genie2');
+  if (/\bla[\s-]*proteina\b/i.test(clause)) addMatch('la-proteina', (n) => n.adapterId === 'la-proteina');
+  if (/\bsid[\s-]*protein\b/i.test(clause)) addMatch('sid-protein', (n) => n.adapterId === 'sid-protein');
+  if (/\b(?<!(?:la|rfd4)[\s-])proteina\b/i.test(clause)) addMatch('proteina', (n) => n.adapterId === 'proteina');
+  if (/\bframe[\s-]*flow\b/i.test(clause)) addMatch('frameflow', (n) => n.adapterId === 'frameflow');
+  if (/\bfold[\s-]*flow[\s-]*2\b/i.test(clause)) addMatch('foldflow2', (n) => n.adapterId === 'foldflow2');
+  if (/\bevodi?ff\b/i.test(clause)) addMatch('evodiff', (n) => n.adapterId === 'evodiff');
+  if (/\bbioemu[\s-]*2?\b/i.test(clause)) {
+    addMatch('bioemu2', (n) => n.adapterId === 'localfold-af2' && String(n.params.model ?? '').trim() === 'bioemu2');
   }
   if (/\b(?:rf3|rosettafold[\s-]*3|rosettafold3)\b/i.test(clause)) {
     addMatch('rosettafold3', (n) => n.adapterId === 'localfold-af2' && String(n.params.model ?? '').trim() === 'rosettafold3');
@@ -4366,13 +4936,42 @@ function resolveCanvasNodesForKeyword(
   if (/\b(?:protenix[\s-]*v?2|protenix2|protenix)\b/i.test(clause)) {
     addMatch('protenix2', (n) => n.adapterId === 'localfold-af2' && String(n.params.model ?? '').trim() === 'protenix2');
   }
+  if (/\b(?:openbind[\s-]*0|openbind0|openfold[\s-]*3)\b/i.test(clause)) {
+    addMatch('openbind0', (n) => n.adapterId === 'localfold-af2' && String(n.params.model ?? '').trim() === 'openbind0');
+  }
+  if (/\bopendde\b/i.test(clause)) {
+    addMatch('opendde', (n) => n.adapterId === 'localfold-af2' && String(n.params.model ?? '').trim() === 'opendde');
+  }
+  if (/\bmol[\s-]*1\b/i.test(clause)) {
+    addMatch('mol1', (n) => n.adapterId === 'localfold-af2' && String(n.params.model ?? '').trim() === 'mol1');
+  }
+  if (/\bintellifold[\s-]*2\b/i.test(clause)) {
+    addMatch('intellifold2', (n) => n.adapterId === 'localfold-af2' && String(n.params.model ?? '').trim() === 'intellifold2');
+  }
+  if (/\b(?:esmfold[\s-]*2|ef2)\b/i.test(clause)) {
+    addMatch('ef2-fast-300m', (n) => n.adapterId === 'localfold-af2' && String(n.params.model ?? '').trim().startsWith('ef2-'));
+  }
+  if (/\b(?:af3|alphafold[\s-]*3)\b/i.test(clause)) {
+    addMatch('af3', (n) => n.adapterId === 'localfold-af2' && String(n.params.model ?? '').trim() === 'af3');
+  }
   if (/\b(?:af2[\s-]*multimer|alphafold2?[\s-]*multimer|multimer)\b/i.test(clause)) {
-    addMatch('multimer', (n) => n.adapterId === 'localfold-af2' && String(n.params.model ?? '').trim() === 'multimer');
-  } else if (/\b(?:af2|alphafold2|alphafold)\b/i.test(clause)) {
+    addMatch('multimer', (n) => n.adapterId === 'localfold-af2' && String(n.params.model ?? '').trim().startsWith('multimer'));
+  } else if (/\b(?:af2|alphafold2|alphafold(?!\s*3\b))\b/i.test(clause)) {
     addMatch(
       'af2',
       (n) => n.adapterId === 'localfold-af2' && String(n.params.model ?? 'monomer').trim().startsWith('monomer'),
     );
+  }
+  // Dynamic PlannerCatalogIndex fallback for plugins not explicitly listed above
+  if (nodeIds.length === 0) {
+    const idx = getActivePlannerCatalogIndex();
+    if (idx) {
+      for (const word of clause.split(/[\s,]+/).filter((w) => w.length >= 3)) {
+        for (const summary of idx.findByKeyword(word)) {
+          addMatch(summary.id, (n) => n.adapterId === summary.id);
+        }
+      }
+    }
   }
   return { nodeIds, adapterIds };
 }
@@ -4380,7 +4979,7 @@ function resolveCanvasNodesForKeyword(
 const EDIT_ACTION_VERB_RE =
   /\b(?:add|append|attach|include|insert|change|set|update|adjust|switch|put|run|use|omit|exclude|remove|delete|drop|strip)\b/i;
 const EDIT_PARAM_DIRECTIVE_RE =
-  /\b(?:temp(?:erature)?|omit(?:ting)?|(?:no|without|exclude|avoid)\s+cysteines?|num(?:ber)?\s*(?:of\s+)?(?:sequences?|designs?|backbones?)|sequences?|designs?|backbones?|top[\s-]*k\s*(?:to|=|:)?\s*\d+)\b/i;
+  /\b(?:temp(?:erature)?|omit(?:ting)?|(?:no|without|exclude|avoid)\s+cysteines?|num(?:ber)?\s*(?:of\s+)?(?:sequences?|designs?|backbones?|steps?|samples?)|sequences?|designs?|backbones?|steps?|numSteps|samples?|numSamples|propagationSteps|propagationLagNs|bioemu2Mode|top[\s-]*k\s*(?:to|=|:)?\s*\d+)\b/i;
 const EDIT_REMOVE_VERB_RE = /\b(?:remove|delete|drop|strip)\b/i;
 const EDIT_NON_REMOVE_VERB_RE =
   /\b(?:add|append|attach|include|insert|change|set|update|adjust|switch|put|run|use|omit|exclude)\b/i;
@@ -4477,6 +5076,18 @@ export function parseDeterministicEditOperations(
     } else if ((hasAddVerb || /\binsert\b/i.test(clause)) && /\btop[\s-]*k\b/i.test(clause)) {
       const topK = extractPromptTopK(clause) ?? 2;
       ops.push({ ...makeEmptyEditOp('insert_top_k'), topK });
+    } else if (hasAddVerb && /\bproton[\s-]*potts(?:\s*mpnn)?\b|\bproton[\s-]*mpnn\b/i.test(clause)) {
+      ops.push({ ...makeEmptyEditOp('add_sequence_designer'), model: 'proton-pottsmpnn' });
+    } else if (hasAddVerb && /\b(?:artios[\s-]*potts|potts)\b/i.test(clause)) {
+      ops.push({ ...makeEmptyEditOp('add_sequence_designer'), model: 'artios-potts' });
+    } else if (hasAddVerb && /\bcg2all\b/i.test(clause)) {
+      ops.push({ ...makeEmptyEditOp('add_sequence_designer'), model: 'cg2all' });
+    } else if (hasAddVerb && /\bpulchra\b/i.test(clause)) {
+      ops.push({ ...makeEmptyEditOp('add_sequence_designer'), model: 'pulchra' });
+    } else if (hasAddVerb && /\bligandmpnn\b/i.test(clause)) {
+      ops.push({ ...makeEmptyEditOp('add_sequence_designer'), model: 'ligandmpnn' });
+    } else if (hasAddVerb && /\blasermpnn\b/i.test(clause)) {
+      ops.push({ ...makeEmptyEditOp('add_sequence_designer'), model: 'lasermpnn' });
     } else if (hasAddVerb) {
       const foldModels = extractPromptFoldModels(clause);
       if (foldModels.length > 0) {
@@ -4485,7 +5096,7 @@ export function parseDeterministicEditOperations(
     }
   }
 
-  // 3. Per-clause parameter updates (temperature, omitAminoAcids, numSequences, numDesigns, mpnnFamily, topK)
+  // 3. Per-clause parameter updates (temperature, omitAminoAcids, numSequences, numDesigns, numSteps, BioEmu2 params, mpnnFamily, topK)
   for (const clause of clauses) {
     if (EDIT_REMOVE_VERB_RE.test(clause)) continue;
     const tempMatch = /\btemp(?:erature)?\s*(?:to|=|:|at|of)?\s*([0-9]*\.?[0-9]+)/i.exec(clause);
@@ -4497,8 +5108,21 @@ export function parseDeterministicEditOperations(
       clause,
     );
     const numDesigns = desMatch ? Number(desMatch[1]) : null;
+    const stepsMatch = /\b(?:numSteps|steps)\s*(?:to|=|:)?\s*(\d+)/i.exec(clause);
+    const numSteps = stepsMatch ? Number(stepsMatch[1]) : null;
+    const samplesMatch = /\b(?:numSamples|samples|conformers|trajectories)\s*(?:to|=|:)?\s*(\d+)/i.exec(clause);
+    const numSamples = samplesMatch ? Number(samplesMatch[1]) : null;
+    const propStepsMatch = /\bpropagationSteps\s*(?:to|=|:)?\s*(\d+)/i.exec(clause);
+    const propagationSteps = propStepsMatch ? Number(propStepsMatch[1]) : null;
+    const propLagMatch = /\bpropagationLagNs\s*(?:to|=|:)?\s*([0-9]*\.?[0-9]+)/i.exec(clause);
+    const propagationLagNs = propLagMatch ? Number(propLagMatch[1]) : null;
+    const bioModeMatch = /\bbioemu2Mode\s*(?:to|=|:)?\s*(equilibrium|structure|propagation)\b/i.exec(clause);
+    const bioemu2Mode = bioModeMatch ? bioModeMatch[1].toLowerCase() : null;
     const familyMatch =
-      /\b(?:switch|change|use|set)\s+(?:mpnn\s+)?(?:to\s+)?(soluble\s*mpnn|protein\s*mpnn|ca[- ]?protein\s*mpnn)\b/i.exec(
+      /\b(?:switch|change|use|set)\s+(?:(?:mpnn|protein\s*mpnn|soluble\s*mpnn)\s+)?to\s+(soluble\s*mpnn|protein\s*mpnn|ca[- ]?protein\s*mpnn)\b/i.exec(
+        clause,
+      ) ??
+      /\buse\s+(soluble\s*mpnn|protein\s*mpnn|ca[- ]?protein\s*mpnn)\b(?!\s+(?:temp|omit|num|seq))/i.exec(
         clause,
       );
     const mpnnFamily: MpnnFamilyId | null = familyMatch
@@ -4511,13 +5135,29 @@ export function parseDeterministicEditOperations(
     const topKUpdateMatch = /\b(?:change|set|update)\s+top[\s-]*k\s*(?:to|=|:)?\s*(\d+)/i.exec(clause);
     const topKUpdate = topKUpdateMatch ? Number(topKUpdateMatch[1]) : null;
 
-    const hasTemp = temperature !== null && Number.isFinite(temperature) && temperature > 0;
+    const hasTemp = temperature !== null && Number.isFinite(temperature) && temperature >= 0;
     const hasOmit = omitAminoAcids !== null;
     const hasSeqs = numSequences !== null && Number.isInteger(numSequences) && numSequences >= 1;
     const hasDesigns = numDesigns !== null && Number.isInteger(numDesigns) && numDesigns >= 1;
+    const hasSteps = numSteps !== null && Number.isInteger(numSteps) && numSteps >= 1;
+    const hasSamples = numSamples !== null && Number.isInteger(numSamples) && numSamples >= 1;
+    const hasPropSteps = propagationSteps !== null && Number.isInteger(propagationSteps) && propagationSteps >= 1;
+    const hasPropLag = propagationLagNs !== null && Number.isFinite(propagationLagNs) && propagationLagNs > 0;
     const hasTopK = topKUpdate !== null && Number.isInteger(topKUpdate) && topKUpdate >= 1;
 
-    if (hasTemp || hasOmit || hasSeqs || hasDesigns || mpnnFamily !== null || hasTopK) {
+    if (
+      hasTemp ||
+      hasOmit ||
+      hasSeqs ||
+      hasDesigns ||
+      hasSteps ||
+      hasSamples ||
+      hasPropSteps ||
+      hasPropLag ||
+      bioemu2Mode !== null ||
+      mpnnFamily !== null ||
+      hasTopK
+    ) {
       const { nodeIds: paramTargetIds, adapterIds: paramAdapterIds } = resolveCanvasNodesForKeyword(
         clause,
         currentGraph.nodes,
@@ -4535,6 +5175,11 @@ export function parseDeterministicEditOperations(
         ...(hasOmit ? { omitAminoAcids } : {}),
         ...(hasSeqs ? { numSequences } : {}),
         ...(hasDesigns ? { numDesigns } : {}),
+        ...(hasSteps ? { numSteps } : {}),
+        ...(hasSamples ? { numSamples } : {}),
+        ...(hasPropSteps ? { propagationSteps } : {}),
+        ...(hasPropLag ? { propagationLagNs } : {}),
+        ...(bioemu2Mode !== null ? { bioemu2Mode } : {}),
         ...(mpnnFamily !== null ? { mpnnFamily } : {}),
         ...(hasTopK ? { topK: topKUpdate } : {}),
         score: false,
@@ -4645,10 +5290,17 @@ function reconcileBlockGraphPlan(
         if (ms && invertedSpanRe.test(ms)) {
           delete n.params.motifSpan;
         }
+      } else if (n.adapter === 'artios-backbone') {
+        const mc = String(n.params.motifContig ?? '').trim();
+        if (mc && invertedSpanRe.test(mc)) {
+          delete n.params.motifContig;
+        }
       } else if (
         n.adapter === 'web-protein-mpnn' ||
         n.adapter === 'ligandmpnn' ||
         n.adapter === 'lasermpnn' ||
+        n.adapter === 'artios-potts' ||
+        n.adapter === 'proton-pottsmpnn' ||
         n.adapter === 'antifold-esmif1'
       ) {
         const curFixed = String(n.params.fixedPositions ?? '').trim();
@@ -4986,7 +5638,7 @@ export function reconcilePlannedWorkflow(
   const wantsStability = /\b(?:thermompnn|stabiliz|ddg|ΔΔG|aggregat)/i.test(trimmed);
   const wantsPartial = /\bpartial\s+(?:diffusion|denoising)\b|\bpartial\b/i.test(trimmed);
   const wantsBackboneGen =
-    /\b(?:rfd4|genie\s*3|genie3|protpardelle|diffusion|scaffold|backbone|binder|de\s*novo)\b/i.test(
+    /\b(?:rfd4|rfd3|genie\s*3|genie3|genie\s*2|genie2|protpardelle|artios[\s-]*backbone|boltzgen|la[\s-]*proteina|frameflow|foldflow2|sid[\s-]*protein|diffusion|scaffold|backbone|binder|de\s*novo)\b/i.test(
       trimmed,
     );
 
@@ -5034,6 +5686,24 @@ export function reconcilePlannedWorkflow(
               }
               if (detOp.topK != null && existingUpdate.topK == null) {
                 existingUpdate.topK = detOp.topK;
+              }
+              if (detOp.numSteps != null && existingUpdate.numSteps == null) {
+                existingUpdate.numSteps = detOp.numSteps;
+              }
+              if (detOp.length != null && existingUpdate.length == null) {
+                existingUpdate.length = detOp.length;
+              }
+              if (detOp.numSamples != null && existingUpdate.numSamples == null) {
+                existingUpdate.numSamples = detOp.numSamples;
+              }
+              if (detOp.propagationSteps != null && existingUpdate.propagationSteps == null) {
+                existingUpdate.propagationSteps = detOp.propagationSteps;
+              }
+              if (detOp.propagationLagNs != null && existingUpdate.propagationLagNs == null) {
+                existingUpdate.propagationLagNs = detOp.propagationLagNs;
+              }
+              if (detOp.bioemu2Mode != null && existingUpdate.bioemu2Mode == null) {
+                existingUpdate.bioemu2Mode = detOp.bioemu2Mode;
               }
             }
           } else if (!existingOps.some((o) => o.action === detOp.action)) {
@@ -5103,7 +5773,7 @@ export function reconcilePlannedWorkflow(
   // Rule 3: Explicit PDB inverse-folding/analysis mistakenly routed to conditioned_design (Q3 1CTT)
   let reconciled: WorkflowPlan = plan;
   const hasPdbAnalysisTool =
-    /\b(?:ligandmpnn|lasermpnn|thermompnn|antifold|esm[\s-]*if[\s-]*1|esm[\s-]*c|dyna[\s-]*1|gnina)\b/i.test(
+    /\b(?:ligandmpnn|lasermpnn|artios[\s-]*potts|proton[\s-]*potts(?:\s*mpnn)?|proton[\s-]*mpnn|thermompnn|antifold|esm[\s-]*if[\s-]*1|esm[\s-]*c|dyna[\s-]*1|gnina|cg2all|pulchra)\b/i.test(
       trimmed,
     );
   if (
@@ -5116,10 +5786,18 @@ export function reconcilePlannedWorkflow(
     const tasks: PdbTaskId[] = [];
     if (/\bligandmpnn\b/i.test(trimmed)) tasks.push('ligandmpnn');
     if (/\blasermpnn\b/i.test(trimmed)) tasks.push('lasermpnn');
+    if (/\bproton[\s-]*potts(?:\s*mpnn)?\b|\bproton[\s-]*mpnn\b/i.test(trimmed)) {
+      tasks.push('proton-pottsmpnn');
+    }
+    if (/\bartios[\s-]*potts\b|(?<!proton[\s-])\bpotts\b/i.test(trimmed)) {
+      tasks.push('artios-potts');
+    }
     if (/\bantifold\b/i.test(trimmed)) tasks.push('antifold');
     if (/\besm[\s-]*if[\s-]*1\b/i.test(trimmed)) tasks.push('esmif1');
     if (wantsSolubleMpnn) tasks.push('solublempnn');
     else if (/\bprotein\s*mpnn\b/i.test(trimmed)) tasks.push('proteinmpnn');
+    if (/\bcg2all\b/i.test(trimmed)) tasks.push('cg2all');
+    if (/\bpulchra\b/i.test(trimmed)) tasks.push('pulchra');
     if (/\bthermompnn\b/i.test(trimmed)) tasks.push('thermompnn');
     if (/\besm[\s-]*c\b/i.test(trimmed)) tasks.push('esmc');
     if (/\bdyna[\s-]*1\b/i.test(trimmed)) tasks.push('dyna1');

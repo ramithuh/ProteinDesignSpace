@@ -227,6 +227,8 @@ export const FLOW_MODEL_ALIASES: Record<string, FlowAliasResolution> = {
   ef2: { adapterId: 'localfold-af2', presetParams: { model: 'ef2-fast-300m' } },
   'ef2-300m': { adapterId: 'localfold-af2', presetParams: { model: 'ef2-fast-300m' } },
   'ef2-600m': { adapterId: 'localfold-af2', presetParams: { model: 'ef2-fast-600m' } },
+  bioemu: { adapterId: 'localfold-af2', presetParams: { model: 'bioemu2' } },
+  'bioemu-2': { adapterId: 'localfold-af2', presetParams: { model: 'bioemu2' } },
   // Evaluators
   'thermo-mpnn': { adapterId: 'thermompnn' },
   'esm-c': { adapterId: 'esmc' },
@@ -259,7 +261,32 @@ for (const opt of LOCALFOLD_MODEL_OPTIONS) {
   }
 }
 
-const CA_ONLY_GENERATORS = new Set(['genie3', 'genie2', 'proteina', 'sid-protein']);
+export const CA_ONLY_GENERATORS: ReadonlySet<string> = new Set([
+  'genie3',
+  'genie2',
+  'proteina',
+  'sid-protein',
+]);
+
+export const ALL_ATOM_GENERATORS: ReadonlySet<string> = new Set([
+  'rfd4-proteina',
+  'rfdiffusion',
+  'rfd3',
+  'boltzgen',
+  'protpardelle',
+  'artios-backbone',
+  'la-proteina',
+  'frameflow',
+  'foldflow2',
+]);
+
+export function isCaOnlyGenerator(adapterId: string): boolean {
+  return CA_ONLY_GENERATORS.has(adapterId);
+}
+
+export function isAllAtomGenerator(adapterId: string): boolean {
+  return ALL_ATOM_GENERATORS.has(adapterId);
+}
 
 export interface FlowCatalogHooks {
   resolveManifest?: (adapterId: string) => AdapterManifest | undefined;
@@ -1335,6 +1362,8 @@ const SEMICOLON_CONTINUATION_PARAM_KEYS = new Set([
   'fixedAtoms',
   'motifAtoms',
   'tiedPositions',
+  'protonationCentres',
+  'protonationOverrides',
   'hbondSelection',
   'hbondDonorSelection',
   'hbondAcceptorSelection',
@@ -1349,7 +1378,15 @@ const PIPE_SEPARABLE_PARAM_KEYS = new Set([
   'fixedAtoms',
   'motifAtoms',
   'tiedPositions',
+  'protonationCentres',
+  'protonationOverrides',
   'unfixedSequence',
+]);
+
+const RESIDUE_ASSIGNMENT_PARAM_KEYS = new Set([
+  'tiedPositions',
+  'protonationCentres',
+  'protonationOverrides',
 ]);
 
 const STEP_ALIAS_KEYS = new Set(['steps', 'nsteps', 'numSteps', 'nSampleStep']);
@@ -1397,12 +1434,20 @@ function isIntraParamSemicolon(
   // Residue tokens below are `[A-Za-z0-9]+(?:-\d+|\d)`: the same strings as `[A-Za-z0-9]+-?\d+`,
   // but with a single parse, so repeating them cannot backtrack exponentially (CodeQL js/redos).
   if (activeKey === 'tiedPositions') {
-    const firstPair = splitParamPairs(nextNodeHead)[0]?.trim() ?? '';
-    return /^[A-Za-z0-9]+(?:-\d+|\d)(?:=[A-Za-z0-9]+(?:-\d+|\d))+$/.test(firstPair);
+    const firstSegment = nextNodeHead.split(/[,|]/)[0]?.trim() ?? '';
+    return /^(?:[A-Za-z0-9_]+:-?\d+|[A-Za-z0-9]+(?:-\d+|\d))(?:=(?:[A-Za-z0-9_]+:-?\d+|[A-Za-z0-9]+(?:-\d+|\d)))+$/.test(
+      firstSegment,
+    );
+  }
+  if (activeKey === 'protonationCentres' || activeKey === 'protonationOverrides') {
+    const firstSegment = nextNodeHead.split(/[,|]/)[0]?.trim() ?? '';
+    return /^(?:[A-Za-z0-9_]+:)?(?:-?\d+|[A-Za-z]+-?\d+)[A-Za-z]?\s*[=:]\s*(?:(?:HIS|ASP|GLU)-[PSAD]|ALA|ARG|ASN|ASP|CYS|GLN|GLU|GLY|HIS|ILE|LEU|LYS|MET|PHE|PRO|SER|THR|TRP|TYR|VAL|UNK)$/i.test(
+      firstSegment,
+    );
   }
 
   // Isolate up to any `,nextKey=` parameter boundary on the same node
-  const firstParamChunk = splitParamPairs(nextNodeHead)[0]?.trim() ?? '';
+  const firstParamChunk = splitParamPairs(nextNodeHead, activeKey)[0]?.trim() ?? '';
   // The atom list accepts exactly the strings of `X(?:\s*,\s*X)*` with X = `[A-Za-z0-9,'*]+`.
   // Because `,` is both an atom character and the separator, that form has exponentially many
   // parses of `a,b,c,…`; this is an unambiguous equivalent in which each comma run is consumed
@@ -1556,9 +1601,24 @@ function splitOutsideQuotes(str: string, delimiter: string): string[] {
 
 /**
  * Split parameter list on unquoted `,` ONLY when the remainder starts with `key=`.
- * Preserves commas inside `contig=10-20,A16-35,10-20`, `hotspots=A54, A56`, `cropSegments=A16-35,A52-71`.
+ * Preserves commas inside `contig=10-20,A16-35,10-20`, `hotspots=A54, A56`, `cropSegments=A16-35,A52-71`,
+ * `protonationCentres=A42=HIS-P,A58=GLU-P`, and `tiedPositions=A10=B10,A12=B12`.
  */
-function splitParamPairs(paramStr: string): string[] {
+function isResidueAssignmentContinuation(activeKey: string, rest: string): boolean {
+  if (activeKey === 'protonationCentres' || activeKey === 'protonationOverrides') {
+    return /^\s*(?:[A-Za-z0-9_]+:)?(?:-?\d+|[A-Za-z]+-?\d+)[A-Za-z]?\s*[=:]\s*(?:(?:HIS|ASP|GLU)-[PSAD]|ALA|ARG|ASN|ASP|CYS|GLN|GLU|GLY|HIS|ILE|LEU|LYS|MET|PHE|PRO|SER|THR|TRP|TYR|VAL|UNK)(?:\s*[,;|]|$)/i.test(
+      rest,
+    );
+  }
+  if (activeKey === 'tiedPositions') {
+    return /^\s*(?:[A-Za-z0-9_]+:-?\d+|[A-Za-z0-9]+(?:-\d+|\d))\s*=\s*(?:[A-Za-z0-9_]+:-?\d+|[A-Za-z0-9]+(?:-\d+|\d))(?:\s*[,;|=]|$)/.test(
+      rest,
+    );
+  }
+  return false;
+}
+
+function splitParamPairs(paramStr: string, initialActiveKey?: string): string[] {
   const out: string[] = [];
   let cur = '';
   let quote: string | null = null;
@@ -1582,6 +1642,18 @@ function splitParamPairs(paramStr: string): string[] {
     if (ch === ',') {
       const rest = paramStr.slice(i + 1);
       if (/^\s*[A-Za-z_][A-Za-z0-9_]*\s*=/.test(rest)) {
+        const eqIdx = cur.indexOf('=');
+        const rawCurKey = eqIdx > 0 ? cur.slice(0, eqIdx).trim() : '';
+        const activeKey =
+          out.length === 0 &&
+          initialActiveKey &&
+          (!rawCurKey || /^(?:[A-Za-z0-9_]+:)?(?:-?\d+|[A-Za-z]+-?\d+)[A-Za-z]?$/.test(rawCurKey))
+            ? initialActiveKey
+            : rawCurKey;
+        if (RESIDUE_ASSIGNMENT_PARAM_KEYS.has(activeKey) && isResidueAssignmentContinuation(activeKey, rest)) {
+          cur += ch;
+          continue;
+        }
         out.push(cur);
         cur = '';
         continue;
@@ -1906,11 +1978,20 @@ function buildParamsAndLabel(
       key = 'model';
     } else if (rawKey === 'mode' && manifest.modeParamKey && !hasFieldNamedMode) {
       key = manifest.modeParamKey;
-    } else if (manifest.stage === 'generate' && STEP_ALIAS_KEYS.has(rawKey)) {
+    } else if (STEP_ALIAS_KEYS.has(rawKey) && manifest.id !== 'localfold-af2') {
       const hasExactStep = manifest.paramSchema?.some((f) => f.key === rawKey);
       if (!hasExactStep) {
         const canonicalStep = manifest.paramSchema?.find((f) => STEP_ALIAS_KEYS.has(f.key));
         if (canonicalStep) key = canonicalStep.key;
+      }
+    } else if (
+      (rawKey === 'omit' || rawKey === 'omitAminoAcids' || rawKey === 'omitAAs') &&
+      !manifest.paramSchema?.some((f) => f.key === rawKey)
+    ) {
+      if (manifest.paramSchema?.some((f) => f.key === 'omitAAs')) {
+        key = 'omitAAs';
+      } else if (manifest.paramSchema?.some((f) => f.key === 'omitAminoAcids')) {
+        key = 'omitAminoAcids';
       }
     }
 
