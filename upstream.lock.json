@@ -5,7 +5,7 @@
     {
       "id": "localfold",
       "repo": "https://github.com/sokrypton/colabfold-js.git",
-      "commit": "0fd95d5386",
+      "commit": "ada6e324f4",
       "license": "Beerware (code only; model weights subject to upstream parameter licenses; includes LocalFold & RFD4-Proteina engines)",
       "targetDir": "web/static/vendor/localfold",
       "sparsePaths": [
