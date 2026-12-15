@@ -464,10 +464,44 @@
     };
   }
 
+  const initialUrlBootMode =
+    typeof window !== 'undefined'
+      ? (() => {
+          const sp = new URLSearchParams(window.location.search);
+          if (sp.has('s')) return 'cloud' as const;
+          if (sp.has('gist')) return 'gist' as const;
+          if (
+            isSharedWorkflowHash(window.location.search) ||
+            isSharedWorkflowHash(window.location.hash)
+          ) {
+            return 'recipe' as const;
+          }
+          return null;
+        })()
+      : null;
+
+  let initialBootLoading = $state<string | null>(
+    initialUrlBootMode === 'cloud'
+      ? 'Decrypting shared cloud snapshot…'
+      : initialUrlBootMode === 'gist'
+        ? 'Loading shared Gist session…'
+        : initialUrlBootMode === 'recipe'
+          ? 'Loading shared workflow…'
+          : null,
+  );
+
   // Active workflow state
-  let selectedPresetId = $state(WORKFLOW_PRESETS[0].id);
+  let selectedPresetId = $state(initialUrlBootMode ? 'custom-workflow' : WORKFLOW_PRESETS[0].id);
   let graph = $state<WorkflowGraph>(
-    autoLayoutGraph(mergeAdapterDefaults(structuredClone(WORKFLOW_PRESETS[0].graph))),
+    initialUrlBootMode
+      ? {
+          id: 'loading-shared',
+          name: 'Loading shared workflow…',
+          description: '',
+          nodes: [],
+          edges: [],
+        }
+      : autoLayoutGraph(mergeAdapterDefaults(structuredClone(WORKFLOW_PRESETS[0].graph))),
   );
   let activeDraftPreview = $state<PlannedWorkflowResult | null>(null);
   interface GraphHistoryEntry {
@@ -479,7 +513,9 @@
   let graphRedoStack: GraphHistoryEntry[] = [];
   let lastParamUndo: ParamUndoMarker | null = null;
   let lastLabelUndo: LabelUndoMarker | null = null;
-  let selectedNodeIds = $state<string[]>([WORKFLOW_PRESETS[0].graph.nodes[0].id]);
+  let selectedNodeIds = $state<string[]>(
+    initialUrlBootMode ? [] : [WORKFLOW_PRESETS[0].graph.nodes[0].id],
+  );
   let selectedNodeId = $derived(selectedNodeIds[selectedNodeIds.length - 1] ?? '');
   let activeCompareNode = $derived.by(() => {
     if (selectedNodeIds.length !== 1) return null;
@@ -1465,38 +1501,41 @@
       applyTheme('dark');
     }
 
-    if (!window.isSecureContext) {
-      webgpuSupported = false;
-      webgpuIsFallback = false;
-      webgpuAdapterInfo = null;
-      webgpuHardwareCaps = null;
-      webgpuDetail = 'needs HTTPS/localhost';
-    } else if (!('gpu' in navigator) || !navigator.gpu) {
-      webgpuSupported = false;
-      webgpuIsFallback = false;
-      webgpuAdapterInfo = null;
-      webgpuHardwareCaps = null;
-      webgpuDetail = 'unavailable in browser';
-    } else {
-      try {
-        const res = await requestResilientWebGpuAdapter({
-          retries: 3,
-          retryDelayMs: 250,
-          allowSoftwareFallback: true,
-        });
-        webgpuSupported = true;
-        webgpuIsFallback = res.isSoftwareFallback;
-        webgpuAdapterInfo = res.info;
-        webgpuHardwareCaps = res.hardwareCapabilities;
-        webgpuDetail = formatWebGpuAdapterSummary(res.info, res.hasF16);
-      } catch {
+    // Probe WebGPU adapter in parallel so slow retries never block loading ?s= / ?gist= / recipe links
+    const webgpuProbePromise = (async () => {
+      if (!window.isSecureContext) {
         webgpuSupported = false;
         webgpuIsFallback = false;
         webgpuAdapterInfo = null;
         webgpuHardwareCaps = null;
-        webgpuDetail = 'no GPU adapter';
+        webgpuDetail = 'needs HTTPS/localhost';
+      } else if (!('gpu' in navigator) || !navigator.gpu) {
+        webgpuSupported = false;
+        webgpuIsFallback = false;
+        webgpuAdapterInfo = null;
+        webgpuHardwareCaps = null;
+        webgpuDetail = 'unavailable in browser';
+      } else {
+        try {
+          const res = await requestResilientWebGpuAdapter({
+            retries: 3,
+            retryDelayMs: 250,
+            allowSoftwareFallback: true,
+          });
+          webgpuSupported = true;
+          webgpuIsFallback = res.isSoftwareFallback;
+          webgpuAdapterInfo = res.info;
+          webgpuHardwareCaps = res.hardwareCapabilities;
+          webgpuDetail = formatWebGpuAdapterSummary(res.info, res.hasF16);
+        } catch {
+          webgpuSupported = false;
+          webgpuIsFallback = false;
+          webgpuAdapterInfo = null;
+          webgpuHardwareCaps = null;
+          webgpuDetail = 'no GPU adapter';
+        }
       }
-    }
+    })();
 
     // Load saved self-hosted compute backend config & probe same-origin server (H8: keep discovery informational, never silently upload)
     const loadedBackend = loadComputeBackendConfig();
@@ -1531,22 +1570,26 @@
       : window.location.hash;
     let loadedFromHash = false;
     let attemptedSharedHash = false;
-    if (initialCloudParsed.kind === 'valid') {
-      attemptedSharedHash = true;
-      loadedFromHash = await applyCloudSessionInput(initialCloudParsed.ref, true);
-    } else if (initialCloudParsed.kind === 'missing-key') {
-      attemptedSharedHash = true;
-      const msg =
-        'Missing decryption key (#k=...) — encrypted cloud links require the full URL including the #k= fragment.';
-      hashError = msg;
-      showToastMessage(msg, 5600, 'error');
-    } else if (initialGistRef) {
-      attemptedSharedHash = true;
-      loadedFromHash = await applyGistQueryParam(initialGistRef, true);
-    } else {
-      const res = await applySharedHash(initialSharedSource, true);
-      loadedFromHash = res.loadedFromHash;
-      attemptedSharedHash = res.attemptedSharedHash;
+    try {
+      if (initialCloudParsed.kind === 'valid') {
+        attemptedSharedHash = true;
+        loadedFromHash = await applyCloudSessionInput(initialCloudParsed.ref, true);
+      } else if (initialCloudParsed.kind === 'missing-key') {
+        attemptedSharedHash = true;
+        const msg =
+          'Missing decryption key (#k=...) — encrypted cloud links require the full URL including the #k= fragment.';
+        hashError = msg;
+        showToastMessage(msg, 5600, 'error');
+      } else if (initialGistRef) {
+        attemptedSharedHash = true;
+        loadedFromHash = await applyGistQueryParam(initialGistRef, true);
+      } else {
+        const res = await applySharedHash(initialSharedSource, true);
+        loadedFromHash = res.loadedFromHash;
+        attemptedSharedHash = res.attemptedSharedHash;
+      }
+    } finally {
+      initialBootLoading = null;
     }
 
     // Returning visitors without a shared link land on a clean blank canvas;
@@ -1565,6 +1608,26 @@
           },
           { clearOutputs: true },
         );
+      } else if (!loadedFromHash && initialUrlBootMode) {
+        // Shared link failed to load: restore starter workflow for first-time visitors, blank for returning
+        if (isReturning) {
+          loadFullWorkflowGraph(
+            {
+              id: 'custom-workflow',
+              name: 'Custom Workflow',
+              description: '',
+              nodes: [],
+              edges: [],
+            },
+            { clearOutputs: true, preserveHash: true },
+          );
+        } else {
+          selectedPresetId = WORKFLOW_PRESETS[0].id;
+          loadFullWorkflowGraph(
+            autoLayoutGraph(mergeAdapterDefaults(structuredClone(WORKFLOW_PRESETS[0].graph))),
+            { clearOutputs: true, preserveHash: true },
+          );
+        }
       } else if (
         !shouldSuppressOnboardingForHash(loadedFromHash, attemptedSharedHash) &&
         localStorage.getItem('denovo-onboarding-seen') !== '1'
@@ -1575,7 +1638,7 @@
       /* ignore */
     }
 
-    await refreshCacheStats();
+    await Promise.all([webgpuProbePromise, refreshCacheStats()]);
   });
 
   onDestroy(() => {
@@ -4950,6 +5013,15 @@
         />
       </SvelteFlowProvider>
 
+      {#if initialBootLoading}
+        <div class="boot-loading-overlay" role="status" aria-live="polite">
+          <div class="boot-loading-pill">
+            <span class="boot-spinner" aria-hidden="true"></span>
+            <span>{initialBootLoading}</span>
+          </div>
+        </div>
+      {/if}
+
       {#if shareToast || (activeDraftPreview && !activeDraftPreview.isIncrementalEdit) || (appliedDraftNotice && !activeDraftPreview && !isRunning && graph.nodes.length > 0)}
         <div class="canvas-top-spine">
           {#if shareToast}
@@ -7516,5 +7588,41 @@
   .mono {
     font-family: 'JetBrains Mono', ui-monospace, monospace;
     font-size: 11px;
+  }
+  .boot-loading-overlay {
+    position: absolute;
+    inset: 0;
+    z-index: 30;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--bg-canvas);
+    pointer-events: auto;
+  }
+  .boot-loading-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    padding: 9px 14px;
+    border-radius: 999px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-strong);
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.28);
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-primary);
+  }
+  .boot-spinner {
+    width: 13px;
+    height: 13px;
+    border-radius: 999px;
+    border: 2px solid var(--border-strong);
+    border-top-color: var(--accent);
+    animation: boot-spin 0.75s linear infinite;
+  }
+  @keyframes boot-spin {
+    to {
+      transform: rotate(360deg);
+    }
   }
 </style>
