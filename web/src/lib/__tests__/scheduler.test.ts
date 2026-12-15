@@ -2679,4 +2679,106 @@ describe('engine/scheduler (CPU nodes & memoization)', () => {
 
     await scheduler.releaseActiveGpu();
   });
+
+  it('M3 lifecycle: prunes memoKeysByNode on LRU eviction/disable, resolves disposal on worker error, and enforces lease + disposal barrier on runSingleGpuNode', async () => {
+    // 1. memoKeysByNode never leaks across LRU evictions or maxMemoBytes=0
+    const sBounded = new ExecutionScheduler({ maxMemoBytes: 6 * 1024, maxMemoEntries: 4 });
+    const memoNodeKeys = (sBounded as unknown as { memoKeysByNode: Map<string, Set<string>> }).memoKeysByNode;
+    for (let i = 0; i < 20; i++) {
+      await sBounded.run(
+        {
+          id: `lru-${i}`,
+          name: `LRU ${i}`,
+          nodes: [{ id: 's', adapterId: 'sequence-input', params: { sequence: 'A'.repeat(20 + i) } }],
+          edges: [],
+        },
+        () => {},
+      );
+    }
+    expect(sBounded.getMemoStats().entryCount).toBeLessThanOrEqual(4);
+    expect(sBounded.getMemoStats().evictionCount).toBeGreaterThan(10);
+    const indexedKeys = memoNodeKeys.get('s');
+    expect(indexedKeys ? indexedKeys.size : 0).toBe(sBounded.getMemoStats().entryCount);
+
+    const sZero = new ExecutionScheduler({ maxMemoBytes: 0 });
+    await sZero.run(
+      {
+        id: 'zero-memo',
+        name: 'Zero Memo',
+        nodes: [{ id: 's', adapterId: 'sequence-input', params: { sequence: 'ACDEFGHIKL' } }],
+        edges: [],
+      },
+      () => {},
+    );
+    expect((sZero as unknown as { memoKeysByNode: Map<string, Set<string>> }).memoKeysByNode.size).toBe(0);
+
+    // 2. releaseActiveGpuInternal attaches an 'error' listener so an erroring worker settles immediately (no 2000ms timeout hang)
+    const errorListeners = new Set<() => void>();
+    const erroringWorker = {
+      addEventListener(type: string, cb: () => void) {
+        if (type === 'error') errorListeners.add(cb);
+      },
+      removeEventListener(type: string, cb: () => void) {
+        if (type === 'error') errorListeners.delete(cb);
+      },
+      postMessage(msg: { type: string }) {
+        if (msg.type === 'dispose') {
+          for (const cb of [...errorListeners]) cb();
+        }
+      },
+      terminate() {},
+    };
+    const sErrDispose = new ExecutionScheduler({ gpuIdleReleaseMs: 0 });
+    (sErrDispose as unknown as { activeGpu: { adapterId: string; worker: unknown } }).activeGpu = {
+      adapterId: 'localfold-af2',
+      worker: erroringWorker,
+    };
+    const t0 = performance.now();
+    await sErrDispose.releaseActiveGpu();
+    expect(performance.now() - t0).toBeLessThan(250);
+    expect(errorListeners.size).toBe(0);
+
+    // 3. runSingleGpuNode enforces activeRun lease and awaits waitForPendingGpuDisposal() on abort
+    mockHangWorker = true;
+    mockDisposeDelayMs = 35;
+    mockLiveWorkers = 0;
+    const sSingle = new ExecutionScheduler({ gpuIdleReleaseMs: 0 });
+    const ac = new AbortController();
+    const foldNode = { id: 'f1', adapterId: 'localfold-af2', params: { model: 'monomer', recycles: 1 } };
+    const seqInput: SequenceSet = {
+      kind: 'SequenceSet',
+      id: 'single-seq',
+      parentStructureId: 'none',
+      sourceModelId: 'sequence-input',
+      candidates: [
+        {
+          id: 'c1',
+          sequence: 'ACDEFGHIKLMNPQRSTVWY',
+          score: null,
+          globalScore: null,
+          sourceModelId: 'sequence-input',
+        },
+      ],
+    };
+
+    const singlePromise = sSingle.runSingleGpuNode(foldNode, { sequences: seqInput }, () => {}, ac.signal);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(sSingle.getActiveRunState().leaseHeld).toBe(true);
+    await expect(sSingle.runSingleGpuNode(foldNode, { sequences: seqInput }, () => {})).rejects.toThrow(
+      RunLeaseError,
+    );
+    await expect(sSingle.releaseActiveGpu()).rejects.toThrow(RunLeaseError);
+
+    ac.abort();
+    await expect(singlePromise).rejects.toThrow(/cancelled/i);
+    // Disposal barrier MUST have completed before runSingleGpuNode settled or released lease!
+    expect(mockLiveWorkers).toBe(0);
+    expect(sSingle.getActiveRunState().leaseHeld).toBe(false);
+    expect(sSingle.getActiveRunState().status).toBe('cancelled');
+
+    mockHangWorker = false;
+    mockDisposeDelayMs = 0;
+  });
 });

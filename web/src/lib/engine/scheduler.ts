@@ -24,7 +24,7 @@ import {
 import { fnv1a, canonicalJsonStringify } from '$lib/kernel/hash-utils';
 import type { PluginRegistry } from '$lib/kernel/plugin-registry';
 import type { CpuExecutionContext, ModelPlugin, UpstreamGraphQuery } from '$lib/kernel/plugin-types';
-import { getActivePluginRegistry } from '$lib/kernel/active-registry';
+import { getActivePluginRegistry, setActivePluginRegistry } from '$lib/kernel/active-registry';
 import { hydrateLegacyArtifactToEnvelope, type ArtifactEnvelope } from '$lib/kernel/artifacts';
 import {
   materializePdbInputNode,
@@ -461,6 +461,7 @@ function normalizeParamsForComputation(
 export function computeInvalidatedNodeIds(
   prevGraph: WorkflowGraph,
   nextGraph: WorkflowGraph,
+  registry?: PluginRegistry | null,
 ): { staleNodeIds: string[]; validNodeIds: string[] } {
   const prevById = new Map(prevGraph.nodes.map((n) => [n.id, n]));
   const prevIncoming = new Map<string, string>();
@@ -496,8 +497,8 @@ export function computeInvalidatedNodeIds(
     const changed =
       !prev ||
       prev.adapterId !== n.adapterId ||
-      canonicalJsonStringify(normalizeParamsForComputation(prev.adapterId, prev.params)) !==
-        canonicalJsonStringify(normalizeParamsForComputation(n.adapterId, n.params)) ||
+      canonicalJsonStringify(normalizeParamsForComputation(prev.adapterId, prev.params, registry)) !==
+        canonicalJsonStringify(normalizeParamsForComputation(n.adapterId, n.params, registry)) ||
       prevIncoming.get(n.id) !== nextIncoming.get(n.id);
     if (changed) {
       stale.add(n.id);
@@ -553,11 +554,13 @@ export class ExecutionScheduler {
   private executionProvenanceResolver: ExecutionProvenanceResolver | null = null;
   private abortPendingPromise: Promise<void> | null = null;
   private gpuDisposalPromise: Promise<void> | null = null;
+  private pendingWorkerSpawn: Promise<void> | null = null;
   private gpuIdleTimer: ReturnType<typeof setTimeout> | null = null;
   private gpuIdleReleaseMs: number;
   private memo = new Map<string, Record<string, CanonicalArtifact>>();
   private memoEntryBytes = new Map<string, number>();
   private memoKeysByNode = new Map<string, Set<string>>();
+  private memoNodeByKey = new Map<string, Set<string>>();
   private memoUsedBytes = 0;
   private maxMemoBytes: number;
   private maxMemoEntries: number;
@@ -635,9 +638,14 @@ export class ExecutionScheduler {
     this.gpuIdleTimer = timer;
   }
 
-  /** Clean up idle timers and terminate any active GPU worker (e.g. on page unmount). */
+  /** Clean up idle timers, cancel any in-flight run, and terminate any active GPU worker (e.g. on page unmount). */
   async destroy(): Promise<void> {
     this.clearGpuIdleTimer();
+    this.cancelActiveRun('Scheduler destroyed');
+    await this.waitForPendingGpuDisposal();
+    while (this.pendingWorkerSpawn) {
+      await this.pendingWorkerSpawn.catch(() => {});
+    }
     await this.releaseActiveGpuInternal('Scheduler destroyed');
   }
 
@@ -680,7 +688,14 @@ export class ExecutionScheduler {
     signal?: AbortSignal,
     maxFoldResidues?: number,
   ): Promise<{ outputs: Record<string, CanonicalArtifact>; elapsedMs: number }> {
-    const manifest = ADAPTER_REGISTRY[node.adapterId];
+    if (this.running || this.activeRun.leaseHeld) {
+      throw new RunLeaseError(
+        `A workflow run ("${this.activeRun.runId}", source: ${this.activeRun.source ?? 'unknown'}) is already in progress`,
+        this.activeRun.runId,
+        this.activeRun.source,
+      );
+    }
+    const manifest = resolveManifestForAdapter(node.adapterId, this.pluginRegistry);
     if (!manifest || manifest.runtime === 'cpu-ts') {
       throw new Error(`Disallowed or unknown GPU adapter "${node.adapterId}".`);
     }
@@ -695,10 +710,95 @@ export class ExecutionScheduler {
         : {}),
       isHostGpu: true,
     });
+    if (signal?.aborted) {
+      throw new Error('Workflow run cancelled');
+    }
+
     this.clearGpuIdleTimer();
+    await this.waitForPendingGpuDisposal();
+    if (signal?.aborted) {
+      throw new Error('Workflow run cancelled');
+    }
+    if (this.running || this.activeRun.leaseHeld) {
+      throw new RunLeaseError(
+        `A workflow run ("${this.activeRun.runId}", source: ${this.activeRun.source ?? 'unknown'}) is already in progress`,
+        this.activeRun.runId,
+        this.activeRun.source,
+      );
+    }
+
+    const runId = `single-${++this.runSeq}-${Date.now().toString(36)}`;
+    const startedAt = new Date().toISOString();
+    const internalAbort = new AbortController();
+    const onExternalAbort = () => {
+      internalAbort.abort(signal?.reason ?? new Error('Workflow run cancelled'));
+    };
+    if (signal) {
+      if (signal.aborted) {
+        internalAbort.abort(signal.reason ?? new Error('Workflow run cancelled'));
+      } else {
+        signal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+
+    this.running = true;
+    this.activeAbortController = internalAbort;
+    this.activeRun = {
+      runId,
+      source: 'api',
+      status: 'running',
+      graphId: `single:${node.id}`,
+      activeNodeId: node.id,
+      leaseHeld: true,
+      completedNodeIds: [],
+      unfinishedNodeIds: [node.id],
+      startedAt,
+      finishedAt: null,
+      error: null,
+    };
+    this.emitRunState();
+
+    let terminalStatus: Exclude<RunLifecycleStatus, 'idle' | 'running'> = 'completed';
+    let terminalError: string | null = null;
     try {
-      return await this.runLocalGpuNode(node, inputs, onProgress, signal, maxFoldResidues);
+      const res = await this.runLocalGpuNode(
+        node,
+        inputs,
+        onProgress,
+        internalAbort.signal,
+        maxFoldResidues,
+      );
+      if (internalAbort.signal.aborted) {
+        terminalStatus = 'cancelled';
+        terminalError = 'Run cancelled';
+        throw new Error('Workflow run cancelled');
+      }
+      return res;
+    } catch (err) {
+      if (internalAbort.signal.aborted) {
+        terminalStatus = 'cancelled';
+        terminalError = 'Run cancelled';
+      } else {
+        terminalStatus = 'failed';
+        terminalError = err instanceof Error ? err.message : String(err);
+      }
+      throw err;
     } finally {
+      signal?.removeEventListener('abort', onExternalAbort);
+      await this.waitForPendingGpuDisposal();
+      this.running = false;
+      this.activeAbortController = null;
+      this.activeRun = {
+        ...this.activeRun,
+        status: terminalStatus,
+        activeNodeId: null,
+        leaseHeld: false,
+        completedNodeIds: terminalStatus === 'completed' ? [node.id] : [],
+        unfinishedNodeIds: terminalStatus === 'completed' ? [] : [node.id],
+        finishedAt: new Date().toISOString(),
+        error: terminalError,
+      };
+      this.emitRunState();
       this.scheduleGpuIdleRelease();
     }
   }
@@ -777,6 +877,27 @@ export class ExecutionScheduler {
     return hit;
   }
 
+  private pruneNodeMemoKey(cacheKey: string): void {
+    const nodeIds = this.memoNodeByKey.get(cacheKey);
+    if (nodeIds) {
+      for (const nodeId of nodeIds) {
+        const keySet = this.memoKeysByNode.get(nodeId);
+        if (!keySet) continue;
+        keySet.delete(cacheKey);
+        if (keySet.size === 0) {
+          this.memoKeysByNode.delete(nodeId);
+        }
+      }
+      this.memoNodeByKey.delete(cacheKey);
+      return;
+    }
+    for (const [nodeId, keySet] of this.memoKeysByNode.entries()) {
+      if (keySet.delete(cacheKey) && keySet.size === 0) {
+        this.memoKeysByNode.delete(nodeId);
+      }
+    }
+  }
+
   private evictMemoToBudget(incomingBytes: number): void {
     while (
       (this.memoUsedBytes + incomingBytes > this.maxMemoBytes ||
@@ -789,6 +910,7 @@ export class ExecutionScheduler {
       this.memo.delete(oldestKey);
       this.memoEntryBytes.delete(oldestKey);
       this.memoUsedBytes = Math.max(0, this.memoUsedBytes - oldBytes);
+      this.pruneNodeMemoKey(oldestKey);
       this.memoEvictionCount++;
     }
   }
@@ -803,6 +925,7 @@ export class ExecutionScheduler {
     }
     if (this.maxMemoBytes <= 0 || this.maxMemoEntries < 1 || entryBytes > this.maxMemoBytes) {
       // Never violate the configured byte budget with an oversized single entry
+      this.pruneNodeMemoKey(key);
       this.evictMemoToBudget(0);
       return;
     }
@@ -813,12 +936,19 @@ export class ExecutionScheduler {
   }
 
   private recordNodeMemoKey(nodeId: string, cacheKey: string): void {
+    if (!this.memo.has(cacheKey)) return;
     let set = this.memoKeysByNode.get(nodeId);
     if (!set) {
       set = new Set();
       this.memoKeysByNode.set(nodeId, set);
     }
     set.add(cacheKey);
+    let nodeSet = this.memoNodeByKey.get(cacheKey);
+    if (!nodeSet) {
+      nodeSet = new Set();
+      this.memoNodeByKey.set(cacheKey, nodeSet);
+    }
+    nodeSet.add(nodeId);
   }
 
   private computeNodeInputKeyParts(
@@ -935,6 +1065,7 @@ export class ExecutionScheduler {
   }
 
   private deleteMemoKey(key: string): void {
+    this.pruneNodeMemoKey(key);
     if (!this.memo.has(key)) return;
     const prevBytes = this.memoEntryBytes.get(key) ?? 0;
     this.memo.delete(key);
@@ -957,6 +1088,7 @@ export class ExecutionScheduler {
     this.memo.clear();
     this.memoEntryBytes.clear();
     this.memoKeysByNode.clear();
+    this.memoNodeByKey.clear();
     this.memoUsedBytes = 0;
     this.latestCheckpoint = null;
   }
@@ -991,7 +1123,7 @@ export class ExecutionScheduler {
     prevGraph: WorkflowGraph,
     nextGraph: WorkflowGraph,
   ): { staleNodeIds: string[]; validNodeIds: string[] } {
-    const result = computeInvalidatedNodeIds(prevGraph, nextGraph);
+    const result = computeInvalidatedNodeIds(prevGraph, nextGraph, this.pluginRegistry);
     if (result.staleNodeIds.length > 0) {
       const staleSet = new Set(result.staleNodeIds);
       for (const nodeId of staleSet) {
@@ -1059,6 +1191,7 @@ export class ExecutionScheduler {
       validateAdapterOutputs(
         { id: nodeId, adapterId: entry.adapterId, params: {} },
         entry.outputs,
+        this.pluginRegistry,
       );
       if (!entry.integrity || typeof entry.integrity !== 'string') {
         throw new Error(
@@ -1114,11 +1247,13 @@ export class ExecutionScheduler {
   }
 
   private async waitForPendingGpuDisposal(): Promise<void> {
-    if (this.abortPendingPromise) {
-      await this.abortPendingPromise.catch(() => {});
-    }
-    if (this.gpuDisposalPromise) {
-      await this.gpuDisposalPromise;
+    while (this.abortPendingPromise || this.gpuDisposalPromise) {
+      if (this.abortPendingPromise) {
+        await this.abortPendingPromise.catch(() => {});
+      }
+      if (this.gpuDisposalPromise) {
+        await this.gpuDisposalPromise.catch(() => {});
+      }
     }
   }
 
@@ -1201,9 +1336,13 @@ export class ExecutionScheduler {
       }
       await new Promise<void>((resolve) => {
         const id = this.reqCounter++;
+        let done = false;
         const finish = () => {
+          if (done) return;
+          done = true;
           clearTimeout(timer);
           slot.worker.removeEventListener('message', onMsg);
+          slot.worker.removeEventListener('error', onErr);
           try {
             slot.worker.terminate();
           } catch {
@@ -1212,12 +1351,17 @@ export class ExecutionScheduler {
           resolve();
         };
         const timer = setTimeout(finish, disposeTimeoutMs);
+        if (typeof timer === 'object' && timer !== null && 'unref' in timer && typeof timer.unref === 'function') {
+          timer.unref();
+        }
         const onMsg = (ev: MessageEvent) => {
           if (ev.data?.id === id && ev.data?.type === 'disposed') {
             finish();
           }
         };
+        const onErr = () => finish();
         slot.worker.addEventListener('message', onMsg);
+        slot.worker.addEventListener('error', onErr, { once: true });
         try {
           slot.worker.postMessage({ id, type: 'dispose' });
         } catch {
@@ -1226,12 +1370,13 @@ export class ExecutionScheduler {
       });
     })();
 
-    this.gpuDisposalPromise = disposal.finally(() => {
-      if (this.gpuDisposalPromise === disposal) {
+    const trackedDisposal = disposal.finally(() => {
+      if (this.gpuDisposalPromise === trackedDisposal) {
         this.gpuDisposalPromise = null;
       }
     });
-    await this.gpuDisposalPromise;
+    this.gpuDisposalPromise = trackedDisposal;
+    await trackedDisposal;
   }
 
   private async spawnWorker(adapterId: string): Promise<Worker> {
@@ -1278,8 +1423,14 @@ export class ExecutionScheduler {
       throw new Error('Workflow run cancelled');
     }
 
-    // Never spawn or reuse a GPU worker while a prior cooperative abort or disposal is settling
+    // Never spawn or reuse a GPU worker while a prior cooperative abort, disposal, or in-flight spawn is settling
     await this.waitForPendingGpuDisposal();
+    while (this.pendingWorkerSpawn) {
+      await this.pendingWorkerSpawn.catch(() => {});
+    }
+    if (signal?.aborted) {
+      throw new Error('Workflow run cancelled');
+    }
 
     const plugin = (this.pluginRegistry ?? getActivePluginRegistry())?.getPlugin(node.adapterId);
     // Worker isolation key: plugin hook first, legacy LocalFold ESMFold2 / BioEmu2 fallback otherwise
@@ -1329,7 +1480,7 @@ export class ExecutionScheduler {
           reject(new Error('Workflow run cancelled'));
         };
         signal?.addEventListener('abort', onAbort, { once: true });
-        this.spawnWorker(node.adapterId).then(
+        const spawnOp = this.spawnWorker(node.adapterId).then(
           (w) => {
             signal?.removeEventListener('abort', onAbort);
             if (settled || signal?.aborted) {
@@ -1355,6 +1506,12 @@ export class ExecutionScheduler {
             }
           },
         );
+        const trackedSpawn = spawnOp.finally(() => {
+          if (this.pendingWorkerSpawn === trackedSpawn) {
+            this.pendingWorkerSpawn = null;
+          }
+        });
+        this.pendingWorkerSpawn = trackedSpawn;
       });
       this.activeGpu = { adapterId: node.adapterId, isolatedCheckpoint, worker };
     }
@@ -1527,79 +1684,93 @@ export class ExecutionScheduler {
       );
     }
 
-    // Validate & normalize graph BEFORE acquiring lease or emitting progress (preserves pre-run error contract)
-    graph = normalizeWorkflowGraph(graph, graph?.id, graph?.name, false);
-    const errors = validateGraph(graph);
+    // Validate & normalize graph BEFORE acquiring lease or emitting progress (preserves pre-run error contract).
+    // Temporarily scope active PluginRegistry synchronously when `this.pluginRegistry` is configured so
+    // normalizeWorkflowGraph / validateGraph / validateBioCapabilities honor scheduler-local plugins.
+    const prevActiveRegistry = getActivePluginRegistry();
+    const swappedRegistry = Boolean(this.pluginRegistry && prevActiveRegistry !== this.pluginRegistry);
+    if (swappedRegistry) {
+      setActivePluginRegistry(this.pluginRegistry);
+    }
+    let errors: string[];
     let order: WorkflowNode[] | null = null;
     let resumeOutputs: Record<string, Record<string, CanonicalArtifact>> | undefined;
-    if (errors.length === 0) {
-      order = topoSort(graph);
-      if (opts.resumeCheckpoint && !opts.bypassCache) {
-        try {
-          const ckpt =
-            typeof opts.resumeCheckpoint === 'string'
-              ? deserializeCheckpoint(opts.resumeCheckpoint)
-              : opts.resumeCheckpoint;
-          if (
-            ckpt &&
-            ckpt.schema === 'denovo.checkpoint/v1' &&
-            ckpt.nodes &&
-            typeof ckpt.nodes === 'object'
-          ) {
-            const matched: Record<string, Record<string, CanonicalArtifact>> = {};
-            for (const node of order) {
-              const entry = ckpt.nodes[node.id];
-              if (!entry || !entry.outputs) continue;
-              const manifest = ADAPTER_REGISTRY[node.adapterId];
-              if (!manifest) continue;
-              const inputIds: Record<string, string | string[]> = {};
-              let missingUpstreamMatch = false;
-              for (const edge of graph.edges) {
-                if (edge.toNode !== node.id) continue;
-                const upNodeOutputs = matched[edge.fromNode];
-                if (!upNodeOutputs) {
-                  missingUpstreamMatch = true;
-                  break;
+    try {
+      graph = normalizeWorkflowGraph(graph, graph?.id, graph?.name, false);
+      errors = validateGraph(graph);
+      if (errors.length === 0) {
+        order = topoSort(graph);
+        if (opts.resumeCheckpoint && !opts.bypassCache) {
+          try {
+            const ckpt =
+              typeof opts.resumeCheckpoint === 'string'
+                ? deserializeCheckpoint(opts.resumeCheckpoint)
+                : opts.resumeCheckpoint;
+            if (
+              ckpt &&
+              ckpt.schema === 'denovo.checkpoint/v1' &&
+              ckpt.nodes &&
+              typeof ckpt.nodes === 'object'
+            ) {
+              const matched: Record<string, Record<string, CanonicalArtifact>> = {};
+              for (const node of order) {
+                const entry = ckpt.nodes[node.id];
+                if (!entry || !entry.outputs) continue;
+                const manifest = resolveManifestForAdapter(node.adapterId, this.pluginRegistry);
+                if (!manifest) continue;
+                const inputIds: Record<string, string | string[]> = {};
+                let missingUpstreamMatch = false;
+                for (const edge of graph.edges) {
+                  if (edge.toNode !== node.id) continue;
+                  const upNodeOutputs = matched[edge.fromNode];
+                  if (!upNodeOutputs) {
+                    missingUpstreamMatch = true;
+                    break;
+                  }
+                  const up = upNodeOutputs[edge.fromPort];
+                  if (!up) continue;
+                  if (manifest.inputs[edge.toPort]?.multiple) {
+                    const prev = inputIds[edge.toPort];
+                    inputIds[edge.toPort] = Array.isArray(prev) ? [...prev, up.id] : [up.id];
+                  } else {
+                    inputIds[edge.toPort] = up.id;
+                  }
                 }
-                const up = upNodeOutputs[edge.fromPort];
-                if (!up) continue;
-                if (manifest.inputs[edge.toPort]?.multiple) {
-                  const prev = inputIds[edge.toPort];
-                  inputIds[edge.toPort] = Array.isArray(prev) ? [...prev, up.id] : [up.id];
-                } else {
-                  inputIds[edge.toPort] = up.id;
+                if (missingUpstreamMatch) continue;
+                const ckptProv = this.executionProvenanceResolver?.(node);
+                const cacheKey = fnv1a(
+                  canonicalJsonStringify({
+                    adapter: node.adapterId,
+                    params: normalizeParamsForComputation(node.adapterId, node.params, this.pluginRegistry),
+                    inputIds,
+                    ...(ckptProv && ckptProv !== 'local' ? { backend: ckptProv } : {}),
+                  }),
+                );
+                if (entry.cacheKey === cacheKey) {
+                  matched[node.id] = entry.outputs;
                 }
               }
-              if (missingUpstreamMatch) continue;
-              const ckptProv = this.executionProvenanceResolver?.(node);
-              const cacheKey = fnv1a(
-                canonicalJsonStringify({
-                  adapter: node.adapterId,
-                  params: normalizeParamsForComputation(node.adapterId, node.params),
-                  inputIds,
-                  ...(ckptProv && ckptProv !== 'local' ? { backend: ckptProv } : {}),
-                }),
-              );
-              if (entry.cacheKey === cacheKey) {
-                matched[node.id] = entry.outputs;
+              if (Object.keys(matched).length > 0) {
+                resumeOutputs = matched;
               }
             }
-            if (Object.keys(matched).length > 0) {
-              resumeOutputs = matched;
-            }
+          } catch {
+            // Malformed checkpoint string/object will be reported by importCheckpoint below
+            resumeOutputs = undefined;
           }
-        } catch {
-          // Malformed checkpoint string/object will be reported by importCheckpoint below
-          resumeOutputs = undefined;
         }
       }
-    }
-    const bioFoldLimitOpts = this.foldLimitResolver
-      ? { resolveNodeFoldLimits: (n: WorkflowNode) => this.foldLimitResolver?.(n) }
-      : undefined;
-    for (const issue of validateBioCapabilities(graph, resumeOutputs, bioFoldLimitOpts)) {
-      if (issue.severity === 'error' && !errors.includes(issue.message)) {
-        errors.push(issue.message);
+      const bioFoldLimitOpts = this.foldLimitResolver
+        ? { resolveNodeFoldLimits: (n: WorkflowNode) => this.foldLimitResolver?.(n) }
+        : undefined;
+      for (const issue of validateBioCapabilities(graph, resumeOutputs, bioFoldLimitOpts)) {
+        if (issue.severity === 'error' && !errors.includes(issue.message)) {
+          errors.push(issue.message);
+        }
+      }
+    } finally {
+      if (swappedRegistry) {
+        setActivePluginRegistry(prevActiveRegistry);
       }
     }
     if (errors.length) throw new Error(errors.join('\n'));

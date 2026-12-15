@@ -558,6 +558,8 @@ class IndexedDbArtifactBackend implements BlobStorageBackend {
           };
           resolve(db);
         };
+        req.onblocked = () =>
+          reject(req.error ?? new Error('Artifact IndexedDB open blocked by another connection'));
         req.onerror = () => reject(req.error ?? new Error('Failed to open artifact IndexedDB'));
       } catch (err) {
         reject(err);
@@ -573,6 +575,9 @@ class IndexedDbArtifactBackend implements BlobStorageBackend {
         err,
       );
     }
+    if (err === null || err === undefined) {
+      return new Error('IndexedDB operation failed');
+    }
     return err instanceof Error ? err : new Error(String(err));
   }
 
@@ -584,7 +589,8 @@ class IndexedDbArtifactBackend implements BlobStorageBackend {
         tx.objectStore(STORE_PAYLOADS).put({ bytes, mediaType }, digest);
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(this.wrapError(tx.error, bytes.byteLength));
-        tx.onabort = () => reject(this.wrapError(tx.error, bytes.byteLength));
+        tx.onabort = () =>
+          reject(this.wrapError(tx.error ?? new Error('IndexedDB putBlobBytes aborted'), bytes.byteLength));
       });
     } finally {
       this.closeDb(db);
@@ -606,6 +612,7 @@ class IndexedDbArtifactBackend implements BlobStorageBackend {
           resolve({ bytes: val.bytes, mediaType: val.mediaType ?? PAYLOAD_MEDIA_TYPE });
         };
         req.onerror = () => reject(this.wrapError(req.error));
+        tx.onabort = () => reject(this.wrapError(tx.error ?? new Error('IndexedDB getBlobBytes aborted')));
       });
     } finally {
       this.closeDb(db);
@@ -620,6 +627,7 @@ class IndexedDbArtifactBackend implements BlobStorageBackend {
         const req = tx.objectStore(STORE_PAYLOADS).count(digest);
         req.onsuccess = () => resolve((req.result ?? 0) > 0);
         req.onerror = () => reject(this.wrapError(req.error));
+        tx.onabort = () => reject(this.wrapError(tx.error ?? new Error('IndexedDB hasBlobBytes aborted')));
       });
     } finally {
       this.closeDb(db);
@@ -634,6 +642,7 @@ class IndexedDbArtifactBackend implements BlobStorageBackend {
         tx.objectStore(STORE_PAYLOADS).delete(digest);
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(this.wrapError(tx.error));
+        tx.onabort = () => reject(this.wrapError(tx.error ?? new Error('IndexedDB deleteBlobBytes aborted')));
       });
     } finally {
       this.closeDb(db);
@@ -648,6 +657,7 @@ class IndexedDbArtifactBackend implements BlobStorageBackend {
         const req = tx.objectStore(STORE_PAYLOADS).getAllKeys();
         req.onsuccess = () => resolve((req.result ?? []).map((k) => String(k)));
         req.onerror = () => reject(this.wrapError(req.error));
+        tx.onabort = () => reject(this.wrapError(tx.error ?? new Error('IndexedDB listBlobDigests aborted')));
       });
     } finally {
       this.closeDb(db);
@@ -662,7 +672,7 @@ class IndexedDbArtifactBackend implements BlobStorageBackend {
         tx.objectStore(STORE_RUNS).put(record, runId);
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(this.wrapError(tx.error));
-        tx.onabort = () => reject(this.wrapError(tx.error));
+        tx.onabort = () => reject(this.wrapError(tx.error ?? new Error('IndexedDB putCheckpoint aborted')));
       });
     } finally {
       this.closeDb(db);
@@ -680,6 +690,7 @@ class IndexedDbArtifactBackend implements BlobStorageBackend {
           resolve(val && val.schema === 'denovo.checkpoint/v2' ? val : null);
         };
         req.onerror = () => reject(this.wrapError(req.error));
+        tx.onabort = () => reject(this.wrapError(tx.error ?? new Error('IndexedDB getCheckpoint aborted')));
       });
     } finally {
       this.closeDb(db);
@@ -694,6 +705,7 @@ class IndexedDbArtifactBackend implements BlobStorageBackend {
         tx.objectStore(STORE_RUNS).delete(runId);
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(this.wrapError(tx.error));
+        tx.onabort = () => reject(this.wrapError(tx.error ?? new Error('IndexedDB deleteCheckpoint aborted')));
       });
     } finally {
       this.closeDb(db);
@@ -708,6 +720,7 @@ class IndexedDbArtifactBackend implements BlobStorageBackend {
         const req = tx.objectStore(STORE_RUNS).getAllKeys();
         req.onsuccess = () => resolve((req.result ?? []).map((k) => String(k)));
         req.onerror = () => reject(this.wrapError(req.error));
+        tx.onabort = () => reject(this.wrapError(tx.error ?? new Error('IndexedDB listCheckpointIds aborted')));
       });
     } finally {
       this.closeDb(db);
@@ -994,10 +1007,60 @@ export class ArtifactBlobStore {
     return this.runWithFallback((b) => b.hasBlobBytes(digest));
   }
 
+  markQuotaExceeded(error: StorageQuotaError): void {
+    this._quotaExceeded = true;
+    this.onQuotaExceeded?.(error);
+  }
+
+  private pruneDigestMapping(digest: Digest): void {
+    for (const [mk, d] of this.memberKeyToDigest.entries()) {
+      if (d === digest) {
+        this.memberKeyToDigest.delete(mk);
+        this.pinnedMemberKeys.delete(mk);
+        this.pinnedDigests.delete(mk);
+      }
+    }
+  }
+
+  unregisterMemberKeys(keys: Iterable<MemberKey>): void {
+    for (const k of keys) {
+      const digest = this.memberKeyToDigest.get(k);
+      this.memberKeyToDigest.delete(k);
+      this.pinnedMemberKeys.delete(k);
+      this.pinnedDigests.delete(k);
+      if (digest && !this.isDigestPinned(digest)) {
+        this.pinnedDigests.delete(digest);
+      }
+    }
+  }
+
+  async pruneMemberKeyMappings(): Promise<number> {
+    if (this.memberKeyToDigest.size === 0) return 0;
+    const digests = new Set(await this.runWithFallback((b) => b.listBlobDigests()));
+    let pruned = 0;
+    for (const [mk, digest] of this.memberKeyToDigest.entries()) {
+      if (!digests.has(digest) && !this.hydrated.has(digest)) {
+        this.memberKeyToDigest.delete(mk);
+        this.pinnedMemberKeys.delete(mk);
+        this.pinnedDigests.delete(mk);
+        if (!this.isDigestPinned(digest)) {
+          this.pinnedDigests.delete(digest);
+        }
+        pruned++;
+      }
+    }
+    return pruned;
+  }
+
+  getMemberMappingCount(): number {
+    return this.memberKeyToDigest.size;
+  }
+
   async deleteBlob(ref: BlobRef | Digest): Promise<void> {
     const digest = typeof ref === 'string' ? ref : ref.digest;
     this.pinnedDigests.delete(digest);
     this.hydrated.delete(digest);
+    this.pruneDigestMapping(digest);
     await this.runWithFallback((b) => b.deleteBlobBytes(digest));
   }
 
@@ -1106,6 +1169,13 @@ export class ArtifactBlobStore {
     this.hydrated.clear();
     this.pinnedDigests.clear();
     this.pinnedMemberKeys.clear();
+    this.memberKeyToDigest.clear();
+  }
+
+  clearAllState(): void {
+    this.clearHydratedCache();
+    this.evictionCount = 0;
+    this._quotaExceeded = false;
   }
 
   getMemoryStats(): ArtifactStoreMemoryStats {
@@ -1185,9 +1255,12 @@ export async function saveCollectionCheckpoint(
       await store.getBackend().putCheckpoint(record.runId, record);
     } catch (err) {
       if (isQuotaExceededError(err)) {
-        throw err instanceof StorageQuotaError
-          ? err
-          : new StorageQuotaError('Storage quota exceeded saving checkpoint', 0, err);
+        const quotaErr =
+          err instanceof StorageQuotaError
+            ? err
+            : new StorageQuotaError('Storage quota exceeded saving checkpoint', 0, err);
+        store.markQuotaExceeded(quotaErr);
+        throw quotaErr;
       }
       throw err;
     }
@@ -1211,18 +1284,46 @@ export async function loadCollectionCheckpoint(
   return record;
 }
 
-/** Clear one run's checkpoint or all collection checkpoints. */
+/** Clear one run's checkpoint or all collection checkpoints, pruning unreferenced memberKey mappings. */
 export async function clearCollectionCheckpoints(
   store: ArtifactBlobStore,
   runId?: string,
 ): Promise<void> {
   const backend = store.getBackend();
   if (runId !== undefined) {
+    const target = await backend.getCheckpoint(runId);
     await backend.deleteCheckpoint(runId);
+    if (target && target.collection.members.length > 0) {
+      const remainingIds = await backend.listCheckpointIds();
+      const retainedKeys = new Set<MemberKey>();
+      for (const otherId of remainingIds) {
+        if (otherId === runId) continue;
+        const other = await backend.getCheckpoint(otherId);
+        if (other) {
+          for (const m of other.collection.members) retainedKeys.add(m.key);
+        }
+      }
+      const staleKeys = target.collection.members
+        .map((m) => m.key)
+        .filter((k) => !retainedKeys.has(k));
+      if (staleKeys.length > 0) {
+        store.unregisterMemberKeys(staleKeys);
+      }
+    }
     return;
   }
   const ids = await backend.listCheckpointIds();
+  const records = await Promise.all(ids.map((id) => backend.getCheckpoint(id)));
+  const allKeys: MemberKey[] = [];
+  for (const rec of records) {
+    if (rec) {
+      for (const m of rec.collection.members) allKeys.push(m.key);
+    }
+  }
   await Promise.all(ids.map((id) => backend.deleteCheckpoint(id)));
+  if (allKeys.length > 0) {
+    store.unregisterMemberKeys(allKeys);
+  }
 }
 
 export interface CommitCollectionItemParams<T> {
@@ -1320,7 +1421,8 @@ export async function commitCollectionItemAtomic<T>(
 
     const nextRevision = (existing?.revision ?? params.baseCollection.revision ?? 0) + 1;
     const familyKey = existing?.familyKey ?? params.baseCollection.familyKey;
-    const complete = pendingKeys.length === 0 && !params.cancelled;
+    const wasCancelled = Boolean(existing?.cancelled || params.cancelled);
+    const complete = pendingKeys.length === 0 && !wasCancelled;
 
     const nextCollection: DesignCollection<unknown> = {
       ...(existing?.collection ?? params.baseCollection),
@@ -1342,7 +1444,7 @@ export async function commitCollectionItemAtomic<T>(
       collection: nextCollection,
       committedKeys: [...committedKeySet],
       pendingKeys,
-      cancelled: Boolean(params.cancelled),
+      cancelled: wasCancelled,
     };
 
     const commit: AtomicItemCommit = {
@@ -1366,9 +1468,12 @@ export async function commitCollectionItemAtomic<T>(
       await backend.commitItemAtomic(commit);
     } catch (err) {
       if (isQuotaExceededError(err)) {
-        throw err instanceof StorageQuotaError
-          ? err
-          : new StorageQuotaError('Storage quota exceeded during atomic item commit', encodedBytes.byteLength, err);
+        const quotaErr =
+          err instanceof StorageQuotaError
+            ? err
+            : new StorageQuotaError('Storage quota exceeded during atomic item commit', encodedBytes.byteLength, err);
+        store.markQuotaExceeded(quotaErr);
+        throw quotaErr;
       }
       throw err;
     }

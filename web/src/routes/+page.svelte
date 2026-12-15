@@ -1337,7 +1337,14 @@
     return { loadedFromHash: false, attemptedSharedHash: isSharedHash };
   }
 
+  function teardownSchedulerOnExit() {
+    scheduler.cancelActiveRun('Page unloaded');
+    void scheduler.destroy();
+  }
+
   onMount(async () => {
+    window.addEventListener('pagehide', teardownSchedulerOnExit);
+    window.addEventListener('beforeunload', teardownSchedulerOnExit);
     try {
       const saved = localStorage.getItem('denovo-theme');
       if (saved === 'light' || saved === 'dark') {
@@ -1469,6 +1476,10 @@
   });
 
   onDestroy(() => {
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('pagehide', teardownSchedulerOnExit);
+      window.removeEventListener('beforeunload', teardownSchedulerOnExit);
+    }
     unsubscribeRunState();
     clearPendingProgress();
     if (splitMoveRafId !== null && typeof cancelAnimationFrame === 'function') {
@@ -1477,9 +1488,7 @@
     if (shareToastTimer) clearTimeout(shareToastTimer);
     if (brandClearConfirmTimer) clearTimeout(brandClearConfirmTimer);
     if (cacheClearConfirmTimer) clearTimeout(cacheClearConfirmTimer);
-    if (!activeRunState.leaseHeld) {
-      void scheduler.releaseActiveGpu();
-    }
+    teardownSchedulerOnExit();
   });
 
   async function refreshCacheStats() {

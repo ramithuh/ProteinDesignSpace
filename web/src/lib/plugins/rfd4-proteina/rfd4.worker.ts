@@ -21,7 +21,14 @@ import {
 } from '$lib/engine/conditioning';
 import { makeSequenceKey } from '$lib/engine/collections';
 import { deriveStableItemSeed, planGeneratorDesigns } from '$lib/engine/work-plan';
-import { createWorkerHarness, fnv1a, type ModelRunner, type WorkerRunContext } from '$lib/kernel';
+import {
+  createDeviceLostGuard,
+  createWorkerHarness,
+  fnv1a,
+  requestResilientWebGpuDevice,
+  type ModelRunner,
+  type WorkerRunContext,
+} from '$lib/kernel';
 import {
   releaseRfd4GeneratorActivations,
   releaseRfd4UploadedShardBytes,
@@ -78,6 +85,7 @@ let rfd4PrepareMod: any = null;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 let rfd4SpecMod: any = null;
 let gpuDevice: GPUDevice | null = null;
+const deviceLostGuard = createDeviceLostGuard();
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 let shardedBundle: any = null;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -179,6 +187,23 @@ async function ensureLoaded(ctx: WorkerRunContext, needEncoder: boolean) {
           lastErr = err;
         }
       }
+
+      if (!dev && typeof navigator !== 'undefined' && navigator.gpu) {
+        try {
+          const resilient = await requestResilientWebGpuDevice({
+            useF16: true,
+            retries: 1,
+            optionalFeatures: [
+              'subgroups',
+              'chromium-experimental-subgroup-matrix',
+              'subgroup-size-control',
+            ],
+          });
+          dev = resilient.device;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
     }
 
     if (!dev) {
@@ -187,7 +212,7 @@ async function ensureLoaded(ctx: WorkerRunContext, needEncoder: boolean) {
     }
     const activeDev = dev;
     gpuDevice = activeDev;
-    void activeDev.lost.then(() => {
+    deviceLostGuard.watch(activeDev, () => {
       if (gpuDevice === activeDev) {
         gpuDevice = null;
         generator = null;
@@ -804,6 +829,9 @@ createWorkerHarness(withShardReleaseRecovery({
       let res: any;
       let gpuValErr: GPUError | null = null;
       try {
+        if (ctx.signal.aborted) {
+          throw new Error('Workflow run cancelled');
+        }
         // Cut each trunk step into ~15 ms submissions so macOS keeps drawing while it runs (see queue-pacing.ts).
         installRfd4QueuePacing(generator);
         // Progress comes from the paced queue (one report per trunk step, when the GPU finishes it). Passing `onStep`
@@ -818,6 +846,9 @@ createWorkerHarness(withShardReleaseRecovery({
         if (pushedScope && typeof scopeDevice?.popErrorScope === 'function') {
           gpuValErr = await scopeDevice.popErrorScope().catch(() => null);
         }
+      }
+      if (ctx.signal.aborted) {
+        throw new Error('Workflow run cancelled');
       }
       if (gpuValErr) {
         console.error('[rfd4] WebGPU validation error during generate():', gpuValErr.message);
@@ -1119,6 +1150,9 @@ createWorkerHarness(withShardReleaseRecovery({
     const candidates: SequenceCandidate[] = [];
     try {
       for (let d = 0; d < plan.items.length; d++) {
+        if (ctx.signal.aborted) {
+          throw new Error('Workflow run cancelled');
+        }
         const planned = plan.items[d];
         const itemSeed = deriveStableItemSeed(seed, 'generation', planned.key);
         const { struct, candidate } = await runOneDesign(d, numDesigns, itemSeed, planned.key);
@@ -1188,6 +1222,11 @@ createWorkerHarness(withShardReleaseRecovery({
 
   async dispose() {
     try {
+      releaseRfd4GeneratorActivations(generator);
+    } catch {
+      /* ignore */
+    }
+    try {
       generator?.destroy?.();
     } catch {
       /* ignore */
@@ -1195,7 +1234,7 @@ createWorkerHarness(withShardReleaseRecovery({
     generator = null;
     shardedBundle = null;
     shardBytesReleased = false;
-    gpuDevice?.destroy();
+    deviceLostGuard.destroy(gpuDevice);
     gpuDevice = null;
   },
 }));

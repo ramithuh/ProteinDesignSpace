@@ -784,6 +784,13 @@ export function createSelfhostServer(options = {}) {
     1_000,
     3_600_000,
   );
+  const cancelGraceMs = parseFiniteInt(
+    options.cancelGraceMs ?? process.env.DENOVO_CANCEL_GRACE_MS,
+    5_000,
+    50,
+    60_000,
+  );
+  let recycleRunnerFn = typeof options.recycleRunner === 'function' ? options.recycleRunner : null;
   const hostGpuHw = options.hostGpuHw !== undefined ? options.hostGpuHw : detectHostGpuHardware();
   const headShaOverride = options.headSha;
   const buildShaOverride = options.buildSha;
@@ -927,6 +934,13 @@ export function createSelfhostServer(options = {}) {
   }
 
   function recordAuthFailure(ipKey, now = Date.now()) {
+    if (authFailuresByIp.size > 1000) {
+      for (const [k, tsList] of authFailuresByIp.entries()) {
+        if (!tsList.some((ts) => now - ts < AUTH_RATE_LIMIT_WINDOW_MS)) {
+          authFailuresByIp.delete(k);
+        }
+      }
+    }
     const prev = authFailuresByIp.get(ipKey) || [];
     const recent = prev.filter((ts) => now - ts < AUTH_RATE_LIMIT_WINDOW_MS);
     recent.push(now);
@@ -1087,8 +1101,10 @@ export function createSelfhostServer(options = {}) {
   // ---- FIFO GPU Job Queue with M1 cancel capabilities, M2 res.close finalizer, H5 deadlines ----
   const jobQueue = [];
   let runningJob = null;
+  let recyclingRunnerPromise = null;
+  let runnerUnresponsive = false;
 
-  /** M2: Single idempotent finalizer ensuring SSE streams always close cleanly on every terminal path. */
+  /** M2: Single idempotent finalizer ensuring SSE streams and listeners always close cleanly on every terminal path. */
   function finalizeJob(item, event, payload) {
     if (item.finalized) return;
     item.finalized = true;
@@ -1100,6 +1116,14 @@ export function createSelfhostServer(options = {}) {
       clearTimeout(item.deadlineTimer);
       item.deadlineTimer = null;
     }
+    if (item.cleanupClose) {
+      try {
+        item.cleanupClose();
+      } catch {
+        /* ignore */
+      }
+      item.cleanupClose = null;
+    }
     if (!item.res.writableEnded && !item.res.destroyed) {
       if (event) sendSse(item.res, event, payload, false);
       try {
@@ -1108,6 +1132,90 @@ export function createSelfhostServer(options = {}) {
         /* ignore */
       }
     }
+  }
+
+  function waitBounded(promise, ms) {
+    let settled = false;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        resolve(false);
+      }, ms);
+      if (typeof timer.unref === 'function') timer.unref();
+      Promise.resolve(promise).then(
+        () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(true);
+        },
+        () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(true);
+        },
+      );
+    });
+  }
+
+  function beginCancelRunningJob(target, { timedOut = false } = {}) {
+    if (timedOut) target.timedOut = true;
+    target.cancelled = true;
+    target.triggerAbortSignal?.();
+    if (!target.cancelPromise) {
+      target.cancelPromise = (async () => {
+        try {
+          await runnerBridge?.cancel?.(target.jobId);
+        } catch {
+          /* ignore */
+        }
+      })();
+    }
+    return target.cancelPromise;
+  }
+
+  async function recycleHungRunner() {
+    if (recyclingRunnerPromise) {
+      return recyclingRunnerPromise;
+    }
+    const recycleFn =
+      typeof runnerBridge?.recycle === 'function'
+        ? () => runnerBridge.recycle()
+        : recycleRunnerFn;
+    if (!recycleFn) {
+      runnerUnresponsive = true;
+      observedHealth = {
+        ready: false,
+        gpu: null,
+        activeAdapter: null,
+        error: 'Host GPU runner did not respond to cancellation within grace window.',
+      };
+      return false;
+    }
+    recyclingRunnerPromise = (async () => {
+      try {
+        const nextHealth = await recycleFn();
+        if (nextHealth && typeof nextHealth === 'object') {
+          observedHealth = nextHealth;
+        }
+        runnerUnresponsive = false;
+        return true;
+      } catch (err) {
+        runnerUnresponsive = true;
+        observedHealth = {
+          ready: false,
+          gpu: null,
+          activeAdapter: null,
+          error: `Host GPU runner recycle failed: ${err instanceof Error ? err.message : String(err)}`,
+        };
+        return false;
+      } finally {
+        recyclingRunnerPromise = null;
+      }
+    })();
+    return recyclingRunnerPromise;
   }
 
   function notifyQueuePositions() {
@@ -1130,7 +1238,7 @@ export function createSelfhostServer(options = {}) {
   }
 
   async function refreshObservedHealth() {
-    if (!runnerBridge || runningJob) return;
+    if (!runnerBridge || runningJob || runnerUnresponsive) return;
     try {
       const h = await runnerBridge.getHealth();
       if (h) {
@@ -1154,7 +1262,7 @@ export function createSelfhostServer(options = {}) {
   }
 
   async function pumpQueue() {
-    if (runningJob || jobQueue.length === 0) return;
+    if (runningJob || recyclingRunnerPromise || jobQueue.length === 0) return;
     const next = jobQueue.shift();
     notifyQueuePositions();
 
@@ -1166,7 +1274,14 @@ export function createSelfhostServer(options = {}) {
 
     runningJob = next;
     next.heartbeat = setInterval(() => {
-      if (!next.res.writableEnded && !next.res.destroyed && !next.res.writableNeedDrain) {
+      if (next.finalized || next.res.writableEnded || next.res.destroyed) {
+        if (next.heartbeat) {
+          clearInterval(next.heartbeat);
+          next.heartbeat = null;
+        }
+        return;
+      }
+      if (!next.res.writableNeedDrain) {
         try {
           next.res.write(': ping\n\n');
         } catch {
@@ -1175,29 +1290,39 @@ export function createSelfhostServer(options = {}) {
       }
     }, 15_000);
 
+    let runPromise = null;
     try {
       const admission = evaluateAdmission(observedHealth);
       if (!runnerBridge || !admission.ok) {
         throw new Error(admission.error || 'Host GPU runner is unavailable.');
       }
 
-      const timeoutPromise = new Promise((_, reject) => {
-        next.deadlineTimer = setTimeout(() => {
-          next.timedOut = true;
-          next.cancelled = true;
-          void runnerBridge?.cancel?.(next.jobId).catch(() => {});
-          reject(new Error(`Host GPU job exceeded deadline (${Math.round(jobTimeoutMs / 1000)}s).`));
-        }, jobTimeoutMs);
-      });
-
-      const result = await Promise.race([
+      runPromise = Promise.resolve().then(() =>
         runnerBridge.runNode(next.jobId, {
           node: next.node,
           inputs: next.inputs,
           maxFoldResidues,
         }),
-        timeoutPromise,
-      ]);
+      );
+      // Prevent unhandled rejection if race exits early via timeout or abort
+      runPromise.catch(() => {});
+
+      const timeoutPromise = new Promise((_, reject) => {
+        next.deadlineTimer = setTimeout(() => {
+          void beginCancelRunningJob(next, { timedOut: true });
+          reject(new Error(`Host GPU job exceeded deadline (${Math.round(jobTimeoutMs / 1000)}s).`));
+        }, jobTimeoutMs);
+      });
+
+      const abortPromise = next.abortSignalPromise.then(() => {
+        throw new Error(
+          next.timedOut
+            ? `Host GPU job exceeded deadline (${Math.round(jobTimeoutMs / 1000)}s).`
+            : 'Workflow run cancelled',
+        );
+      });
+
+      const result = await Promise.race([runPromise, timeoutPromise, abortPromise]);
 
       if (next.timedOut) {
         finalizeJob(next, 'error', {
@@ -1226,8 +1351,26 @@ export function createSelfhostServer(options = {}) {
         clearTimeout(next.deadlineTimer);
         next.deadlineTimer = null;
       }
+      // On cancellation, client disconnect, or timeout, await bounded cancellation + runNode
+      // settlement (recycling an unresponsive runner if needed) BEFORE clearing runningJob
+      // and starting the next queued job.
+      if (next.cancelled || next.timedOut) {
+        const settlementBarrier = Promise.allSettled([
+          next.cancelPromise ?? Promise.resolve(),
+          runPromise ?? Promise.resolve(),
+        ]);
+        const settled = await waitBounded(settlementBarrier, cancelGraceMs);
+        if (!settled) {
+          const recycled = await recycleHungRunner();
+          if (!recycled) {
+            runnerUnresponsive = true;
+          }
+        }
+      }
       if (runningJob === next) runningJob = null;
-      await refreshObservedHealth();
+      if (!runnerUnresponsive) {
+        await refreshObservedHealth();
+      }
       void pumpQueue();
     }
   }
@@ -1241,6 +1384,7 @@ export function createSelfhostServer(options = {}) {
       }
       jobQueue.splice(qIdx, 1);
       item.cancelled = true;
+      item.triggerAbortSignal?.();
       finalizeJob(item, 'error', { message: 'Workflow run cancelled' });
       notifyQueuePositions();
       return { ok: true, status: 200, cancelled: true };
@@ -1250,12 +1394,8 @@ export function createSelfhostServer(options = {}) {
         return { ok: false, status: 403, error: 'Invalid cancellation token for job.' };
       }
       const target = runningJob;
-      target.cancelled = true;
-      try {
-        await runnerBridge?.cancel?.(jobId);
-      } catch {
-        /* ignore */
-      }
+      const cancelP = beginCancelRunningJob(target);
+      await waitBounded(cancelP, cancelGraceMs);
       finalizeJob(target, 'error', { message: 'Workflow run cancelled' });
       return { ok: true, status: 200, cancelled: true };
     }
@@ -1609,6 +1749,10 @@ export function createSelfhostServer(options = {}) {
             'X-Content-Type-Options': 'nosniff',
           });
 
+          let resolveAbortSignal;
+          const abortSignalPromise = new Promise((resolve) => {
+            resolveAbortSignal = resolve;
+          });
           const item = {
             jobId,
             cancelToken,
@@ -1621,20 +1765,31 @@ export function createSelfhostServer(options = {}) {
             inputs: body.inputs ?? {},
             res,
             cancelled: false,
+            timedOut: false,
             finalized: false,
             heartbeat: null,
             deadlineTimer: null,
+            cancelPromise: null,
+            abortSignalPromise,
+            triggerAbortSignal: () => {
+              resolveAbortSignal?.();
+            },
+            cleanupClose: null,
           };
 
           // Emit server-assigned jobId + cancelToken immediately so only this owner can cancel
           sendSse(res, 'started', { jobId, cancelToken }, false);
 
           // M2: Listen on res.close (not req.close) to detect SSE client disconnects accurately
-          res.on('close', () => {
+          const onClose = () => {
             if (!item.finalized && !res.writableEnded) {
               void cancelJobAuthorized(jobId, cancelToken);
             }
-          });
+          };
+          item.cleanupClose = () => {
+            res.removeListener('close', onClose);
+          };
+          res.on('close', onClose);
 
           jobQueue.push(item);
           if (runningJob) {
@@ -1664,6 +1819,20 @@ export function createSelfhostServer(options = {}) {
   server.headersTimeout = 15_000;
   server.keepAliveTimeout = 65_000;
 
+  server.on('close', () => {
+    while (jobQueue.length > 0) {
+      const queued = jobQueue.shift();
+      if (!queued) continue;
+      queued.cancelled = true;
+      queued.triggerAbortSignal?.();
+      finalizeJob(queued, 'error', { message: 'Server shutting down' });
+    }
+    if (runningJob) {
+      void beginCancelRunningJob(runningJob);
+      finalizeJob(runningJob, 'error', { message: 'Server shutting down' });
+    }
+  });
+
   return {
     server,
     config: {
@@ -1675,18 +1844,24 @@ export function createSelfhostServer(options = {}) {
       maxFoldResidues,
       maxQueueDepth,
       jobTimeoutMs,
+      cancelGraceMs,
       allowSoftwareGpu,
       realBuildDir,
     },
     setRunnerBridge(bridge, initialHealth) {
       runnerBridge = bridge;
+      runnerUnresponsive = false;
       if (initialHealth) observedHealth = initialHealth;
+    },
+    setRecycleRunner(fn) {
+      recycleRunnerFn = typeof fn === 'function' ? fn : null;
     },
     handleRunnerEmit,
     getState() {
       return {
         queueDepth: jobQueue.length,
         runningJobId: runningJob?.jobId ?? null,
+        recycling: Boolean(recyclingRunnerPromise),
         activeUploads,
         inflightUploadBytes,
       };
@@ -1877,13 +2052,30 @@ async function main() {
     console.log(`[denovo-selfhost] Allowed CORS origins: ${instance.config.allowedOrigins.join(', ')}`);
   }
 
-  const runner = await startPlaywrightRunner(localOrigin, {
+  let runner = await startPlaywrightRunner(localOrigin, {
     repoRoot: DEFAULT_REPO_ROOT,
     dataDir,
     disableSandbox,
     onEmit: instance.handleRunnerEmit,
   });
   instance.setRunnerBridge(runner.bridge, runner.initialHealth);
+  instance.setRecycleRunner(async () => {
+    console.warn('[denovo-selfhost] Recycling unresponsive host Chromium runner...');
+    try {
+      await runner?.context?.close();
+    } catch {
+      /* ignore */
+    }
+    runner?.cleanupLock?.();
+    runner = await startPlaywrightRunner(localOrigin, {
+      repoRoot: DEFAULT_REPO_ROOT,
+      dataDir,
+      disableSandbox,
+      onEmit: instance.handleRunnerEmit,
+    });
+    instance.setRunnerBridge(runner.bridge, runner.initialHealth);
+    return runner.initialHealth;
+  });
 
   if (runner.initialHealth?.gpu?.fallback && !instance.config.allowSoftwareGpu) {
     console.warn('[denovo-selfhost] WARNING: Host Chromium fell back to software WebGPU (SwiftShader).');

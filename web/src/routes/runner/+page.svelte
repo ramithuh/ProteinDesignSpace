@@ -43,6 +43,8 @@
     let initError: string | null = null;
     let ready = false;
     const activeAborts = new Map<string, AbortController>();
+    const activeRunPromises = new Map<string, Promise<unknown>>();
+    let runnerQueueTail: Promise<void> = Promise.resolve();
 
     const emit = (ev: Record<string, unknown>) => {
       try {
@@ -52,6 +54,15 @@
       }
     };
 
+    const handleUnload = () => {
+      for (const ctrl of activeAborts.values()) {
+        ctrl.abort();
+      }
+      void scheduler.destroy();
+    };
+    window.addEventListener('pagehide', handleUnload);
+    window.addEventListener('beforeunload', handleUnload);
+
     win.__denovoHostRunner = {
       getHealth: () => ({
         ready,
@@ -59,40 +70,57 @@
         activeAdapter: scheduler.getActiveGpuAdapter(),
         error: initError,
       }),
-      runNode: async (jobId: string, payload: { node: WorkflowNode; inputs: unknown; maxFoldResidues?: number }) => {
+      runNode: (jobId: string, payload: { node: WorkflowNode; inputs: unknown; maxFoldResidues?: number }) => {
         const ctrl = new AbortController();
         activeAborts.set(jobId, ctrl);
-        try {
-          const decodedInputs = decodeWireValue<Record<string, CanonicalArtifact>>(payload.inputs);
-          const res = await scheduler.runSingleGpuNode(
-            payload.node,
-            decodedInputs,
-            (ev: NodeProgressEvent) => {
-              emit({
-                type: 'progress',
-                jobId,
-                status: ev.status,
-                phase: ev.phase ?? 'running',
-                progress: ev.progress,
-                detail: ev.detail ?? ev.status,
-              });
-            },
-            ctrl.signal,
-            payload.maxFoldResidues,
-          );
-          return {
-            outputs: encodeWireValue(res.outputs),
-            elapsedMs: res.elapsedMs,
-          };
-        } finally {
-          activeAborts.delete(jobId);
-        }
+        const execPromise = runnerQueueTail.catch(() => {}).then(async () => {
+          try {
+            if (ctrl.signal.aborted) {
+              throw new Error('Workflow run cancelled');
+            }
+            const decodedInputs = decodeWireValue<Record<string, CanonicalArtifact>>(payload.inputs);
+            const res = await scheduler.runSingleGpuNode(
+              payload.node,
+              decodedInputs,
+              (ev: NodeProgressEvent) => {
+                emit({
+                  type: 'progress',
+                  jobId,
+                  status: ev.status,
+                  phase: ev.phase ?? 'running',
+                  progress: ev.progress,
+                  detail: ev.detail ?? ev.status,
+                });
+              },
+              ctrl.signal,
+              payload.maxFoldResidues,
+            );
+            return {
+              outputs: encodeWireValue(res.outputs),
+              elapsedMs: res.elapsedMs,
+            };
+          } finally {
+            activeAborts.delete(jobId);
+            activeRunPromises.delete(jobId);
+          }
+        });
+        activeRunPromises.set(jobId, execPromise);
+        runnerQueueTail = execPromise.then(
+          () => {},
+          () => {},
+        );
+        return execPromise;
       },
       cancel: async (jobId: string) => {
         const ctrl = activeAborts.get(jobId);
-        if (!ctrl) return;
-        ctrl.abort();
-        await scheduler.releaseActiveGpu();
+        if (ctrl) {
+          ctrl.abort();
+        }
+        const pending = activeRunPromises.get(jobId);
+        if (pending) {
+          await pending.catch(() => {});
+        }
+        await scheduler.releaseActiveGpu({ force: true });
       },
       releaseGpu: async () => {
         await scheduler.releaseActiveGpu();
@@ -125,6 +153,11 @@
     })();
 
     return () => {
+      window.removeEventListener('pagehide', handleUnload);
+      window.removeEventListener('beforeunload', handleUnload);
+      for (const ctrl of activeAborts.values()) {
+        ctrl.abort();
+      }
       void scheduler.destroy();
     };
   });

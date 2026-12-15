@@ -639,4 +639,170 @@ describe('Self-hosted WebGPU security hardening (Astra 6.2 audit gates)', () => 
     const seqB = runB.outputsByNode.topk1.sequences as SequenceSet;
     expect(seqB.candidates[0].score).toBe(2.0);
   });
+
+  it('M3 queue/cancel serialization: awaits bounded cancel settlement before pumping next job and recycles unresponsive runner', async () => {
+    const { createSelfhostServer } = await loadSelfhostModule();
+    const { root, buildDir } = makeTempBuildDir();
+    const TOKEN = 'dnv_m3_queue_secret_token_123456';
+
+    const events: string[] = [];
+    let releaseCancel!: () => void;
+    let releaseRunA!: () => void;
+    let hangForever = false;
+    let recycledCount = 0;
+
+    const inst = createSelfhostServer({
+      host: '127.0.0.1',
+      port: 0,
+      buildDir,
+      apiToken: TOKEN,
+      maxQueueDepth: 4,
+      cancelGraceMs: 80,
+      hostGpuHw: { name: 'NVIDIA GeForce RTX 5090', shortName: 'RTX 5090', vramMB: 32607 },
+    });
+
+    const healthyStatus = {
+      ready: true,
+      gpu: { vendor: 'nvidia', architecture: 'blackwell', description: 'nvidia (f16)', fallback: false },
+      activeAdapter: null,
+      error: null,
+    };
+
+    const bridge = {
+      getHealth: async () => healthyStatus,
+      runNode: async (jobId: string) => {
+        events.push(`start:${jobId}`);
+        if (events.filter((e) => e.startsWith('start:')).length === 1) {
+          await new Promise<void>((r) => {
+            releaseRunA = r;
+          });
+          events.push(`run-settled:${jobId}`);
+          throw new Error('Workflow run cancelled');
+        }
+        if (hangForever) {
+          await new Promise<void>(() => {});
+        }
+        events.push(`done:${jobId}`);
+        return { outputs: { ok: true, jobId }, elapsedMs: 5 };
+      },
+      cancel: async (jobId: string) => {
+        events.push(`cancel-begin:${jobId}`);
+        if (hangForever) {
+          await new Promise<void>(() => {});
+        }
+        await new Promise<void>((r) => {
+          releaseCancel = r;
+        });
+        events.push(`cancel-done:${jobId}`);
+        releaseRunA?.();
+      },
+      recycle: async () => {
+        recycledCount++;
+        events.push(`recycled:${recycledCount}`);
+        hangForever = false;
+        return healthyStatus;
+      },
+      releaseGpu: async () => {},
+    };
+    inst.setRunnerBridge(bridge, healthyStatus);
+
+    await new Promise<void>((r) => inst.server.listen(0, '127.0.0.1', r));
+    const addr = inst.server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+
+    const openSseJob = (label: string) =>
+      new Promise<{
+        req: http.ClientRequest;
+        res: http.IncomingMessage;
+        started: { jobId: string; cancelToken: string };
+        finished: Promise<string>;
+      }>((resolve, reject) => {
+        const req = http.request(
+          {
+            host: '127.0.0.1',
+            port,
+            method: 'POST',
+            path: '/api/run-node',
+            headers: {
+              Authorization: `Bearer ${TOKEN}`,
+              'Content-Type': 'application/json',
+              Accept: 'text/event-stream',
+            },
+          },
+          (res) => {
+            let buf = '';
+            let resolved = false;
+            let resolveFinished!: (s: string) => void;
+            const finished = new Promise<string>((r) => {
+              resolveFinished = r;
+            });
+            res.on('data', (chunk) => {
+              buf += chunk.toString('utf8');
+              if (!resolved && buf.includes('event: started') && buf.includes('\n\n')) {
+                const match = buf.match(/event: started\ndata: ([^\n]+)/);
+                if (match) {
+                  resolved = true;
+                  resolve({ req, res, started: JSON.parse(match[1]), finished });
+                }
+              }
+            });
+            res.on('end', () => resolveFinished(buf));
+            res.on('close', () => resolveFinished(buf));
+          },
+        );
+        req.on('error', reject);
+        req.write(JSON.stringify({ node: { id: label, adapterId: 'gnina', params: {} }, inputs: {} }));
+        req.end();
+      });
+
+    try {
+      // Case 1: Client disconnect triggers cancel; Job 2 MUST NOT start until Job 1's cancel + runNode settle!
+      const job1 = await openSseJob('j1');
+      await new Promise((r) => setTimeout(r, 20));
+      const job2 = await openSseJob('j2');
+      await new Promise((r) => setTimeout(r, 20));
+
+      // Disconnect Job 1 client
+      job1.req.destroy();
+      await new Promise((r) => setTimeout(r, 30));
+      // cancel-begin fired, cancel has NOT released yet -> Job 2 MUST still wait!
+      expect(events).toContain(`cancel-begin:${job1.started.jobId}`);
+      expect(events).not.toContain(`start:${job2.started.jobId}`);
+
+      // Now settle cancellation -> Job 2 runs and finishes cleanly
+      releaseCancel();
+      const job2Body = await job2.finished;
+      expect(job2Body).toContain('event: result');
+      const idxCancelDone = events.indexOf(`cancel-done:${job1.started.jobId}`);
+      const idxJob2Start = events.indexOf(`start:${job2.started.jobId}`);
+      expect(idxCancelDone).toBeGreaterThan(-1);
+      expect(idxJob2Start).toBeGreaterThan(idxCancelDone);
+
+      // Case 2: Hung runner on cancel -> recycles runner after cancelGraceMs before running next queued job
+      hangForever = true;
+      const hungJob = await openSseJob('j-hung');
+      await new Promise((r) => setTimeout(r, 20));
+      const nextAfterHung = await openSseJob('j-after-recycle');
+      await new Promise((r) => setTimeout(r, 20));
+
+      // Cancel hungJob via /api/cancel (returns boundedly without hanging) and wait for nextAfterHung
+      const cancelResp = await rawHttpRequest({
+        port,
+        method: 'POST',
+        path: '/api/cancel',
+        headers: { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          jobId: hungJob.started.jobId,
+          cancelToken: hungJob.started.cancelToken,
+        }),
+      });
+      expect(cancelResp.status).toBe(200);
+      const afterRecycleBody = await nextAfterHung.finished;
+      expect(recycledCount).toBe(1);
+      expect(afterRecycleBody).toContain('event: result');
+    } finally {
+      await new Promise<void>((r) => inst.server.close(() => r()));
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

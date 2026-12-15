@@ -1550,4 +1550,85 @@ describe('Wave-6A Legacy normalization & representative selection', () => {
     expect(fallback?.member.key).toBe('s-0');
     expect(fallback?.selection.scoreValue).toBeNull();
   });
+
+  it('M3 artifact-store: prunes memberKeyToDigest on clearHydratedCache/deleteBlob/clearCollectionCheckpoints and preserves cancelled flag on late atomic commits', async () => {
+    const backend = new MemoryArtifactBackend({ isDurable: false });
+    const store = new ArtifactBlobStore({ backend });
+
+    const fam = sha256Hex('m3-prune-fam');
+    const refA = await store.putBlob({ kind: 'test', idx: 'A' });
+    const refB = await store.putBlob({ kind: 'test', idx: 'B' });
+    store.registerMemberBlob('member-A', refA);
+    store.registerMemberBlob('member-B', refB);
+    expect(store.getMemberMappingCount()).toBe(2);
+
+    // deleteBlob prunes mappings pointing to that digest
+    await store.deleteBlob(refA);
+    expect(store.getMemberMappingCount()).toBe(1);
+
+    // clearHydratedCache also clears memberKeyToDigest
+    store.clearHydratedCache();
+    expect(store.getMemberMappingCount()).toBe(0);
+
+    // commitCollectionItemAtomic preserves existing?.cancelled when an in-flight commit settles without params.cancelled
+    const d0 = makeDesignKey(fam, 0);
+    const d1 = makeDesignKey(fam, 1);
+    const s0 = makeSyntheticStructure('s0', 20);
+    const s1 = makeSyntheticStructure('s1', 20);
+    const baseCollection: StructureCollection = {
+      kind: 'Collection',
+      schema: 'denovo.collection/v1',
+      id: 'col-base',
+      familyKey: fam,
+      revision: 0,
+      memberKind: 'StructureArtifact',
+      collectionKind: 'independent-candidates',
+      label: 'Batch',
+      sourceModelId: 'rfd4-proteina',
+      members: [],
+      outcomes: [],
+      requestedCount: 2,
+      complete: false,
+    };
+
+    await commitCollectionItemAtomic(store, {
+      runId: 'run-cancel-preserve',
+      nodeId: 'gen',
+      baseCollection,
+      member: {
+        key: d0,
+        ordinal: 0,
+        memberKind: 'StructureArtifact',
+        lineage: { designKey: d0, parentKeys: [] },
+        summary: { label: 's0', residueCount: 20 },
+      },
+      payload: s0,
+      plannedKeys: [d0, d1],
+      cancelled: true,
+    });
+
+    const lateCommit = await commitCollectionItemAtomic(store, {
+      runId: 'run-cancel-preserve',
+      nodeId: 'gen',
+      baseCollection,
+      member: {
+        key: d1,
+        ordinal: 1,
+        memberKind: 'StructureArtifact',
+        lineage: { designKey: d1, parentKeys: [] },
+        summary: { label: 's1', residueCount: 20 },
+      },
+      payload: s1,
+      plannedKeys: [d0, d1],
+      // omitted `cancelled` simulating an in-flight worker settling after cancellation
+    });
+    expect(lateCommit.checkpoint.cancelled).toBe(true);
+    expect(lateCommit.checkpoint.collection.complete).toBe(false);
+    expect(store.getMemberMappingCount()).toBe(2);
+
+    // clearCollectionCheckpoints prunes memberKeyToDigest entries for deleted runs
+    await clearCollectionCheckpoints(store, 'run-cancel-preserve');
+    expect(await loadCollectionCheckpoint(store, 'run-cancel-preserve')).toBeNull();
+    expect(store.getMemberMappingCount()).toBe(0);
+  });
 });

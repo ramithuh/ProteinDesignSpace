@@ -293,8 +293,8 @@ async function ensureDevice() {
   gpuDevice = dev;
   deviceLostGuard.watch(dev, () => {
     if (gpuDevice === dev) {
-      gpuDevice = null;
       releaseCurrentModel();
+      gpuDevice = null;
     }
   });
 }
@@ -379,48 +379,58 @@ async function ensureModelLoaded(ctx: WorkerRunContext, modelKey: string, maxTar
     }
 
     const fixture = lfCore.AlphaFoldFixture.fromStore(store);
-    const [
-      embedding,
-      templateTrack,
-      extraStack,
-      mainStack,
-      structure,
-      confidence,
-      geometry,
-      featureTables,
-      paeBreaks,
-    ] = await Promise.all([
-      fixture.embeddingWeights(),
-      isMultimer ? fixture.templateEmbeddingWeights() : fixture.templateWeights(),
-      fixture.extraStackWeights(),
-      fixture.mainStackWeights(),
-      fixture.structureWeights(),
-      fixture.confidenceWeights(),
-      fixture.geometryTables(),
-      fixture.queryOnlyFeatureTables(),
-      fixture.tensor('confidencePaeBreaks'),
-    ]);
-
-    loadedAf2 = {
-      store,
-      baseStore,
-      featureTables,
-      paeBreaks,
-      isMultimer,
-      weights: {
+    try {
+      const [
         embedding,
-        template: isMultimer ? undefined : templateTrack,
-        templateEmbedding: isMultimer ? templateTrack : undefined,
+        templateTrack,
         extraStack,
         mainStack,
         structure,
-        lddt: confidence.lddt,
-        pae: confidence.pae,
+        confidence,
         geometry,
-        distogram: undefined,
-      },
-    };
-    loadedModelKey = modelKey;
+        featureTables,
+        paeBreaks,
+      ] = await Promise.all([
+        fixture.embeddingWeights(),
+        isMultimer ? fixture.templateEmbeddingWeights() : fixture.templateWeights(),
+        fixture.extraStackWeights(),
+        fixture.mainStackWeights(),
+        fixture.structureWeights(),
+        fixture.confidenceWeights(),
+        fixture.geometryTables(),
+        fixture.queryOnlyFeatureTables(),
+        fixture.tensor('confidencePaeBreaks'),
+      ]);
+
+      loadedAf2 = {
+        store,
+        baseStore,
+        featureTables,
+        paeBreaks,
+        isMultimer,
+        weights: {
+          embedding,
+          template: isMultimer ? undefined : templateTrack,
+          templateEmbedding: isMultimer ? templateTrack : undefined,
+          extraStack,
+          mainStack,
+          structure,
+          lddt: confidence.lddt,
+          pae: confidence.pae,
+          geometry,
+          distogram: undefined,
+        },
+      };
+      loadedModelKey = modelKey;
+    } catch (err) {
+      try {
+        store?.releaseDecoded?.();
+        baseStore?.releaseDecoded?.();
+      } catch {
+        /* ignore */
+      }
+      throw err;
+    }
     return;
   }
 
@@ -448,9 +458,18 @@ async function ensureModelLoaded(ctx: WorkerRunContext, modelKey: string, maxTar
     store.prefetch?.();
 
     ctx.progress('weights', 0.96, `Preparing ${modelKey} weights...`);
-    const weights = await lfAf3.foldWeights(store);
-    loadedAf3 = { store, weights };
-    loadedModelKey = modelKey;
+    try {
+      const weights = await lfAf3.foldWeights(store);
+      loadedAf3 = { store, weights };
+      loadedModelKey = modelKey;
+    } catch (err) {
+      try {
+        store?.releaseDecoded?.();
+      } catch {
+        /* ignore */
+      }
+      throw err;
+    }
     return;
   }
 
@@ -826,6 +845,9 @@ createWorkerHarness({
       : baseConfig;
     const effectiveEsmfold2Steps = effectiveConfig.effectiveEsmfold2Steps;
     await ensureModelLoaded(ctx, modelKey, maxTargetTokens);
+    if (ctx.signal.aborted) {
+      throw new Error('Workflow run cancelled');
+    }
     const folds: FoldedCandidate[] = [];
     const sourceStructureId = seqSet.sourceStructureId ?? seqSet.parentStructureId;
     const msaCache = createMsaSearchCache();
@@ -847,6 +869,9 @@ createWorkerHarness({
         throw new Error('BioEmu2 MD propagation requires an all-atom starting structure.');
       }
       for (let i = 0; i < targets.length; i++) {
+        if (ctx.signal.aborted) {
+          throw new Error('Workflow run cancelled');
+        }
         const target = targets[i];
         const cand = target.cand;
         const parsedCand = parsedCandsByTarget[i];
@@ -996,6 +1021,9 @@ createWorkerHarness({
       esmfold2Abort = controller;
       try {
         for (const [i, target] of targets.entries()) {
+          if (ctx.signal.aborted) {
+            throw new Error('Workflow run cancelled');
+          }
           const { cand } = target;
           const start = performance.now();
           const result = await predictEsmfold2(
@@ -1026,6 +1054,9 @@ createWorkerHarness({
         ? new lfCore.AlphaFoldUnifiedGpu(gpuDevice)
         : new lfCore.AlphaFoldMonomerGpu(gpuDevice);
       for (let i = 0; i < targets.length; i++) {
+        if (ctx.signal.aborted) {
+          throw new Error('Workflow run cancelled');
+        }
         const target = targets[i];
         const cand = target.cand;
         const itemSeed = target.seed;
@@ -1052,10 +1083,14 @@ createWorkerHarness({
           msaA3mText,
           mmseqsApi,
           cache: msaCache,
+          signal: ctx.signal,
           onProgress: (ev) => {
             ctx.progress('msa', i / targets.length, `${cand.id}: ${ev.detail}`);
           },
         });
+        if (ctx.signal.aborted) {
+          throw new Error('Workflow run cancelled');
+        }
         const a3m = msa.a3m;
         const msaBudgets = computeAf2MsaBudgets(msa.msaDepth, chainSeqs.length, msa.distinctDepth);
         const foldStart = performance.now();
@@ -1264,6 +1299,9 @@ createWorkerHarness({
       }
 
       for (let i = 0; i < targets.length; i++) {
+        if (ctx.signal.aborted) {
+          throw new Error('Workflow run cancelled');
+        }
         const target = targets[i];
         const cand = target.cand;
         const itemSeed = target.seed;
@@ -1288,10 +1326,14 @@ createWorkerHarness({
           msaA3mText,
           mmseqsApi,
           cache: msaCache,
+          signal: ctx.signal,
           onProgress: (ev) => {
             ctx.progress('msa', i / targets.length, `${cand.id}: ${ev.detail}`);
           },
         });
+        if (ctx.signal.aborted) {
+          throw new Error('Workflow run cancelled');
+        }
 
         const allPolymerSeqs = [...proteinChainSeqs, ...dnaSeqs, ...rnaSeqs];
         const chainKinds: Array<'protein' | 'dna' | 'rna'> = [
