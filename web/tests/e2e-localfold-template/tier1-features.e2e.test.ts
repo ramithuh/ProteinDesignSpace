@@ -30,7 +30,7 @@ import {
 import { localfoldAf2Plugin } from '$lib/plugins/localfold-af2';
 import type { CanonicalArtifact } from '$lib/engine/types';
 import {
-  ALL_20_LOCALFOLD_MODELS,
+  ALL_21_LOCALFOLD_MODELS,
   ALTLOC_PDB,
   ARG_FLIPPED_PDB,
   HETERODIMER_CHAIN_A,
@@ -104,19 +104,19 @@ describe('Tier 1 — Feature Coverage (F1–F12)', () => {
       }
     });
 
-    it('classifies ESMFold2 models as template-free', async () => {
+    it('classifies ESMFold2 and BioEmu2 models as template-free', async () => {
       const tpl = await loadLocalFoldTemplateModule();
-      for (const m of ['ef2-fast-300m', 'ef2-fast-600m']) {
+      for (const m of ['ef2-fast-300m', 'ef2-fast-600m', 'bioemu2']) {
         expect(tpl.isLocalFoldTemplateCapable(m)).toBe(false);
         expect(tpl.localFoldTemplateFamily(m)).toBe('none');
       }
     });
 
-    it('partitions all 20 LOCALFOLD_MODEL_OPTIONS consistently (15 capable, 5 template-free)', async () => {
+    it('partitions all 21 LOCALFOLD_MODEL_OPTIONS consistently (15 capable, 6 template-free)', async () => {
       const tpl = await loadLocalFoldTemplateModule();
-      expect(LOCALFOLD_MODEL_OPTIONS.map((m) => m.id)).toEqual([...ALL_20_LOCALFOLD_MODELS]);
-      const capable = ALL_20_LOCALFOLD_MODELS.filter((m) => tpl.isLocalFoldTemplateCapable(m));
-      const free = ALL_20_LOCALFOLD_MODELS.filter((m) => !tpl.isLocalFoldTemplateCapable(m));
+      expect(LOCALFOLD_MODEL_OPTIONS.map((m) => m.id)).toEqual([...ALL_21_LOCALFOLD_MODELS]);
+      const capable = ALL_21_LOCALFOLD_MODELS.filter((m) => tpl.isLocalFoldTemplateCapable(m));
+      const free = ALL_21_LOCALFOLD_MODELS.filter((m) => !tpl.isLocalFoldTemplateCapable(m));
       expect(capable).toHaveLength(15);
       expect(free).toEqual([...TEMPLATE_FREE_MODELS]);
     });

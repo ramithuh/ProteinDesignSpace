@@ -8,6 +8,10 @@
  *  4. Canvas panning works even with Shift held, never drawing .svelte-flow__selection (Issue #104)
  *  5. `?flow=` URL hydration + Model Card Recommended Operating Envelope + 1-click Reset recovery
  *  6. Unsafe `?flow=` step count degrades gracefully with 0 uncaught errors
+ *  7. Live `/llms.txt`, ORT WASM/MJS parity, and post-`colabfold-js` vendored ESM imports
+ *  8. RFD4 + Artios + BioEmu2 `?flow=` hydration, propagation params, Model Card & Node Studio Input Preview
+ *  9. Planner Bar (`WorkflowPlannerBar.svelte`) starter compilation, apply, and non-empty edit mode
+ * 10. Mol* Viewer (`MolSuperposeViewer.svelte`) CPU `pdb-input` run, non-zero canvas & zero uncaught Mol* errors
  */
 
 import { spawn } from 'node:child_process';
@@ -224,7 +228,7 @@ async function runSuiteForBrowser(browserName, baseUrl) {
     await flowPage.close();
 
     // 5. Unsafe ?flow= URL degrades gracefully without crashing
-    console.log(`[e2e] (${browserName}) 5/5 unsafe ?flow= graceful handling...`);
+    console.log(`[e2e] (${browserName}) 5/9 unsafe ?flow= graceful handling...`);
     const badFlowPage = await context.newPage();
     badFlowPage.setDefaultTimeout(15000);
     badFlowPage.on('pageerror', (err) => pageErrors.push(String(err)));
@@ -236,10 +240,196 @@ async function runSuiteForBrowser(browserName, baseUrl) {
     await badFlowPage.waitForTimeout(300);
     await badFlowPage.close();
 
+    // 6. Live /llms.txt, ORT WASM/MJS assets & post-colabfold-js vendored ESM imports
+    console.log(`[e2e] (${browserName}) 6/9 /llms.txt, ORT parity & vendored ESM imports...`);
+    const llmsRes = await fetch(`${baseUrl}llms.txt`);
+    assert(llmsRes.status === 200, `[${browserName}] Expected /llms.txt 200, got ${llmsRes.status}`);
+    const llmsText = await llmsRes.text();
+    assert(llmsText.length > 500, `[${browserName}] /llms.txt too small (${llmsText.length} bytes)`);
+    for (const modelToken of ['artios-backbone', 'artios-potts', 'proton-pottsmpnn', 'bioemu2']) {
+      assert(llmsText.includes(modelToken), `[${browserName}] /llms.txt missing ${modelToken}`);
+    }
+    assert(
+      /https:\/\/denovo\.run\/\?flow=/.test(llmsText),
+      `[${browserName}] /llms.txt missing canonical ?flow= example URLs`,
+    );
+    for (const ortRel of [
+      'vendor/ort/ort-wasm-simd-threaded.jspi.mjs',
+      'vendor/ort/ort-wasm-simd-threaded.jspi.wasm',
+      'vendor/ort/ort-wasm-simd-threaded.mjs',
+      'vendor/ort/ort-wasm-simd-threaded.wasm',
+    ]) {
+      const ortRes = await fetch(`${baseUrl}${ortRel}`);
+      assert(ortRes.status === 200, `[${browserName}] Missing ORT runtime asset ${ortRel}: ${ortRes.status}`);
+    }
+    const vendorImportReport = await page.evaluate(async () => {
+      const entrypoints = [
+        '/vendor/localfold/webgpu/index.js',
+        '/vendor/localfold/fold/esmfold2/model.js',
+        '/vendor/localfold/webgpu/esmfold2/fold.js',
+        '/vendor/localfold/fold/rfd4p/index.js',
+      ];
+      const results = [];
+      for (const ep of entrypoints) {
+        try {
+          const mod = await import(ep);
+          results.push({ ep, ok: Boolean(mod && typeof mod === 'object'), keys: Object.keys(mod).length });
+        } catch (err) {
+          results.push({ ep, ok: false, error: String(err) });
+        }
+      }
+      return results;
+    });
+    for (const r of vendorImportReport) {
+      assert(r.ok && r.keys > 0, `[${browserName}] Vendored ESM import failed for ${r.ep}: ${JSON.stringify(r)}`);
+    }
+
+    // 7. RFD4 + ArtiosPotts + BioEmu2 propagation ?flow= hydration, params & Node Studio Input Preview
+    console.log(`[e2e] (${browserName}) 7/9 RFD4 + Artios + BioEmu2 propagation + Node Studio...`);
+    const bioFlowPage = await context.newPage();
+    bioFlowPage.setDefaultTimeout(15000);
+    bioFlowPage.on('pageerror', (err) => pageErrors.push(String(err)));
+    bioFlowPage.on('response', (res) => {
+      if (res.url().startsWith(baseUrl) && res.status() >= 400 && !res.url().includes('/api/')) {
+        failedAssets.push(`${res.status()} ${res.url()}`);
+      }
+    });
+    await bioFlowPage.goto(
+      `${baseUrl}?flow=src:p:mode=demo-bundle~rfd4:rfd4-proteina:nsteps=60~ap:artios-potts:numSequences=4~bio:bioemu2:bioemu2Mode=propagation,numSamples=2,propagationSteps=4;src.structure~bio.template`,
+      { waitUntil: 'domcontentloaded', timeout: 20000 },
+    );
+    await bioFlowPage.waitForFunction(
+      () => document.querySelectorAll('.svelte-flow__node').length === 4,
+      { timeout: 10000 },
+    );
+    if (await bioFlowPage.locator('.onb-backdrop .btn-skip').count()) {
+      await bioFlowPage.locator('.onb-backdrop .btn-skip').click();
+      await bioFlowPage.waitForSelector('.onb-backdrop', { state: 'detached', timeout: 5000 });
+    }
+    // Check RFD4 node params & Model Card
+    const rfd4Node = bioFlowPage.locator('.svelte-flow__node', { hasText: /RFD4/i }).first();
+    await rfd4Node.click();
+    await bioFlowPage.waitForTimeout(250);
+    await bioFlowPage.locator('button[role="tab"]:has-text("Params")').click();
+    await bioFlowPage.locator('.adv-details summary').first().click();
+    const rfd4Steps = await bioFlowPage.locator('input[aria-label="Diffusion steps"]').first().inputValue();
+    assert(rfd4Steps === '60', `[${browserName}] Expected RFD4 nsteps=60, got ${rfd4Steps}`);
+    await bioFlowPage.locator('.mc-pill').first().click();
+    await bioFlowPage.waitForSelector('.mc-modal', { timeout: 5000 });
+    await bioFlowPage.keyboard.press('Escape');
+    await bioFlowPage.waitForSelector('.mc-modal', { state: 'detached', timeout: 5000 });
+
+    // Check BioEmu2 propagation params & Node Studio Input Preview
+    const bioNode = bioFlowPage.locator('.svelte-flow__node', { hasText: /BioEmu2|LocalFold/i }).first();
+    await bioNode.click();
+    await bioFlowPage.waitForTimeout(250);
+    const bioModeVal = await bioFlowPage
+      .locator('label', { hasText: /^Mode\b/ })
+      .locator('select')
+      .first()
+      .inputValue();
+    const bioSamplesVal = await bioFlowPage.locator('input[aria-label="BioEmu2 trajectories"]').inputValue();
+    const bioPropStepsVal = await bioFlowPage.locator('input[aria-label="BioEmu2 trajectory steps"]').inputValue();
+    assert(bioModeVal === 'propagation', `[${browserName}] Expected bioemu2Mode=propagation, got ${bioModeVal}`);
+    assert(bioSamplesVal === '2', `[${browserName}] Expected numSamples=2, got ${bioSamplesVal}`);
+    assert(bioPropStepsVal === '4', `[${browserName}] Expected propagationSteps=4, got ${bioPropStepsVal}`);
+
+    await bioFlowPage.locator('.studio-launch-btn').click();
+    await bioFlowPage.waitForSelector('.studio-shell', { timeout: 5000 });
+    await bioFlowPage.waitForTimeout(250);
+    await bioFlowPage.keyboard.press('Escape');
+    await bioFlowPage.waitForSelector('.studio-shell', { state: 'detached', timeout: 5000 });
+    await bioFlowPage.close();
+
+    // 8. Planner Bar (WorkflowPlannerBar.svelte): starter apply & non-empty edit mode
+    console.log(`[e2e] (${browserName}) 8/9 Planner Bar starter apply & edit mode...`);
+    const plannerPage = await context.newPage();
+    plannerPage.setDefaultTimeout(15000);
+    plannerPage.on('pageerror', (err) => pageErrors.push(String(err)));
+    plannerPage.on('response', (res) => {
+      if (res.url().startsWith(baseUrl) && res.status() >= 400 && !res.url().includes('/api/')) {
+        failedAssets.push(`${res.status()} ${res.url()}`);
+      }
+    });
+    await plannerPage.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 20000 });
+    await plannerPage.waitForSelector('.svelte-flow__node', { timeout: 15000 });
+    if (await plannerPage.locator('.onb-backdrop .btn-skip').count()) {
+      await plannerPage.locator('.onb-backdrop .btn-skip').click();
+      await plannerPage.waitForSelector('.onb-backdrop', { state: 'detached', timeout: 5000 });
+    }
+    await plannerPage.locator('.dock-ai-btn').click();
+    await plannerPage.waitForSelector('.planner-bar-root .ex-pill', { timeout: 5000 });
+    const starterChips = plannerPage.locator('.planner-bar-root .ex-pill');
+    const chipCount = await starterChips.count();
+    assert(chipCount >= 2, `[${browserName}] Expected >=2 Planner Bar starter chips, got ${chipCount}`);
+    const artiosChip = plannerPage.locator('.planner-bar-root .ex-pill', { hasText: /Artios|BioEmu2/i });
+    if ((await artiosChip.count()) > 0) {
+      await artiosChip.first().click();
+    } else {
+      await starterChips.first().click();
+    }
+    await plannerPage.waitForSelector('.planner-bar-root .review-row', { timeout: 5000 });
+    const reviewSummary = await plannerPage.locator('.planner-bar-root .review-summary').textContent();
+    assert(Boolean(reviewSummary?.trim()), `[${browserName}] Expected non-empty Planner Bar review summary`);
+    await plannerPage.locator('.planner-bar-root .btn-apply').click();
+    await plannerPage.waitForSelector('.planner-bar-root', { state: 'detached', timeout: 5000 });
+    const postApplyNodes = await plannerPage.locator('.svelte-flow__node').count();
+    assert(postApplyNodes >= 2, `[${browserName}] Expected >=2 nodes after applying starter plan, got ${postApplyNodes}`);
+
+    // Re-open Planner Bar with non-empty canvas to exercise $state.snapshot + edit chips
+    await plannerPage.locator('.dock-ai-btn').click();
+    await plannerPage.waitForSelector('.planner-bar-root .bar-textarea', { timeout: 5000 });
+    await plannerPage.locator('.planner-bar-root .bar-textarea').fill('add BioEmu2 refold');
+    await plannerPage.keyboard.press('Escape');
+    await plannerPage.waitForSelector('.planner-bar-root', { state: 'detached', timeout: 5000 });
+    await plannerPage.close();
+
+    // 9. Mol* Viewer (MolSuperposeViewer.svelte): auto-loaded pdb-input demo & canvas mount
+    console.log(`[e2e] (${browserName}) 9/9 Mol* viewer pdb-input demo render & canvas check...`);
+    const molPage = await context.newPage();
+    molPage.setDefaultTimeout(15000);
+    molPage.on('pageerror', (err) => pageErrors.push(String(err)));
+    molPage.on('response', (res) => {
+      if (res.url().startsWith(baseUrl) && res.status() >= 400 && !res.url().includes('/api/')) {
+        failedAssets.push(`${res.status()} ${res.url()}`);
+      }
+    });
+    await molPage.goto(`${baseUrl}?flow=p:mode=demo-bundle~ap:numSequences=2`, {
+      waitUntil: 'domcontentloaded',
+      timeout: 20000,
+    });
+    await molPage.waitForFunction(
+      () => document.querySelectorAll('.svelte-flow__node').length === 2,
+      { timeout: 10000 },
+    );
+    if (await molPage.locator('.onb-backdrop .btn-skip').count()) {
+      await molPage.locator('.onb-backdrop .btn-skip').click();
+      await molPage.waitForSelector('.onb-backdrop', { state: 'detached', timeout: 5000 });
+    }
+    await molPage.locator('.svelte-flow__node', { hasText: /PDB Input/i }).first().click();
+    await molPage.waitForSelector('.geom-strip', { timeout: 10000 });
+    const geomText = await molPage.locator('.geom-strip').textContent();
+    assert(geomText?.includes('53 aa'), `[${browserName}] Expected 53 aa in .geom-strip, got: ${geomText}`);
+    await molPage.waitForSelector('canvas.mol-canvas', { timeout: 10000 });
+    await molPage.waitForTimeout(500);
+    const canvasBox = await molPage.locator('canvas.mol-canvas').boundingBox();
+    assert(
+      Boolean(canvasBox && canvasBox.width > 50 && canvasBox.height > 50),
+      `[${browserName}] Mol* canvas bounding box too small: ${JSON.stringify(canvasBox)}`,
+    );
+    const viewerErrCount = await molPage.locator('.mol-card .err-overlay').count();
+    assert(
+      viewerErrCount === 0,
+      `[${browserName}] Mol* viewer rendered error overlay: ${await molPage.locator('.mol-card .err-overlay').allTextContents()}`,
+    );
+    await molPage.close();
+
     assert(pageErrors.length === 0, `[${browserName}] Uncaught pageerrors: ${pageErrors.join(' | ')}`);
     assert(failedAssets.length === 0, `[${browserName}] Failed same-origin assets: ${failedAssets.join(' | ')}`);
 
-    console.log(`[e2e] PASS (${browserName}): boot, straight-edge click, Shift+drag pan, ?flow= + Model Card envelope + reset`);
+    console.log(
+      `[e2e] PASS (${browserName}): boot, straight-edge click, Shift+drag pan, ?flow= + Model Card envelope + reset, /llms.txt + ORT + vendored ESM, RFD4 + BioEmu2, Planner Bar, Mol* viewer`,
+    );
   } finally {
     await browser.close();
   }

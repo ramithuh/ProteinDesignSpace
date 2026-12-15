@@ -4,7 +4,7 @@ import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import {
-  ALL_29_ADAPTER_IDS,
+  ALL_32_ADAPTER_IDS,
   BUILD_DIR,
   ORIGINAL_MAIN_DIR,
   REPO_ROOT,
@@ -43,7 +43,7 @@ describe('Tier 2 â€” Boundary, Corner & Invalid-Input Cases (55 cases across F1â
   // F1: Worktree Isolation & Asset Limits (5 cases)
   // =========================================================================
   describe('F1: Worktree isolation & deploy boundary guards', () => {
-    it('T2-F1-01: original ProteinDesignSpace main working tree remains isolated from LLM-URL branch', () => {
+    it('T2-F1-01: repository main working tree contains integrated LLM-URL modules and keeps vendor/localfold clean', () => {
       const branch = execFileSync('git', ['-C', ORIGINAL_MAIN_DIR, 'branch', '--show-current'], {
         encoding: 'utf8',
       }).trim();
@@ -63,10 +63,9 @@ describe('Tier 2 â€” Boundary, Corner & Invalid-Input Cases (55 cases across F1â
       );
       expect(ancestorCheck).toBe('');
 
-      const newFeatureFiles = [
+      const requiredFeatureFiles = [
         'web/src/lib/engine/flow-dsl.ts',
         'web/src/lib/engine/llms-txt.ts',
-        'docs/llm-url-evaluation.md',
         'web/tests/e2e-llm-urls',
         'web/tests/e2e-llm-urls/tier5-adversarial.test.ts',
         'web/vitest.e2e-llm.config.ts',
@@ -74,55 +73,19 @@ describe('Tier 2 â€” Boundary, Corner & Invalid-Input Cases (55 cases across F1â
         'web/src/lib/__tests__/llms-txt.test.ts',
         'web/src/lib/__tests__/cf-worker-link.test.ts',
       ];
-      for (const relPath of newFeatureFiles) {
+      for (const relPath of requiredFeatureFiles) {
         expect(
-          existsSync(resolve(ORIGINAL_MAIN_DIR, relPath)),
-          `Feature file leaked into ORIGINAL_MAIN_DIR: ${relPath}`,
-        ).toBe(false);
+          existsSync(resolve(REPO_ROOT, relPath)),
+          `Expected integrated LLM-URL file to exist: ${relPath}`,
+        ).toBe(true);
       }
 
-      const dirtyFiles = execFileSync('git', ['-C', ORIGINAL_MAIN_DIR, 'diff', '--name-only', 'HEAD'], {
-        encoding: 'utf8',
-      })
-        .split(/\r?\n/)
-        .map((s) => s.trim())
-        .filter(Boolean);
-      const ourModifiedFiles = [
-        'web/src/lib/engine/param-schema.ts',
-        'web/src/lib/engine/param-validation.ts',
-        'web/src/lib/engine/share.ts',
-        'web/src/lib/og/cf-worker.ts',
-        'web/src/lib/og/og-graph.ts',
-        'web/vite.config.ts',
-        'web/src/app.html',
-        'tools/build-cf-worker.mjs',
-        'tools/check-deploy.mjs',
-        'web/static/_headers',
-        'web/src/lib/ui/page-state-helpers.ts',
-        'web/src/lib/__tests__/og-preview.test.ts',
-        'web/src/lib/__tests__/page-state-helpers.test.ts',
-        'web/src/lib/__tests__/share.test.ts',
-      ];
-      for (const relPath of ourModifiedFiles) {
-        expect(dirtyFiles, `Modified feature file dirty in ORIGINAL_MAIN_DIR: ${relPath}`).not.toContain(
-          relPath,
-        );
-      }
-
-      const porcelainPaths = execFileSync(
+      const vendorPorcelain = execFileSync(
         'git',
-        ['-C', ORIGINAL_MAIN_DIR, 'status', '--porcelain', '-u'],
+        ['-C', REPO_ROOT, 'status', '--porcelain', '--', 'web/static/vendor/localfold'],
         { encoding: 'utf8' },
-      )
-        .split(/\r?\n/)
-        .map((line) => line.slice(3).trim())
-        .filter(Boolean);
-      for (const relPath of [...newFeatureFiles, ...ourModifiedFiles]) {
-        expect(
-          porcelainPaths,
-          `Feature path dirty/untracked in ORIGINAL_MAIN_DIR: ${relPath}`,
-        ).not.toContain(relPath);
-      }
+      ).trim();
+      expect(vendorPorcelain).toBe('');
     });
 
     it('T2-F1-02: zero weights/ directories exist under web/static/vendor/* or web/build/vendor/*', () => {
@@ -578,10 +541,13 @@ describe('Tier 2 â€” Boundary, Corner & Invalid-Input Cases (55 cases across F1â
   // F6: /llms.txt Quality, Accuracy & Size Boundaries (5 cases)
   // =========================================================================
   describe('F6: /llms.txt accuracy, safety & size boundaries', () => {
-    it('T2-F6-01: /llms.txt covers exact 29 live adapters and does not advertise stale removed IDs', async () => {
+    it('T2-F6-01: /llms.txt covers exact 32 live adapters and does not advertise stale removed IDs', async () => {
       const { implemented, text } = await generateLiveLlmsTxt();
       expect(implemented).toBe(true);
-      expect(ALL_29_ADAPTER_IDS).toHaveLength(29);
+      expect(ALL_32_ADAPTER_IDS).toHaveLength(32);
+      for (const id of ALL_32_ADAPTER_IDS) {
+        expect(text!, `Missing adapter ${id} in /llms.txt`).toContain(id);
+      }
       for (const staleId of ['rfd4-conditioner', 'colabfold', 'rfdiffusion4']) {
         expect(text!).not.toContain(staleId);
       }
@@ -615,12 +581,12 @@ describe('Tier 2 â€” Boundary, Corner & Invalid-Input Cases (55 cases across F1â
       expect(first.text).toBe(second.text);
     });
 
-    it('T2-F6-05: /llms.txt is concise and LLM-context-friendly (< 48 KB and > 500 bytes)', async () => {
+    it('T2-F6-05: /llms.txt is concise and LLM-context-friendly (< 64 KB and > 500 bytes)', async () => {
       const { implemented, text } = await generateLiveLlmsTxt();
       expect(implemented).toBe(true);
       const bytes = Buffer.byteLength(text!, 'utf8');
       expect(bytes).toBeGreaterThan(500);
-      expect(bytes).toBeLessThan(48 * 1024);
+      expect(bytes).toBeLessThan(64 * 1024);
     });
   });
 

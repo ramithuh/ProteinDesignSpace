@@ -471,29 +471,31 @@ export interface WorkerCapturedCall {
 const SYNTHETIC_ZN_CCD_CIF = `data_ZN
 _chem_comp.id ZN
 _chem_comp.name "ZINC ION"
+_chem_comp.type non-polymer
 _chem_comp_atom.comp_id ZN
 _chem_comp_atom.atom_id ZN
 _chem_comp_atom.type_symbol ZN
 _chem_comp_atom.charge 2
 _chem_comp_atom.pdbx_leaving_atom_flag N
-_chem_comp_atom.model_Cartn_x 0.0
-_chem_comp_atom.model_Cartn_y 0.0
-_chem_comp_atom.model_Cartn_z 0.0
+_chem_comp_atom.pdbx_model_Cartn_x_ideal 0.0
+_chem_comp_atom.pdbx_model_Cartn_y_ideal 0.0
+_chem_comp_atom.pdbx_model_Cartn_z_ideal 0.0
 #
 `;
 
 const SYNTHETIC_ATP_CCD_CIF = `data_ATP
 _chem_comp.id ATP
 _chem_comp.name "ADENOSINE-5'-TRIPHOSPHATE"
+_chem_comp.type non-polymer
 loop_
 _chem_comp_atom.comp_id
 _chem_comp_atom.atom_id
 _chem_comp_atom.type_symbol
 _chem_comp_atom.charge
 _chem_comp_atom.pdbx_leaving_atom_flag
-_chem_comp_atom.model_Cartn_x
-_chem_comp_atom.model_Cartn_y
-_chem_comp_atom.model_Cartn_z
+_chem_comp_atom.pdbx_model_Cartn_x_ideal
+_chem_comp_atom.pdbx_model_Cartn_y_ideal
+_chem_comp_atom.pdbx_model_Cartn_z_ideal
 ATP PG P 0 N 0.0 0.0 0.0
 ATP O1G O 0 N 1.5 0.0 0.0
 ATP O2G O -1 N 0.0 1.5 0.0
@@ -567,7 +569,9 @@ export function ensureWorkerVendorOrigin(): string {
 
   writeStub(
     'shared/bundles/manifests/index.js',
-    `export const MODEL_BUNDLES = {
+    `export const AF3_FAMILIES = ['af3', 'openbind0', 'opendde', 'boltz2', 'protenix2', 'rosettafold3', 'mol1', 'intellifold2'];
+    export const NATIVE_AF3_FAMILIES = ['chai1', 'opendde_v2'];
+    export const MODEL_BUNDLES = {
       'monomer-2': { delta: { base: 'monomer' } },
       'monomer-3': { delta: { base: 'monomer' } },
       'monomer-4': { delta: { base: 'monomer' } },
@@ -789,14 +793,13 @@ export function ensureWorkerVendorOrigin(): string {
     }\n`,
   );
 
-  writeStub(
-    'web/esmfold2-model.js',
-    `export async function loadEsmfold2Weights() {
+  const esmfold2ModelStub = `export async function loadEsmfold2Weights() {
       return { shape: { loops: 2, pairChannels: 256 }, language: { megabytes: 130 }, weights: {}, confidenceWeights: {} };
     }
     export function languageModelRunner() { return () => {}; }
-    export function esmfold2StepsFor(steps) { return steps; }\n`,
-  );
+    export function esmfold2StepsFor(steps) { return steps; }\n`;
+  writeStub('web/esmfold2-model.js', esmfold2ModelStub);
+  writeStub('fold/esmfold2/model.js', esmfold2ModelStub);
 
   writeStub(
     'webgpu/esmfold2/fold.js',
@@ -851,7 +854,7 @@ export async function runLocalFoldWorkerInNode(opts: {
   await prev;
 
   const originDir = ensureWorkerVendorOrigin();
-  const originUrl = `/@fs${originDir}`;
+  const originUrl = pathToFileURL(originDir).href.replace(/\/+$/, '');
   const captures: WorkerCapturedCall[] = [];
   const fetchUrls: string[] = [];
   const progressEvents: Array<{ phase?: string; progress?: number; detail?: string }> = [];

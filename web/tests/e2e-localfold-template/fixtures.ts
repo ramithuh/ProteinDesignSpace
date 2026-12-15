@@ -32,7 +32,7 @@ export const AA1_TO_AA3: Record<string, string> = {
   Y: 'TYR',
 };
 
-export const ALL_20_LOCALFOLD_MODELS = [
+export const ALL_21_LOCALFOLD_MODELS = [
   'monomer',
   'monomer-2',
   'monomer-3',
@@ -53,6 +53,7 @@ export const ALL_20_LOCALFOLD_MODELS = [
   'af3',
   'ef2-fast-300m',
   'ef2-fast-600m',
+  'bioemu2',
 ] as const;
 
 export const TEMPLATE_CAPABLE_AF2_MONO_MODELS = ['monomer', 'monomer-2'] as const;
@@ -79,6 +80,7 @@ export const TEMPLATE_FREE_MODELS = [
   'monomer-5',
   'ef2-fast-300m',
   'ef2-fast-600m',
+  'bioemu2',
 ] as const;
 
 export const STANDARD_MONOMER_SEQUENCE = 'MKWVTFISLLFLFSSAYSRG';

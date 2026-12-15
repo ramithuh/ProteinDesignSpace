@@ -280,4 +280,36 @@ describe('Tier 3 — Pairwise Cross-Feature Combinations (14 cases)', () => {
       decodedShort!.nodes.map((n) => n.adapterId),
     );
   });
+
+  it('T3-15 (F3 x F8 x F9): new 32-plugin models (artios-backbone, artios-potts, proton-pottsmpnn, bioemu2) pass ?flow=, /api/link, and /api/og', async () => {
+    const env = createMockCfEnv();
+    const flows = [
+      'ab:length=80,steps=40~ap:numSequences=4~bioemu2:numSamples=2',
+      'p:mode=pdb-id,pdbId=1UBQ~pm:protonationCentres=A42=HIS-P~f:model=bioemu2',
+    ];
+    for (const flow of flows) {
+      const linkRes = await cfWorker.fetch(
+        new Request(`https://denovo.run/api/link?flow=${encodeURIComponent(flow)}`),
+        env,
+      );
+      expect(linkRes.status, `GET /api/link failed for ${flow}`).toBe(200);
+      const linkBody = (await linkRes.json()) as {
+        ok: boolean;
+        url: string;
+        shortUrl: string;
+        errors: unknown[];
+      };
+      expect(linkBody.ok).toBe(true);
+      expect(linkBody.errors).toEqual([]);
+      assertMarkdownAutolinkerSafe(linkBody.url);
+      assertMarkdownAutolinkerSafe(linkBody.shortUrl);
+
+      const ogRes = await cfWorker.fetch(
+        new Request(`https://denovo.run/api/og?flow=${encodeURIComponent(flow)}`),
+        env,
+      );
+      expect(ogRes.status).toBe(200);
+      assertValidOgPngBytes(new Uint8Array(await ogRes.arrayBuffer()), 1200, 630);
+    }
+  });
 });

@@ -26,7 +26,7 @@ export const TOOLS_DIR = resolve(REPO_ROOT, 'tools');
 
 export const PNG_SIGNATURE = [137, 80, 78, 71, 13, 10, 26, 10] as const;
 
-export const ALL_29_ADAPTER_IDS = [
+export const ALL_32_ADAPTER_IDS = [
   'pdb-input',
   'sequence-input',
   'rfd4-proteina',
@@ -35,6 +35,7 @@ export const ALL_29_ADAPTER_IDS = [
   'rfdiffusion',
   'rfd3',
   'boltzgen',
+  'artios-backbone',
   'evodiff',
   'la-proteina',
   'proteina',
@@ -45,6 +46,8 @@ export const ALL_29_ADAPTER_IDS = [
   'web-protein-mpnn',
   'ligandmpnn',
   'lasermpnn',
+  'artios-potts',
+  'proton-pottsmpnn',
   'antifold-esmif1',
   'localfold-af2',
   'thermompnn',
@@ -58,7 +61,7 @@ export const ALL_29_ADAPTER_IDS = [
   'cg2all',
 ] as const;
 
-export const ALL_29_SHORT_CODES: Record<string, string> = {
+export const ALL_32_SHORT_CODES: Record<string, string> = {
   'pdb-input': 'p',
   'sequence-input': 'q',
   'rfd4-proteina': 'r',
@@ -67,6 +70,7 @@ export const ALL_29_SHORT_CODES: Record<string, string> = {
   rfdiffusion: 'd',
   rfd3: 'r3',
   boltzgen: 'b',
+  'artios-backbone': 'ab',
   evodiff: 'e',
   'la-proteina': 'lp',
   proteina: 'pr',
@@ -77,6 +81,8 @@ export const ALL_29_SHORT_CODES: Record<string, string> = {
   'web-protein-mpnn': 'm',
   ligandmpnn: 'lm',
   lasermpnn: 'la',
+  'artios-potts': 'ap',
+  'proton-pottsmpnn': 'pm',
   'antifold-esmif1': 'af',
   'localfold-af2': 'f',
   thermompnn: 'tm',
@@ -463,7 +469,7 @@ export function findEvaluationDocPath(): string | null {
 
 /**
  * Helper to construct a minimal valid `WorkflowGraph` for a single adapter (plus required upstream if needed)
- * so all 29 adapters can be exercised in round-trip tests.
+ * so all 32 adapters can be exercised in round-trip tests.
  */
 export function buildMinimalRunnableGraphForAdapter(adapterId: string): WorkflowGraph {
   const manifest = registryNs.ADAPTER_REGISTRY[adapterId];
