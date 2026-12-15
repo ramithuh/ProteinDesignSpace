@@ -24,6 +24,7 @@ import {
 import { fnv1a, canonicalJsonStringify } from '$lib/kernel/hash-utils';
 import type { PluginRegistry } from '$lib/kernel/plugin-registry';
 import type { CpuExecutionContext, ModelPlugin, UpstreamGraphQuery } from '$lib/kernel/plugin-types';
+import type { HostKernelDescriptor } from '$lib/kernel/worker-harness';
 import { getActivePluginRegistry, setActivePluginRegistry } from '$lib/kernel/active-registry';
 import { hydrateLegacyArtifactToEnvelope, type ArtifactEnvelope } from '$lib/kernel/artifacts';
 import {
@@ -687,6 +688,7 @@ export class ExecutionScheduler {
     onProgress: (ev: NodeProgressEvent) => void,
     signal?: AbortSignal,
     maxFoldResidues?: number,
+    hostKernel?: HostKernelDescriptor,
   ): Promise<{ outputs: Record<string, CanonicalArtifact>; elapsedMs: number }> {
     if (this.running || this.activeRun.leaseHeld) {
       throw new RunLeaseError(
@@ -767,6 +769,7 @@ export class ExecutionScheduler {
         onProgress,
         internalAbort.signal,
         maxFoldResidues,
+        hostKernel,
       );
       if (internalAbort.signal.aborted) {
         terminalStatus = 'cancelled';
@@ -1418,6 +1421,7 @@ export class ExecutionScheduler {
     onProgress: (ev: NodeProgressEvent) => void,
     signal?: AbortSignal,
     explicitMaxFoldResidues?: number,
+    hostKernel?: HostKernelDescriptor,
   ): Promise<{ outputs: Record<string, CanonicalArtifact>; elapsedMs: number }> {
     if (signal?.aborted) {
       throw new Error('Workflow run cancelled');
@@ -1607,6 +1611,7 @@ export class ExecutionScheduler {
             ...(typeof resolvedLimit === 'number' && Number.isFinite(resolvedLimit)
               ? { maxFoldResidues: Math.round(resolvedLimit) }
               : {}),
+            ...(hostKernel ? { hostKernel } : {}),
           });
         } catch (err) {
           abort(err instanceof Error ? err : new Error(String(err)));

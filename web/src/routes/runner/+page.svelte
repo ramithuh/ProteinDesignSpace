@@ -8,6 +8,7 @@
   import { decodeWireValue, encodeWireValue } from '$lib/engine/remote-codec';
   import { formatWebGpuAdapterSummary, requestResilientWebGpuAdapter } from '$lib/engine/webgpu-device';
   import type { CanonicalArtifact, NodeProgressEvent, WorkflowNode } from '$lib/engine/types';
+  import type { HostKernelDescriptor } from '$lib/kernel/worker-harness';
 
   interface HostRunnerApi {
     getHealth: () => {
@@ -18,7 +19,12 @@
     };
     runNode: (
       jobId: string,
-      payload: { node: WorkflowNode; inputs: unknown; maxFoldResidues?: number },
+      payload: {
+        node: WorkflowNode;
+        inputs: unknown;
+        maxFoldResidues?: number;
+        hostKernel?: HostKernelDescriptor;
+      },
     ) => Promise<{ outputs: unknown; elapsedMs: number }>;
     cancel: (jobId: string) => Promise<void>;
     releaseGpu: () => Promise<void>;
@@ -70,7 +76,15 @@
         activeAdapter: scheduler.getActiveGpuAdapter(),
         error: initError,
       }),
-      runNode: (jobId: string, payload: { node: WorkflowNode; inputs: unknown; maxFoldResidues?: number }) => {
+      runNode: (
+        jobId: string,
+        payload: {
+          node: WorkflowNode;
+          inputs: unknown;
+          maxFoldResidues?: number;
+          hostKernel?: HostKernelDescriptor;
+        },
+      ) => {
         const ctrl = new AbortController();
         activeAborts.set(jobId, ctrl);
         const execPromise = runnerQueueTail.catch(() => {}).then(async () => {
@@ -94,6 +108,7 @@
               },
               ctrl.signal,
               payload.maxFoldResidues,
+              payload.hostKernel,
             );
             return {
               outputs: encodeWireValue(res.outputs),

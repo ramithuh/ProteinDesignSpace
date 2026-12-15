@@ -805,4 +805,170 @@ describe('Self-hosted WebGPU security hardening (Astra 6.2 audit gates)', () => 
       fs.rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it('locks down /api/internal/cuda-fold (secret, no-XFF, no-CORS, abort propagation) and injects hostKernel only when enabled', async () => {
+    const { createSelfhostServer } = await loadSelfhostModule();
+    const { root, buildDir } = makeTempBuildDir();
+    const TOKEN = 'dnv_cuda_sec_token_123456';
+
+    let capturedHostKernel: { endpoint: string; secret: string; models: string[] } | undefined;
+    let foldAborted = false;
+    let releaseFold!: () => void;
+    let killAllCalls = 0;
+
+    const mockCudaExecutor = {
+      enabled: true,
+      models: ['monomer', 'ef2-fast-600m'],
+      weightsDir: '/tmp/mock-weights',
+      killAll: () => {
+        killAllCalls += 1;
+      },
+      runFold: async (body: { modelKey?: string }, { signal }: { signal?: AbortSignal }) => {
+        if (body.modelKey === 'ef2-fast-600m') {
+          await new Promise<void>((resolve, reject) => {
+            const onAbort = () => {
+              foldAborted = true;
+              reject(new Error('Workflow run cancelled'));
+            };
+            signal?.addEventListener('abort', onAbort, { once: true });
+            releaseFold = () => {
+              signal?.removeEventListener('abort', onAbort);
+              resolve();
+            };
+          });
+        }
+        return { ok: true, pdbText: 'END\n', plddt: [90], ptm: 0.8, iptm: null, elapsedMs: 5 };
+      },
+    };
+
+    const inst = createSelfhostServer({
+      host: '127.0.0.1',
+      port: 0,
+      buildDir,
+      apiToken: TOKEN,
+      allowedOrigins: 'https://denovo.run',
+      cudaExecutor: mockCudaExecutor,
+    });
+
+    inst.setRunnerBridge(
+      {
+        getHealth: async () => ({
+          ready: true,
+          gpu: { vendor: 'nvidia', architecture: 'blackwell', description: 'nvidia', fallback: false },
+          activeAdapter: null,
+          error: null,
+        }),
+        runNode: async (_jobId: string, payload: { hostKernel?: { endpoint: string; secret: string; models: string[] } }) => {
+          capturedHostKernel = payload.hostKernel;
+          return { outputs: { ok: true }, elapsedMs: 1 };
+        },
+        cancel: async () => {},
+        releaseGpu: async () => {},
+      },
+      {
+        ready: true,
+        gpu: { vendor: 'nvidia', architecture: 'blackwell', description: 'nvidia', fallback: false },
+        activeAdapter: null,
+        error: null,
+      },
+    );
+
+    await new Promise<void>((r) => inst.server.listen(0, '127.0.0.1', r));
+    const addr = inst.server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+
+    try {
+      // 1. Trigger a run-node call so the server injects hostKernel (with its per-boot secret) into runnerBridge
+      const runResp = await rawHttpRequest({
+        port,
+        method: 'POST',
+        path: '/api/run-node',
+        headers: { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          node: { id: 'n1', adapterId: 'localfold-af2', params: { model: 'monomer' } },
+          inputs: {},
+        }),
+      });
+      expect(runResp.status).toBe(200);
+      expect(capturedHostKernel?.endpoint).toBe('/api/internal/cuda-fold');
+      expect(capturedHostKernel?.models).toEqual(['monomer', 'ef2-fast-600m']);
+      expect(typeof capturedHostKernel?.secret).toBe('string');
+      expect((capturedHostKernel?.secret ?? '').length).toBeGreaterThanOrEqual(32);
+
+      // 2. Missing or wrong secret -> 403, no CORS headers even with allowed Origin
+      const noSecret = await rawHttpRequest({
+        port,
+        method: 'POST',
+        path: '/api/internal/cuda-fold',
+        headers: {
+          Origin: 'https://denovo.run',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ modelKey: 'monomer' }),
+      });
+      expect(noSecret.status).toBe(403);
+      expect(noSecret.headers['access-control-allow-origin']).toBeUndefined();
+
+      // 3. X-Forwarded-For spoofing -> 403 even with valid internal secret
+      const withXff = await rawHttpRequest({
+        port,
+        method: 'POST',
+        path: '/api/internal/cuda-fold',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Denovo-Internal-Secret': capturedHostKernel!.secret,
+          'X-Forwarded-For': '203.0.113.5',
+        },
+        body: JSON.stringify({ modelKey: 'monomer' }),
+      });
+      expect(withXff.status).toBe(403);
+
+      // 4. Non-POST method -> 405
+      const getRes = await rawHttpRequest({
+        port,
+        method: 'GET',
+        path: '/api/internal/cuda-fold',
+        headers: { 'X-Denovo-Internal-Secret': capturedHostKernel!.secret },
+      });
+      expect(getRes.status).toBe(405);
+
+      // 5. Valid loopback POST with per-boot secret -> 200
+      const okRes = await rawHttpRequest({
+        port,
+        method: 'POST',
+        path: '/api/internal/cuda-fold',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Denovo-Internal-Secret': capturedHostKernel!.secret,
+        },
+        body: JSON.stringify({ modelKey: 'monomer' }),
+      });
+      expect(okRes.status).toBe(200);
+      expect(JSON.parse(okRes.body).ok).toBe(true);
+
+      // 6. Client disconnect mid-fold aborts cudaExecutor signal
+      const req = http.request({
+        host: '127.0.0.1',
+        port,
+        method: 'POST',
+        path: '/api/internal/cuda-fold',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Denovo-Internal-Secret': capturedHostKernel!.secret,
+        },
+      });
+      req.on('error', () => {});
+      req.write(JSON.stringify({ modelKey: 'ef2-fast-600m' }));
+      req.end();
+      await new Promise((r) => setTimeout(r, 30));
+      req.destroy();
+      await new Promise((r) => setTimeout(r, 40));
+      expect(foldAborted).toBe(true);
+      void releaseFold;
+    } finally {
+      await new Promise<void>((r) => inst.server.close(() => r()));
+      expect(killAllCalls).toBeGreaterThanOrEqual(1);
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

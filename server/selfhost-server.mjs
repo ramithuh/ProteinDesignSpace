@@ -21,6 +21,7 @@ import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
+import { createCudaExecutor } from './cuda-exec.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -792,6 +793,20 @@ export function createSelfhostServer(options = {}) {
   );
   let recycleRunnerFn = typeof options.recycleRunner === 'function' ? options.recycleRunner : null;
   const hostGpuHw = options.hostGpuHw !== undefined ? options.hostGpuHw : detectHostGpuHardware();
+  const internalKernelSecret = crypto.randomBytes(32).toString('hex');
+  const cudaPidFilePath = options.dataDir
+    ? path.join(path.resolve(options.dataDir), '.denovo-cuda-children.pid')
+    : null;
+  const cudaExecutor =
+    options.cudaExecutor ??
+    createCudaExecutor({
+      ...(options.cudaBinDir !== undefined ? { binDir: options.cudaBinDir } : {}),
+      ...(options.cudaWeightsDir !== undefined ? { weightsDir: options.cudaWeightsDir } : {}),
+      ...(options.cudaModels !== undefined ? { models: options.cudaModels } : {}),
+      ...(options.cudaNoFp8 !== undefined ? { noFp8: options.cudaNoFp8 } : {}),
+      maxFoldResidues,
+      pidFilePath: cudaPidFilePath,
+    });
   const headShaOverride = options.headSha;
   const buildShaOverride = options.buildSha;
 
@@ -1163,6 +1178,7 @@ export function createSelfhostServer(options = {}) {
   function beginCancelRunningJob(target, { timedOut = false } = {}) {
     if (timedOut) target.timedOut = true;
     target.cancelled = true;
+    cudaExecutor.killAll();
     target.triggerAbortSignal?.();
     if (!target.cancelPromise) {
       target.cancelPromise = (async () => {
@@ -1297,11 +1313,20 @@ export function createSelfhostServer(options = {}) {
         throw new Error(admission.error || 'Host GPU runner is unavailable.');
       }
 
+      const hostKernel =
+        cudaExecutor.enabled && Array.isArray(cudaExecutor.models) && cudaExecutor.models.length > 0
+          ? {
+              endpoint: '/api/internal/cuda-fold',
+              secret: internalKernelSecret,
+              models: [...cudaExecutor.models],
+            }
+          : undefined;
       runPromise = Promise.resolve().then(() =>
         runnerBridge.runNode(next.jobId, {
           node: next.node,
           inputs: next.inputs,
           maxFoldResidues,
+          ...(hostKernel ? { hostKernel } : {}),
         }),
       );
       // Prevent unhandled rejection if race exits early via timeout or abort
@@ -1548,6 +1573,70 @@ export function createSelfhostServer(options = {}) {
         url = new URL(req.url || '/', 'http://selfhost.internal');
       } catch {
         sendJson(res, 400, { ok: false, error: 'Malformed request URL.' });
+        return;
+      }
+
+      if (url.pathname === '/api/internal/cuda-fold') {
+        // Strict internal loopback-only kernel endpoint for headless Chromium /runner (never CORS, never XFF).
+        if (
+          !isLoopbackRemoteAddress(req.socket?.remoteAddress) ||
+          Boolean(req.headers['x-forwarded-for'])
+        ) {
+          sendJson(res, 403, { ok: false, error: 'Forbidden' });
+          return;
+        }
+        if (req.method !== 'POST') {
+          sendJson(res, 405, { ok: false, error: 'Method Not Allowed' });
+          return;
+        }
+        const providedSecret = String(req.headers['x-denovo-internal-secret'] || '').trim();
+        if (!providedSecret || !constantTimeEquals(providedSecret, internalKernelSecret)) {
+          sendJson(res, 403, { ok: false, error: 'Forbidden' });
+          return;
+        }
+        if (!cudaExecutor.enabled) {
+          sendJson(res, 404, { ok: false, error: 'Native CUDA folding is not enabled.' });
+          return;
+        }
+        const ct = String(req.headers['content-type'] || '').toLowerCase();
+        if (!ct.includes('application/json')) {
+          sendJson(res, 415, { ok: false, error: 'Content-Type must be application/json.' });
+          return;
+        }
+        let body;
+        try {
+          body = await readJsonBody(req, maxBodyBytes);
+        } catch (err) {
+          sendRequestError(res, err, 400, 'Invalid CUDA fold request body.');
+          return;
+        }
+        const abortCtrl = new AbortController();
+        const onDisconnect = () => {
+          if (!res.writableEnded) {
+            abortCtrl.abort();
+          }
+        };
+        req.on('aborted', onDisconnect);
+        res.on('close', onDisconnect);
+        try {
+          const foldRes = await cudaExecutor.runFold(body, { signal: abortCtrl.signal });
+          if (!res.writableEnded && !res.destroyed) {
+            sendJson(res, 200, foldRes);
+          }
+        } catch (err) {
+          if (!res.writableEnded && !res.destroyed) {
+            const msg = err instanceof Error ? err.message : String(err);
+            const status = /not enabled|outside allowed|Invalid|Unsupported|routed to WebGPU/i.test(msg)
+              ? 400
+              : abortCtrl.signal.aborted
+                ? 499
+                : 500;
+            sendJson(res, status, { ok: false, error: msg });
+          }
+        } finally {
+          req.removeListener('aborted', onDisconnect);
+          res.removeListener('close', onDisconnect);
+        }
         return;
       }
 
@@ -1820,6 +1909,7 @@ export function createSelfhostServer(options = {}) {
   server.keepAliveTimeout = 65_000;
 
   server.on('close', () => {
+    cudaExecutor.killAll();
     while (jobQueue.length > 0) {
       const queued = jobQueue.shift();
       if (!queued) continue;
@@ -1847,6 +1937,13 @@ export function createSelfhostServer(options = {}) {
       cancelGraceMs,
       allowSoftwareGpu,
       realBuildDir,
+      cudaEnabled: Boolean(cudaExecutor.enabled),
+      cudaModels: [...(cudaExecutor.models ?? [])],
+      cudaWeightsDir: cudaExecutor.weightsDir ?? '',
+    },
+    cudaExecutor,
+    killActiveCudaJobs() {
+      cudaExecutor.killAll();
     },
     setRunnerBridge(bridge, initialHealth) {
       runnerBridge = bridge;
@@ -1992,11 +2089,16 @@ async function startPlaywrightRunner(localOrigin, { repoRoot, dataDir, disableSa
     getHealth: () => page.evaluate(() => window.__denovoHostRunner?.getHealth?.() ?? null),
     runNode: (jobId, payload) =>
       page.evaluate(
-        async ({ jobId: id, node, inputs, maxFoldResidues }) => {
+        async ({ jobId: id, node, inputs, maxFoldResidues, hostKernel }) => {
           if (!window.__denovoHostRunner) {
             throw new Error('Host runner bridge not mounted.');
           }
-          return await window.__denovoHostRunner.runNode(id, { node, inputs, maxFoldResidues });
+          return await window.__denovoHostRunner.runNode(id, {
+            node,
+            inputs,
+            maxFoldResidues,
+            ...(hostKernel ? { hostKernel } : {}),
+          });
         },
         { jobId, ...payload },
       ),
@@ -2032,6 +2134,7 @@ async function main() {
   const instance = createSelfhostServer({
     repoRoot: DEFAULT_REPO_ROOT,
     buildDir: DEFAULT_BUILD_DIR,
+    dataDir,
   });
 
   await new Promise((resolve) =>
@@ -2048,6 +2151,15 @@ async function main() {
   console.log(
     `[denovo-selfhost] Bearer API token auth: ${instance.config.apiTokenEnabled ? 'ENABLED' : 'DISABLED (loopback only)'}`,
   );
+  if (instance.config.cudaEnabled) {
+    console.log(
+      `[denovo-selfhost] Native CUDA kernel enabled (${instance.config.cudaModels.join(', ')}; weights: ${instance.config.cudaWeightsDir})`,
+    );
+  } else if (process.env.DENOVO_CUDA_BIN_DIR) {
+    console.warn(
+      `[denovo-selfhost] DENOVO_CUDA_BIN_DIR is set (${process.env.DENOVO_CUDA_BIN_DIR}) but no CUDA models had both executable binary and pre-fetched weights.`,
+    );
+  }
   if (instance.config.allowedOrigins.length > 0) {
     console.log(`[denovo-selfhost] Allowed CORS origins: ${instance.config.allowedOrigins.join(', ')}`);
   }
@@ -2089,6 +2201,7 @@ async function main() {
 
   const shutdown = async () => {
     console.log('\n[denovo-selfhost] Shutting down...');
+    instance.killActiveCudaJobs();
     try {
       await runner.context?.close();
     } catch {

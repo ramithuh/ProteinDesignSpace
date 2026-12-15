@@ -42,6 +42,12 @@ export interface WorkerRuntimeContext {
   signal?: AbortSignal;
 }
 
+export interface HostKernelDescriptor {
+  endpoint: string;
+  secret: string;
+  models: string[];
+}
+
 export interface WorkerRunContext<
   TParams extends Record<string, unknown> = Record<string, unknown>,
   TInputs extends Record<string, unknown> = Record<string, unknown>,
@@ -53,6 +59,8 @@ export interface WorkerRunContext<
   resourceLimits?: Record<string, number>;
   /** @deprecated Backwards-compatible alias for protein fold workers; prefer `resourceLimits`. */
   maxFoldResidues?: number;
+  /** Optional internal loopback native-CUDA kernel descriptor (present only under self-host /runner). */
+  hostKernel?: HostKernelDescriptor;
   signal: AbortSignal;
   runtime: WorkerRuntimeContext;
   progress: (phase: WorkerProgressPayload['phase'], progress: number, detail: string) => void;
@@ -206,6 +214,7 @@ export function createWorkerHarness<
       params?: TParams;
       inputs?: TInputs;
       maxFoldResidues?: number;
+      hostKernel?: HostKernelDescriptor;
     };
     const msgId = typeof msg.id === 'number' ? msg.id : 0;
 
@@ -284,6 +293,9 @@ export function createWorkerHarness<
             inputs: (msg.inputs ?? {}) as TInputs,
             ...(typeof msg.maxFoldResidues === 'number'
               ? { maxFoldResidues: msg.maxFoldResidues }
+              : {}),
+            ...(msg.hostKernel && typeof msg.hostKernel === 'object'
+              ? { hostKernel: msg.hostKernel }
               : {}),
             signal: ctrl.signal,
             runtime: runtimeCtx,

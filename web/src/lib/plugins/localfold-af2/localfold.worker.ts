@@ -28,6 +28,11 @@ import {
 import { esmfold2Chains, esmfold2ParamIssue } from '$lib/engine/localfold-esmfold2';
 import { computeCandidateIpsae, loadEsmfold2 } from './localfold-esmfold2';
 import {
+  invokeHostCudaFold,
+  shouldUseHostCudaKernel,
+  toLocalFoldChainScoreInput,
+} from './localfold-cuda-kernel';
+import {
   bioemu2PropagationFrameLabel,
   estimateBioemu2Tokens,
   loadBioemu2,
@@ -844,22 +849,47 @@ createWorkerHarness({
         })
       : baseConfig;
     const effectiveEsmfold2Steps = effectiveConfig.effectiveEsmfold2Steps;
-    await ensureModelLoaded(ctx, modelKey, maxTargetTokens);
+    const hasHoloContext =
+      dnaSeqs.length > 0 || rnaSeqs.length > 0 || ligandCcdCodes.length > 0 || ligandSmiles.length > 0;
+    const hasMultiChainTarget = parsedCandsByTarget.some((pc) => pc.chainLengths.length > 1);
+    const useHostCuda = shouldUseHostCudaKernel({
+      hostKernel: ctx.hostKernel,
+      modelKey,
+      isAf2Mono,
+      isAf2Multi,
+      isEsmfold2,
+      hasTemplate: Boolean(parsedTemplate),
+      hasHoloContext,
+      hasMultiChainTarget,
+    });
+    if (useHostCuda) {
+      // Release any previously resident WebGPU weights so the host GPU has clean headroom for CUDA.
+      if (loadedModelKey) {
+        releaseCurrentModel();
+      }
+      if (!isEsmfold2) {
+        await ensureCoreModules(ctx);
+      }
+    } else {
+      await ensureModelLoaded(ctx, modelKey, maxTargetTokens);
+    }
     if (ctx.signal.aborted) {
       throw new Error('Workflow run cancelled');
     }
     const folds: FoldedCandidate[] = [];
     const sourceStructureId = seqSet.sourceStructureId ?? seqSet.parentStructureId;
     const msaCache = createMsaSearchCache();
-    const mmseqsApi: MmseqsApi = {
-      generateMmseqs2Msa: lfCore.generateMmseqs2Msa,
-      generateMmseqs2ComplexMsa: lfCore.generateMmseqs2ComplexMsa,
-      expandSearchedChains: lfCore.expandSearchedChains,
-      mergeSearchedChains: lfCore.mergeSearchedChains,
-      singleSequenceA3m: lfCore.singleSequenceA3m,
-      parseA3m: lfCore.parseA3m,
-      graphFamily: lfCore.graphFamily,
-    };
+    const mmseqsApi: MmseqsApi = lfCore
+      ? {
+          generateMmseqs2Msa: lfCore.generateMmseqs2Msa,
+          generateMmseqs2ComplexMsa: lfCore.generateMmseqs2ComplexMsa,
+          expandSearchedChains: lfCore.expandSearchedChains,
+          mergeSearchedChains: lfCore.mergeSearchedChains,
+          singleSequenceA3m: lfCore.singleSequenceA3m,
+          parseA3m: lfCore.parseA3m,
+          graphFamily: lfCore.graphFamily,
+        }
+      : (undefined as unknown as MmseqsApi);
 
     if (isBioemu2) {
       if (!gpuDevice || !loadedBioemu2) throw new Error('BioEmu2 was not initialized');
@@ -992,6 +1022,84 @@ createWorkerHarness({
           `BioEmu2 ${cand.id}: ${folds.length}/${totalConformers} ${isBioemu2Propagation ? 'frames' : 'conformers'}`,
         );
       }
+    } else if (isEsmfold2 && useHostCuda && ctx.hostKernel) {
+      for (const [i, target] of targets.entries()) {
+        if (ctx.signal.aborted) {
+          throw new Error('Workflow run cancelled');
+        }
+        const { cand } = target;
+        const chains = ef2Chains[i];
+        const chainLengths = chains.map((c) => c.length);
+        const expectedChainIds = chainIdsFromLengths(chainLengths);
+        const uniqueChainIds = [...new Set(expectedChainIds)];
+        const sequence = chains.join('');
+        const start = performance.now();
+        ctx.progress(
+          'fold',
+          i / targets.length,
+          `${modelKey} ${cand.id}: folding via native CUDA (${sequence.length} aa)...`,
+        );
+        const cudaRes = await invokeHostCudaFold(
+          ctx.hostKernel,
+          {
+            modelKey,
+            chainSeqs: chains,
+            chainIds: uniqueChainIds,
+            seed: target.seed,
+            steps: effectiveEsmfold2Steps,
+          },
+          ctx.signal,
+        );
+        const chainScores = normalizeLocalFoldChainScores(
+          toLocalFoldChainScoreInput(cudaRes),
+          uniqueChainIds,
+          0,
+        );
+        const ipsaeRes = computeCandidateIpsae(cudaRes.pae, chainLengths, cudaRes.chainIds);
+        folds.push({
+          sequenceId: cand.id,
+          key: target.sequenceKey ?? cand.key ?? cand.id,
+          ...(target.designKey ? { designKey: target.designKey } : {}),
+          ...(target.designIndex !== undefined ? { designIndex: target.designIndex } : {}),
+          ...(target.sequenceKey ? { sequenceKey: target.sequenceKey } : {}),
+          ...(target.foldKey ? { foldKey: target.foldKey } : {}),
+          seed: target.seed,
+          sequence,
+          foldModelId: `localfold-${modelKey}-int5`,
+          sourceStructureId: cand.sourceStructureId ?? sourceStructureId,
+          ...(cand.sampleIndex !== undefined ? { sampleIndex: cand.sampleIndex } : {}),
+          pdbText: cudaRes.pdbText,
+          caCoords: cudaRes.caCoords,
+          plddt: cudaRes.plddt,
+          meanPlddt: cudaRes.meanPlddt,
+          confidence: Number.isFinite(cudaRes.meanPlddt) ? cudaRes.meanPlddt : null,
+          confidenceAvailable: Number.isFinite(cudaRes.meanPlddt),
+          ptm: cudaRes.ptm,
+          iptm: chains.length > 1 ? cudaRes.iptm : null,
+          ...chainScores,
+          chainIds: cudaRes.chainIds,
+          chainLengths,
+          resNums: cudaRes.resNums,
+          ...(cudaRes.pae ? { pae: cudaRes.pae } : {}),
+          ...(ipsaeRes ? { ipsae: ipsaeRes.ipsae, ipsaeMin: ipsaeRes.ipsaeMin } : {}),
+          provenance: {
+            quantization: 'int5',
+            executionTier: 'cuda',
+            languageModelQuantization: 'int3',
+            confidenceHead: 'Synthyra',
+            diffusionStepsScheduled: effectiveEsmfold2Steps,
+            ...(cudaRes.diffusionStepsRun !== undefined
+              ? { diffusionStepsRun: cudaRes.diffusionStepsRun }
+              : {}),
+          },
+          elapsedMs: performance.now() - start,
+        });
+        ctx.progress(
+          'fold',
+          (i + 1) / targets.length,
+          `${modelKey} ${cand.id}: done (CUDA)`,
+        );
+      }
     } else if (isEsmfold2) {
       if (!gpuDevice || !predictEsmfold2) throw new Error('ESMFold2 was not initialized');
       const parsedLigands: unknown[] = [];
@@ -1050,9 +1158,11 @@ createWorkerHarness({
         if (esmfold2Abort === controller) esmfold2Abort = null;
       }
     } else if (!isAf3) {
-      const runner = isAf2Multi
-        ? new lfCore.AlphaFoldUnifiedGpu(gpuDevice)
-        : new lfCore.AlphaFoldMonomerGpu(gpuDevice);
+      const runner = useHostCuda
+        ? null
+        : isAf2Multi
+          ? new lfCore.AlphaFoldUnifiedGpu(gpuDevice)
+          : new lfCore.AlphaFoldMonomerGpu(gpuDevice);
       for (let i = 0; i < targets.length; i++) {
         if (ctx.signal.aborted) {
           throw new Error('Workflow run cancelled');
@@ -1144,6 +1254,77 @@ createWorkerHarness({
             `Folding ${cand.id} (${i + 1}/${targets.length}): ${(sub * 100).toFixed(0)}%`,
           );
         };
+
+        if (useHostCuda && ctx.hostKernel) {
+          const cudaRes = await invokeHostCudaFold(
+            ctx.hostKernel,
+            {
+              modelKey,
+              chainSeqs,
+              chainIds: uniqueChains,
+              seed: itemSeed,
+              recycles,
+              maxMsaSequences: msaBudgets.maxMsaSequences,
+              maxExtraSequences: msaBudgets.maxExtraSequences,
+              maskFraction: msaBudgets.maskFraction,
+              tolerance,
+              a3m,
+            },
+            ctx.signal,
+          );
+          const recyclesRun = cudaRes.recyclesRun ?? recycles;
+          const earlyStopped = cudaRes.earlyStopped ?? recyclesRun < recycles;
+          const chainScores = normalizeLocalFoldChainScores(
+            toLocalFoldChainScoreInput(cudaRes),
+            uniqueChains,
+            0,
+          );
+          const ipsaeRes = computeCandidateIpsae(cudaRes.pae, chainLengths, cudaRes.chainIds);
+          folds.push({
+            sequenceId: cand.id,
+            key: target.sequenceKey ?? cand.key ?? cand.id,
+            ...(target.designKey ? { designKey: target.designKey } : {}),
+            ...(target.designIndex !== undefined ? { designIndex: target.designIndex } : {}),
+            ...(target.sequenceKey ? { sequenceKey: target.sequenceKey } : {}),
+            ...(target.foldKey ? { foldKey: target.foldKey } : {}),
+            seed: itemSeed,
+            sequence: cleanSeq,
+            foldModelId: `localfold-af2-${modelKey}-int5`,
+            sourceStructureId: cand.sourceStructureId ?? sourceStructureId,
+            ...(cand.sampleIndex !== undefined ? { sampleIndex: cand.sampleIndex } : {}),
+            pdbText: cudaRes.pdbText,
+            caCoords: cudaRes.caCoords,
+            plddt: cudaRes.plddt,
+            meanPlddt: cudaRes.meanPlddt,
+            confidence: Number.isFinite(cudaRes.meanPlddt) ? cudaRes.meanPlddt : null,
+            confidenceAvailable: Number.isFinite(cudaRes.meanPlddt),
+            ptm: cudaRes.ptm,
+            iptm: cudaRes.iptm,
+            ...chainScores,
+            chainLengths,
+            chainIds: cudaRes.chainIds,
+            resNums: cudaRes.resNums,
+            ...(cudaRes.pae ? { pae: cudaRes.pae } : {}),
+            ...(ipsaeRes ? { ipsae: ipsaeRes.ipsae, ipsaeMin: ipsaeRes.ipsaeMin } : {}),
+            msaMode,
+            msaDepth: msa.msaDepth,
+            provenance: {
+              quantization: 'int5',
+              executionTier: 'cuda',
+              recyclesRun,
+              ...(earlyStopped ? { earlyStopped: true } : {}),
+              msaMode,
+              msaDepth: msa.msaDepth,
+            },
+            elapsedMs: performance.now() - foldStart,
+          });
+          ctx.progress(
+            'fold',
+            (i + 1) / targets.length,
+            `Folded ${cand.id} (${i + 1}/${targets.length}) via CUDA`,
+          );
+          continue;
+        }
 
         let prediction;
         if (isAf2Multi && af2Payload) {
