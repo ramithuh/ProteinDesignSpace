@@ -31,7 +31,7 @@ export type McpBridgeCommand =
   | { type: 'cancel_run'; cmdId: string };
 
 export interface McpLiveBridgeCallbacks {
-  onStatusChange?: (status: 'connecting' | 'connected' | 'disconnected', detail?: string) => void;
+  onStatusChange?: (status: 'connecting' | 'connected' | 'disconnected' | 'blocked', detail?: string) => void;
   onSetWorkflow: (cmd: { flow: string; name?: string }) => Promise<Record<string, unknown>>;
   onGetWorkflow: () => Promise<Record<string, unknown>>;
   onRunWorkflow: (cmd: {
@@ -40,6 +40,23 @@ export interface McpLiveBridgeCallbacks {
     upToNodeId?: string;
   }) => Promise<Record<string, unknown>>;
   onCancelRun: () => Promise<Record<string, unknown>>;
+}
+
+/**
+ * Detect Safari/WebKit mixed-content block (`https://denovo.run` -> `http://127.0.0.1|localhost`).
+ * WebKit blocks all HTTP loopback EventSource/fetch from HTTPS origins pre-network.
+ */
+export function isSafariMixedContentBlocked(
+  pageProtocol: string,
+  userAgent: string,
+  bridgeOrigin: string,
+): boolean {
+  if (pageProtocol !== 'https:' || !bridgeOrigin.startsWith('http://')) return false;
+  const ua = userAgent || '';
+  const isSafariEngine =
+    /Safari\//i.test(ua) &&
+    !/Chrome\/|Chromium\/|Edg\/|OPR\/|Firefox\/|CriOS\/|FxiOS\//i.test(ua);
+  return isSafariEngine;
 }
 
 export interface McpLiveBridgeHandle {
@@ -325,11 +342,26 @@ export function connectMcpLiveBridge(
 
   const openStream = () => {
     if (closed) return;
+    if (
+      typeof window !== 'undefined' &&
+      isSafariMixedContentBlocked(window.location.protocol, navigator.userAgent, config.bridgeOrigin)
+    ) {
+      closed = true;
+      callbacks.onStatusChange?.(
+        'blocked',
+        'Safari blocks local HTTP bridges from https://denovo.run — open this link in Chrome instead.',
+      );
+      return;
+    }
     callbacks.onStatusChange?.('connecting', config.bridgeOrigin);
     const streamUrl = `${config.bridgeOrigin}/mcp-bridge/events?tok=${encodeURIComponent(config.token)}`;
+    let everOpened = false;
+    let fastFails = 0;
+    const startedAt = Date.now();
     es = new EventSource(streamUrl);
     es.onopen = () => {
       if (closed) return;
+      everOpened = true;
       callbacks.onStatusChange?.('connected', config.bridgeOrigin);
     };
     es.onmessage = (ev) => {
@@ -347,6 +379,17 @@ export function connectMcpLiveBridge(
       if (closed) return;
       es?.close();
       es = null;
+      if (!everOpened && Date.now() - startedAt < 1500) {
+        fastFails += 1;
+        if (fastFails >= 1 && typeof window !== 'undefined' && window.location.protocol === 'https:') {
+          closed = true;
+          callbacks.onStatusChange?.(
+            'blocked',
+            'Browser blocked local HTTP bridge (or denovo-mcp is not running) — open in Chrome and verify denovo-mcp is active.',
+          );
+          return;
+        }
+      }
       callbacks.onStatusChange?.('disconnected', 'reconnecting…');
       reconnectTimer = setTimeout(openStream, 2000);
     };

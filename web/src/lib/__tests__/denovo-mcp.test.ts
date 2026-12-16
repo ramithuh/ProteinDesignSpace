@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  isSafariMixedContentBlocked,
   parseMcpLiveBridgeConfig,
   summarizeWorkflowResultsForMcp,
 } from '$lib/engine/mcp-live-bridge';
@@ -27,6 +28,15 @@ describe('mcp-live-bridge: URL parser & progressive-disclosure summarizer', () =
     expect(parseMcpLiveBridgeConfig('?live=http://192.168.1.5:8795', '#tok=abcDEF1234567890')).toBeNull();
     expect(parseMcpLiveBridgeConfig('?live=http://127.0.0.1:8795', '#tok=short')).toBeNull();
     expect(parseMcpLiveBridgeConfig('?live=http://127.0.0.1:8795', '')).toBeNull();
+
+    // Safari mixed-content detection (fail-fast instead of endless orange dot)
+    const safariUa =
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15';
+    const chromeUa =
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
+    expect(isSafariMixedContentBlocked('https:', safariUa, 'http://127.0.0.1:8795')).toBe(true);
+    expect(isSafariMixedContentBlocked('http:', safariUa, 'http://127.0.0.1:8795')).toBe(false);
+    expect(isSafariMixedContentBlocked('https:', chromeUa, 'http://127.0.0.1:8795')).toBe(false);
   });
 
   it('summarizes workflow outputs without leaking raw PDB text or Float32Arrays', () => {

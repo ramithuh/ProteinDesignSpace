@@ -1671,7 +1671,17 @@
       };
 
       mcpLiveBridge = connectMcpLiveBridge(initialMcpLiveConfig, {
-        onStatusChange: (status) => {
+        onStatusChange: (status, detail) => {
+          if (status === 'blocked') {
+            mcpLiveStatus = 'off';
+            mcpLiveBridge = null;
+            showToastMessage(
+              detail || 'Safari blocks local HTTP bridges — open this link in Chrome instead.',
+              7000,
+              'error',
+            );
+            return;
+          }
           mcpLiveStatus = status;
           if (status === 'connected') {
             showToastMessage('Connected to local denovo-mcp live bridge', 2800, 'ok');
