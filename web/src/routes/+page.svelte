@@ -41,6 +41,13 @@
     type SessionMetadataEstimate,
   } from '$lib/engine/gist-session';
   import {
+    connectMcpLiveBridge,
+    parseMcpLiveBridgeConfig,
+    summarizeWorkflowResultsForMcp,
+    type McpLiveBridgeHandle,
+  } from '$lib/engine/mcp-live-bridge';
+  import { encodeGraphToFlow } from '$lib/engine/flow-dsl';
+  import {
     buildCloudSessionShareUrl,
     extractCloudSessionFromLocation,
     loadCloudSession,
@@ -472,6 +479,9 @@
   let sysPopAlignLeft = $state(false);
   let moreMenuOpen = $state(false);
   let gistMenuOpen = $state(false);
+  let mcpLiveBridge: McpLiveBridgeHandle | null = null;
+  let mcpLiveStatus = $state<'off' | 'connecting' | 'connected' | 'disconnected'>('off');
+  let mcpLiveOrigin = $state('');
   let sharePopoverInitialTab = $state<'pipeline' | 'results' | 'load' | undefined>(undefined);
   let sessionMeta = $state<SessionMetadataEstimate | null>(null);
   const cloudSessionsEnabled =
@@ -1626,6 +1636,101 @@
     const { webMcpRegistered } = attachProgrammaticApi(scheduler, handleProgress);
     webMcpReady = webMcpRegistered;
 
+    // Optional opt-in local MCP live bridge (`?live=http://127.0.0.1:<port>#tok=<token>`)
+    const initialMcpLiveConfig = parseMcpLiveBridgeConfig(
+      window.location.search,
+      window.location.hash,
+    );
+    if (initialMcpLiveConfig) {
+      // Strip `#tok=` and `?live=` from the address bar immediately so copying URL never leaks local token
+      const cleanSp = new URLSearchParams(window.location.search);
+      cleanSp.delete('live');
+      const nextSearch = cleanSp.toString() ? `?${cleanSp.toString()}` : '';
+      window.history.replaceState(null, '', `${window.location.pathname}${nextSearch}`);
+      mcpLiveOrigin = initialMcpLiveConfig.bridgeOrigin;
+      const buildMcpSnapshot = () => {
+        const plainGraph = $state.snapshot(graph) as WorkflowGraph;
+        const plainOutputs = $state.snapshot(outputsByNode) as Record<
+          string,
+          Record<string, CanonicalArtifact>
+        >;
+        const plainStates = $state.snapshot(nodeStates) as Record<string, NodeProgressEvent>;
+        let encodedFlow = '';
+        try {
+          encodedFlow = encodeGraphToFlow(plainGraph).flow;
+        } catch {
+          encodedFlow = '';
+        }
+        return {
+          isRunning,
+          runError,
+          flow: encodedFlow,
+          awaitingScriptReview: Boolean(pendingScriptReview),
+          ...summarizeWorkflowResultsForMcp(plainGraph, plainOutputs, plainStates),
+        };
+      };
+
+      mcpLiveBridge = connectMcpLiveBridge(initialMcpLiveConfig, {
+        onStatusChange: (status) => {
+          mcpLiveStatus = status;
+          if (status === 'connected') {
+            showToastMessage('Connected to local denovo-mcp live bridge', 2800, 'ok');
+            void mcpLiveBridge?.pushState(buildMcpSnapshot());
+          }
+        },
+        onSetWorkflow: async ({ flow, name }) => {
+          if (isRunning) {
+            throw new Error('Cannot replace workflow while a run is active — cancel the run first.');
+          }
+          const decoded = await decodeHashToGraph(`?flow=${encodeURIComponent(flow)}`);
+          if (!decoded || decoded.nodes.length === 0) {
+            throw new Error('Could not decode Flow DSL workflow.');
+          }
+          if (name && name.trim()) {
+            decoded.name = name.trim();
+          }
+          hashError = null;
+          showOnboarding = false;
+          loadFullWorkflowGraph(decoded, { clearOutputs: true, preserveHash: true });
+          canvasFitViewTrigger += 1;
+          showToastMessage(`MCP loaded workflow (${decoded.nodes.length} blocks)`, 2600, 'ok');
+          return buildMcpSnapshot();
+        },
+        onGetWorkflow: async () => buildMcpSnapshot(),
+        onRunWorkflow: async ({ flow, bypassCache, upToNodeId }) => {
+          if (isRunning) {
+            throw new Error('A workflow run is already active.');
+          }
+          if (flow && flow.trim()) {
+            const decoded = await decodeHashToGraph(`?flow=${encodeURIComponent(flow.trim())}`);
+            if (!decoded || decoded.nodes.length === 0) {
+              throw new Error('Could not decode Flow DSL workflow before running.');
+            }
+            hashError = null;
+            showOnboarding = false;
+            loadFullWorkflowGraph(decoded, { clearOutputs: true, preserveHash: true });
+            canvasFitViewTrigger += 1;
+          }
+          runError = null;
+          await runWorkflow(Boolean(bypassCache), upToNodeId, true);
+          const snap = buildMcpSnapshot();
+          if (pendingScriptReview) {
+            return {
+              ...snap,
+              awaitingUserScriptReview: true,
+              message:
+                'Workflow contains an untrusted code-transform script. Waiting for the user to inspect and click Trust & Run in the browser.',
+            };
+          }
+          return snap;
+        },
+        onCancelRun: async () => {
+          const cancelled = scheduler.cancelActiveRun('Cancelled via denovo-mcp');
+          return { cancelled };
+        },
+      });
+    }
+
     // Boot precedence: encrypted cloud snapshot (?s=...#k=...) > Gist (?gist=...) > recipe (?p=/?g=/?flow=/#p=/#g=)
     const initialCloudParsed = extractCloudSessionFromLocation(
       window.location.search,
@@ -1724,6 +1829,8 @@
     if (shareToastTimer) clearTimeout(shareToastTimer);
     if (brandClearConfirmTimer) clearTimeout(brandClearConfirmTimer);
     if (cacheClearConfirmTimer) clearTimeout(cacheClearConfirmTimer);
+    mcpLiveBridge?.disconnect();
+    mcpLiveBridge = null;
     teardownSchedulerOnExit();
   });
 
@@ -4652,6 +4759,24 @@
       {/if}
     </div>
 
+    {#if mcpLiveStatus !== 'off'}
+      <button
+        type="button"
+        class="hdr-mcp-pill"
+        class:connected={mcpLiveStatus === 'connected'}
+        title={`Local MCP live bridge (${mcpLiveOrigin}) — click to disconnect`}
+        onclick={() => {
+          mcpLiveBridge?.disconnect();
+          mcpLiveBridge = null;
+          mcpLiveStatus = 'off';
+          showToastMessage('Disconnected local MCP live bridge', 2200, 'ok');
+        }}
+      >
+        <span class="hdr-mcp-dot"></span>
+        <span>{mcpLiveStatus === 'connected' ? 'MCP Live' : 'MCP…'}</span>
+      </button>
+    {/if}
+
     <!-- Unified Share & Save/Load Results Popover -->
     <div class="pop-wrap" bind:this={gistWrapEl}>
       <button
@@ -6219,6 +6344,34 @@
     background: var(--bg-surface-hover);
     color: var(--text-primary);
     border-color: var(--accent);
+  }
+
+  .hdr-mcp-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 28px;
+    padding: 0 9px;
+    border-radius: 999px;
+    border: 1px solid rgba(16, 185, 129, 0.45);
+    background: rgba(16, 185, 129, 0.12);
+    color: #34d399;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .hdr-mcp-pill:hover {
+    background: rgba(16, 185, 129, 0.22);
+  }
+  .hdr-mcp-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: #f59e0b;
+  }
+  .hdr-mcp-pill.connected .hdr-mcp-dot {
+    background: #10b981;
   }
 
   .hdr-share-btn {
