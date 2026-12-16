@@ -1316,9 +1316,6 @@
       showToastMessage(msg, 4200, 'error');
       throw new Error(msg);
     }
-    if (isInitialMount) {
-      showToastMessage('Decrypting shared cloud snapshot…', 15000, 'ok');
-    }
     try {
       const loaded = await loadCloudSession(refOrUrl);
       hashError = null;
@@ -1369,9 +1366,6 @@
       hashError = msg;
       showToastMessage(msg, 4200, 'error');
       throw new Error(msg);
-    }
-    if (isInitialMount) {
-      showToastMessage('Loading Gist session…', 15000, 'ok');
     }
     try {
       const loaded = await loadGistSession(refInput);
@@ -1594,7 +1588,9 @@
           { clearOutputs: true },
         );
       } else if (!loadedFromHash && initialUrlBootMode) {
-        // Shared link failed to load: restore starter workflow for first-time visitors, blank for returning
+        // Shared link failed to load: restore starter workflow for first-time visitors, blank for returning,
+        // while keeping the dismissible `Shared link error:` banner visible on canvas.
+        const savedBootError = hashError;
         if (isReturning) {
           loadFullWorkflowGraph(
             {
@@ -1613,6 +1609,7 @@
             { clearOutputs: true, preserveHash: true },
           );
         }
+        hashError = savedBootError;
       } else if (
         !shouldSuppressOnboardingForHash(loadedFromHash, attemptedSharedHash) &&
         localStorage.getItem('denovo-onboarding-seen') !== '1'

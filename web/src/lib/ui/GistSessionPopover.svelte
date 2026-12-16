@@ -505,6 +505,7 @@
             class="gp-input gp-input-ro"
             readonly
             value={recipeData.url}
+            title={recipeData.url}
             aria-label="Shareable workflow pipeline URL"
             onclick={(e) => e.currentTarget.select()}
           />
@@ -602,6 +603,7 @@
                     readonly
                     aria-label="Encrypted denovo.run cloud snapshot URL"
                     value={uploadedCloud.shareUrl}
+                    title={uploadedCloud.shareUrl}
                     onclick={(e) => e.currentTarget.select()}
                   />
                   <button
@@ -835,6 +837,7 @@
                     readonly
                     aria-label="Ready to share denovo.run Gist URL"
                     value={readyShareUrl}
+                    title={readyShareUrl}
                     onclick={(e) => e.currentTarget.select()}
                   />
                   <button
