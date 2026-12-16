@@ -220,6 +220,25 @@ const PROTEIN_PORT_TYPES: PortTypeDescriptor[] = [
       return { kind: art.kind, mode: typeof p.mode === 'string' ? p.mode : 'motif' };
     },
   },
+  {
+    typeId: 'PropertyTable',
+    domainId: PROTEIN_DOMAIN_ID,
+    label: 'Property Table',
+    color: { bg: '#22c55e', fg: '#ffffff', border: '#16a34a' },
+    peekPriority: 72,
+    viewerId: 'protein-property-table-viewer',
+    summarize: (art) => {
+      const p = payloadOf(art);
+      const rows = Array.isArray(p.rows) ? p.rows : [];
+      const columns = Array.isArray(p.columns) ? p.columns : [];
+      return {
+        kind: art.kind,
+        entityKind: typeof p.entityKind === 'string' ? p.entityKind : 'small-molecule',
+        rowCount: rows.length,
+        columnCount: columns.length,
+      };
+    },
+  },
 ];
 
 const AA20_RE = /^[ACDEFGHIKLMNPQRSTVWY,\s]*$/i;
@@ -356,6 +375,13 @@ export const proteinBiopolymerDomainPack: DomainPack = {
       domainId: PROTEIN_DOMAIN_ID,
       label: 'Condition Spec Inspector',
       supportedPortTypes: ['ConditionSpec'],
+      componentLoader: () => import('$lib/ui/ArtifactPeekPanel.svelte'),
+    },
+    {
+      id: 'protein-property-table-viewer',
+      domainId: PROTEIN_DOMAIN_ID,
+      label: 'Property Table Inspector',
+      supportedPortTypes: ['PropertyTable'],
       componentLoader: () => import('$lib/ui/ArtifactPeekPanel.svelte'),
     },
   ],

@@ -1,5 +1,5 @@
-// Layer 3 Model Plugins Barrel — Single Registration Entrypoint (ALL 33 ADAPTERS NATIVE!).
-// Adding model #34 = 1 cohesive folder under `src/lib/plugins/<id>/` + 1 entry in `NATIVE_PLUGINS`.
+// Layer 3 Model Plugins Barrel — Single Registration Entrypoint (ALL 37 ADAPTERS NATIVE!).
+// Adding model #38 = 1 cohesive folder under `src/lib/plugins/<id>/` + 1 entry in `NATIVE_PLUGINS`.
 
 import { PluginRegistry, setActivePluginRegistry, type DomainPack, type ModelPlugin } from '$lib/kernel';
 import { proteinBiopolymerDomainPack } from '$lib/domains/protein-biopolymer';
@@ -35,10 +35,14 @@ import { artiosPottsPlugin } from './artios-potts';
 import { protonPottsMpnnPlugin } from './proton-pottsmpnn';
 import { antifoldEsmif1Plugin } from './antifold-esmif1';
 
-// Batch 3D: scorers & dynamics (3)
+// Batch 3D: scorers & dynamics (7)
 import { thermompnnPlugin } from './thermompnn';
 import { esmcPlugin } from './esmc';
 import { dyna1Plugin } from './dyna1';
+import { admetAiPlugin } from './admet-ai';
+import { stabDdgPlugin } from './stab-ddg';
+import { palmPlugin } from './palm';
+import { ablang2Plugin } from './ablang2';
 
 // Batch 3E: docking & scoring (1)
 import { gninaPlugin } from './gnina';
@@ -52,7 +56,7 @@ import { genie3Plugin } from './genie3';
 import { localfoldAf2Plugin } from './localfold-af2';
 
 /**
- * All 33 native Layer 3 ModelPlugins (zero legacy-bridged adapters remain!).
+ * All 37 native Layer 3 ModelPlugins (zero legacy-bridged adapters remain!).
  */
 export const NATIVE_PLUGINS: readonly ModelPlugin[] = [
   // 7 cpu-ts utilities
@@ -83,10 +87,14 @@ export const NATIVE_PLUGINS: readonly ModelPlugin[] = [
   artiosPottsPlugin,
   protonPottsMpnnPlugin,
   antifoldEsmif1Plugin,
-  // 3 scorers & dynamics
+  // 7 scorers & dynamics
   thermompnnPlugin,
   esmcPlugin,
   dyna1Plugin,
+  admetAiPlugin,
+  stabDdgPlugin,
+  palmPlugin,
+  ablang2Plugin,
   // 1 docking
   gninaPlugin,
   // 1 Cα → all-atom backmapping

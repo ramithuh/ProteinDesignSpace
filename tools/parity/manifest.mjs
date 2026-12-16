@@ -253,6 +253,34 @@ export const MODELS = [
     conditions: { modes: ['monomer', 'multichain', 'chain-selection', 'residue edge cases', 'medium', 'full-length'], precisions: ['fp32', 'fp16', 'int8'], kernels: ['f32', 'f16'], references: ['pytorch', 'cpu-js'] },
     oracle: { kind: 'frozen PyTorch fixtures', fixtures: '$SIBLINGS/thermompnn-webgpu/fixtures/oracle_*_{fp32,fp16,int8}.{json,bin}', weights: '$SIBLINGS/thermompnn-webgpu/weights/default', setup: 'python tools/dump_oracle.py in $SIBLINGS/thermompnn-webgpu (venv: .venv)' },
   }),
+  model({
+    id: 'admet-ai',
+    tier: 'planned',
+    sharedPaths: [],
+    conditions: { modes: ['41-endpoint Chemprop v2 D-MPNN'], precisions: ['fp32', 'fp16', 'int8'], references: ['pytorch', 'cpu-js'] },
+    oracle: { kind: 'frozen PyTorch fixtures (sibling repo)', fixtures: '$SIBLINGS/admet-ai-webgpu/fixtures/', weights: '$SIBLINGS/admet-ai-webgpu/weights/admet-ai', setup: 'run sibling repo parity suite in $SIBLINGS/admet-ai-webgpu' },
+  }),
+  model({
+    id: 'stab-ddg',
+    tier: 'planned',
+    sharedPaths: [...ops('bfactor-paint', 'pdb')],
+    conditions: { modes: ['binding (stabddg)', 'stability (stability_finetuned)'], precisions: ['fp32', 'fp16', 'int8'], references: ['pytorch', 'cpu-js'] },
+    oracle: { kind: 'frozen PyTorch fixtures (sibling repo)', fixtures: '$SIBLINGS/stab-ddg-webgpu/fixtures/', weights: '$SIBLINGS/stab-ddg-webgpu/weights', setup: 'run sibling repo parity suite in $SIBLINGS/stab-ddg-webgpu' },
+  }),
+  model({
+    id: 'palm',
+    tier: 'planned',
+    sharedPaths: [...ops('bfactor-paint', 'pdb')],
+    conditions: { modes: ['PALM', 'PALM_NNK', 'PALM_NNK_OH'], precisions: ['fp16', 'int8'], references: ['pytorch', 'cpu-js'] },
+    oracle: { kind: 'frozen PyTorch fixtures (sibling repo)', fixtures: '$SIBLINGS/palm-webgpu/fixtures/', weights: '$SIBLINGS/palm-webgpu/weights', setup: 'run sibling repo parity suite in $SIBLINGS/palm-webgpu' },
+  }),
+  model({
+    id: 'ablang2',
+    tier: 'planned',
+    sharedPaths: [...ops('bfactor-paint', 'pdb')],
+    conditions: { modes: ['ablang2-paired', 'tcrlang-paired', 'cdr_llr', 'restore', 'confidence', 'pll', 'seqcoding', 'rescoding'], precisions: ['int8', 'fp16'], references: ['pytorch', 'cpu-js'] },
+    oracle: { kind: 'frozen PyTorch fixtures (sibling repo)', fixtures: '$SIBLINGS/ablang2-webgpu/fixtures/', weights: '$SIBLINGS/ablang2-webgpu/weights', setup: 'run sibling repo parity suite in $SIBLINGS/ablang2-webgpu' },
+  }),
 ];
 
 export const MODEL_IDS = MODELS.map((m) => m.id);

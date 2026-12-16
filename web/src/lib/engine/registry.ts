@@ -24,6 +24,10 @@ import {
 import { ARTIOS_BACKBONE_MANIFEST } from '../plugins/artios-backbone/manifest';
 import { ARTIOS_POTTS_MANIFEST } from '../plugins/artios-potts/manifest';
 import { PROTON_POTTSMPNN_MANIFEST } from '../plugins/proton-pottsmpnn/manifest';
+import { ADMET_AI_MANIFEST } from '../plugins/admet-ai/manifest';
+import { STAB_DDG_MANIFEST } from '../plugins/stab-ddg/manifest';
+import { PALM_MANIFEST } from '../plugins/palm/manifest';
+import { ABLANG2_MANIFEST } from '../plugins/ablang2/manifest';
 
 export interface Rfd4BenchmarkMeta {
   id: string;
@@ -4517,6 +4521,10 @@ export const ADAPTER_REGISTRY: Record<string, AdapterManifest> = {
       return err ? [err] : [];
     },
   },
+  'admet-ai': ADMET_AI_MANIFEST,
+  'stab-ddg': STAB_DDG_MANIFEST,
+  palm: PALM_MANIFEST,
+  ablang2: ABLANG2_MANIFEST,
 };
 
 export interface PresetDefinition {

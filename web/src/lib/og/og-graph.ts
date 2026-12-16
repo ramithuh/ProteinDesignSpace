@@ -100,6 +100,10 @@ const ADAPTER_META: Record<string, AdapterMeta> = {
   esmc: { shortName: 'ESM-C 300M', category: 'evaluation' },
   dyna1: { shortName: 'Dyna-1', category: 'evaluation' },
   gnina: { shortName: 'GNINA', category: 'evaluation' },
+  'admet-ai': { shortName: 'ADMET-AI', category: 'evaluation' },
+  'stab-ddg': { shortName: 'StaB-ddG', category: 'evaluation' },
+  palm: { shortName: 'PALM', category: 'evaluation' },
+  ablang2: { shortName: 'AbLang2', category: 'evaluation' },
   cg2all: { shortName: 'cg2all', category: 'evaluation' },
   'top-k-filter': { shortName: 'Top-K Filter', category: 'evaluation' },
   'designability-scorer': { shortName: 'scRMSD / scTM', category: 'evaluation' },
@@ -206,6 +210,14 @@ function formatCompactParamChip(adapterId: string, params: Record<string, unknow
       return 'Conformational dynamics';
     case 'gnina':
       return str('taskMode', 'score') === 'dock' ? 'CNN Docking' : 'Pose Scoring';
+    case 'admet-ai':
+      return '41 ADMET endpoints';
+    case 'stab-ddg':
+      return str('variant', 'binding') === 'stability' ? 'Folding ΔΔG' : 'Binding ΔΔG';
+    case 'palm':
+      return 'Amyloid propensity';
+    case 'ablang2':
+      return str('variant', 'ablang2-paired') === 'tcrlang-paired' ? 'TCRLang' : 'Antibody LM';
     case 'cg2all':
       return str('variant', 'ca') === 'ca-fix' ? 'Fixed-Cα all-atom' : 'Cα → all-atom';
     case 'top-k-filter':

@@ -56,6 +56,10 @@ export const ALLOWED_GPU_ADAPTER_IDS = new Set([
   'dyna1',
   'gnina',
   'cg2all',
+  'admet-ai',
+  'stab-ddg',
+  'palm',
+  'ablang2',
 ]);
 
 /**

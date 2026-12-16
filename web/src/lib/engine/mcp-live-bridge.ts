@@ -13,6 +13,7 @@ import type {
   FoldedStructure,
   MutationMatrixArtifact,
   NodeProgressEvent,
+  PropertyTableArtifact,
   ResidueTrackArtifact,
   SequenceSet,
   StructureArtifact,
@@ -242,6 +243,30 @@ export function summarizeArtifactForMcp(artifact: CanonicalArtifact): Record<str
       direction: mm.direction,
       unit: mm.unit,
       length: mm.residues.length,
+    };
+  }
+
+  if (artifact.kind === 'PropertyTable') {
+    const pt = artifact as PropertyTableArtifact;
+    return {
+      kind: pt.kind,
+      id: pt.id,
+      label: pt.label,
+      entityKind: pt.entityKind,
+      rowCount: pt.rows.length,
+      columnCount: pt.columns.length,
+      columns: pt.columns.slice(0, 12).map((c) => c.key),
+      rows: pt.rows.slice(0, 8).map((r) => ({
+        id: r.id,
+        label: r.label,
+        input: r.input,
+        values: Object.fromEntries(
+          Object.entries(r.values)
+            .slice(0, 12)
+            .map(([k, v]) => [k, v === null ? null : roundNum(v, 4)]),
+        ),
+      })),
+      ...(pt.rows.length > 8 ? { truncatedRows: pt.rows.length - 8 } : {}),
     };
   }
 

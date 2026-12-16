@@ -37,6 +37,7 @@ const PORT_TYPES: readonly PortType[] = [
   'ResidueTrack',
   'SequenceEmbedding',
   'ConditionSpec',
+  'PropertyTable',
 ];
 
 const HOST_GPU_ALLOWED_ADAPTERS: readonly string[] = [
@@ -66,6 +67,10 @@ const HOST_GPU_ALLOWED_ADAPTERS: readonly string[] = [
   'dyna1',
   'gnina',
   'cg2all',
+  'admet-ai',
+  'stab-ddg',
+  'palm',
+  'ablang2',
 ];
 
 function formatPorts(ports: Record<string, PortSpec>): string {

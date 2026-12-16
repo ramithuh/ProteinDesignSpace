@@ -311,6 +311,42 @@
       linkLabel: 'huhlim/cg2all',
     },
     {
+      name: 'ADMET-AI',
+      role: 'Small-Molecule ADMET Property Profiling (41 Endpoints)',
+      detail:
+        '10-model Chemprop v2 D-MPNN ensemble predicting 31 classification and 10 regression ADMET endpoints directly from SMILES (Swanson et al., Bioinformatics 2024), ported to pure WGSL WebGPU (ramithuh/admet-ai-webgpu).',
+      license: 'MIT',
+      url: 'https://github.com/swansonk14/admet_ai',
+      linkLabel: 'swansonk14/admet_ai',
+    },
+    {
+      name: 'StaB-ddG',
+      role: 'Protein–Protein Binding & Monomer Folding ΔΔG',
+      detail:
+        'ProteinMPNN-based antithetic Monte Carlo estimator for protein–protein binding affinity ΔΔG (stabddg) and monomer folding stability ΔΔG (stability_finetuned), ported to pure WGSL WebGPU (ramithuh/stab-ddg-webgpu).',
+      license: 'MIT',
+      url: 'https://github.com/LDeng0205/StaB-ddG',
+      linkLabel: 'LDeng0205/StaB-ddG',
+    },
+    {
+      name: 'PALM',
+      role: 'Peptide & Protein Amyloidogenicity Prediction',
+      detail:
+        '5-fold LightAttention ensemble over ESM-2 8M (PALM / PALM_NNK) or OneHot (PALM_NNK_OH) for sequence-level and per-residue amyloid fibrillation propensity (Novo Nordisk Research), ported to pure WGSL WebGPU (ramithuh/palm-webgpu).',
+      license: 'MIT',
+      url: 'https://github.com/novonordisk-research/PALM',
+      linkLabel: 'novonordisk-research/PALM',
+    },
+    {
+      name: 'AbLang2 / TCRLang',
+      role: 'Paired Antibody & TCR Language Model',
+      detail:
+        '44.8M-parameter 12-layer RoPE/SwiGLU paired antibody (VH|VL) and TCR (α|β) masked language model (Olsen et al., Bioinformatics 2024), ported to pure WGSL WebGPU (ramithuh/ablang2-webgpu) supporting CDR LLR, residue restoration, confidence/PLL and 480-d embeddings.',
+      license: 'BSD-3-Clause',
+      url: 'https://github.com/oxpig/AbLang2',
+      linkLabel: 'oxpig/AbLang2',
+    },
+    {
       name: 'ipSAE',
       role: 'Multi-Chain Interface Quality Scoring',
       detail:

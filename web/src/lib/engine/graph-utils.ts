@@ -50,6 +50,7 @@ export const PORT_COLORS: Record<PortType, { bg: string; label: string; short: s
   ResidueTrack: { bg: '#14b8a6', label: 'Residue Profile', short: 'Profile' },
   SequenceEmbedding: { bg: '#6366f1', label: 'Embeddings', short: 'Embeddings' },
   ConditionSpec: { bg: '#f43f5e', label: 'Design Constraints', short: 'Constraints' },
+  PropertyTable: { bg: '#22c55e', label: 'Property Table', short: 'Properties' },
 };
 
 export const STAGE_COLORS: Record<string, string> = {

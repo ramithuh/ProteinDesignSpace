@@ -155,7 +155,7 @@ describe('Modern Structural CompBio Kernel Extensibility (2025–2027 Paradigms)
       stages: [{ id: 'property-pred', label: 'Property Prediction', order: 6 }],
       portTypes: [
         {
-          typeId: 'PropertyTable',
+          typeId: 'MockPropertyTable',
           domainId: 'property-prediction',
           label: 'Property Table',
           color: { bg: '#22c55e', fg: '#fff', border: '#16a34a' },
@@ -195,7 +195,7 @@ describe('Modern Structural CompBio Kernel Extensibility (2025–2027 Paradigms)
         inputs: { sequences: { type: 'SequenceSet', required: true } },
         outputs: {
           folds: { type: 'FoldedStructure' },
-          affinity: { type: 'PropertyTable' },
+          affinity: { type: 'MockPropertyTable' },
         },
       },
       execution: {

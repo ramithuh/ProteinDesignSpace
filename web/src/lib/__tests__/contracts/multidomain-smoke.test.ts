@@ -49,7 +49,7 @@ const molecularPropertiesDomainPack: DomainPack = {
       },
     },
     {
-      typeId: 'PropertyTable',
+      typeId: 'MockPropertyTable',
       domainId: MOLECULAR_PROPS_DOMAIN_ID,
       label: 'ADMET Property Table',
       color: { bg: '#22c55e', fg: '#ffffff', border: '#16a34a' },
@@ -89,7 +89,7 @@ const molecularPropertiesDomainPack: DomainPack = {
       id: 'mol-property-table-viewer',
       domainId: MOLECULAR_PROPS_DOMAIN_ID,
       label: 'ADMET Property Table',
-      supportedPortTypes: ['PropertyTable'],
+      supportedPortTypes: ['MockPropertyTable'],
       componentLoader: () => Promise.resolve({ default: {} }),
     },
   ],
@@ -111,7 +111,7 @@ const solubilityGnnPlugin: ModelPlugin = {
     description: 'Predicts aqueous solubility (logS) and lipophilicity (logP) for small molecules.',
     inputs: {},
     outputs: {
-      properties: { type: 'PropertyTable' },
+      properties: { type: 'MockPropertyTable' },
       attributions: { type: 'ExplainabilityMap', required: false },
     },
     modeParamKey: 'taskMode',
@@ -163,8 +163,8 @@ const solubilityGnnPlugin: ModelPlugin = {
           };
         });
 
-      const tableArtifact: ArtifactEnvelope<'PropertyTable'> = {
-        kind: 'PropertyTable',
+      const tableArtifact: ArtifactEnvelope<'MockPropertyTable'> = {
+        kind: 'MockPropertyTable',
         schemaVersion: '1.0',
         id: `${ctx.node.id}-props`,
         label: 'ADMET Solubility',
@@ -249,7 +249,7 @@ describe('Phase 6: End-to-End Multi-Domain Extensibility Smoke Certification', (
     try {
       // 1. Registry boot invariants
       expect(customRegistry.domains.has(MOLECULAR_PROPS_DOMAIN_ID)).toBe(true);
-      expect(customRegistry.portTypes.get('PropertyTable')?.domainId).toBe(
+      expect(customRegistry.portTypes.get('MockPropertyTable')?.domainId).toBe(
         MOLECULAR_PROPS_DOMAIN_ID,
       );
       expect(customRegistry.resolveShortCode('sg')).toBe('solubility-gnn-demo');
@@ -276,19 +276,19 @@ describe('Phase 6: End-to-End Multi-Domain Extensibility Smoke Certification', (
       const scheduler = new ExecutionScheduler({ pluginRegistry: customRegistry });
       const runResult = await scheduler.run(graph, () => {});
       const propsArt = runResult.outputsByNode.admet1?.properties as unknown as ArtifactEnvelope<
-        'PropertyTable',
+        'MockPropertyTable',
         { rows: PropertyRow[] }
       >;
       expect(propsArt).toBeDefined();
-      expect(propsArt.kind).toBe('PropertyTable');
+      expect(propsArt.kind).toBe('MockPropertyTable');
       expect(propsArt.payload.rows).toHaveLength(2);
       expect(propsArt.payload.rows[0].compoundId).toBe('aspirin');
       expect(propsArt.payload.rows[0].smiles).toBe('CC(=O)OC1=CC=CC=C1C(=O)O');
 
       // PortType.summarize + formatNodeFooterKpi work on the produced artifact
-      const ptDesc = customRegistry.portTypes.get('PropertyTable')!;
+      const ptDesc = customRegistry.portTypes.get('MockPropertyTable')!;
       expect(ptDesc.summarize(propsArt)).toEqual({
-        kind: 'PropertyTable',
+        kind: 'MockPropertyTable',
         rowCount: 2,
         bestLogS: -1.2,
       });

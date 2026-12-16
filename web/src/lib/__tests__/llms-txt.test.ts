@@ -37,7 +37,7 @@ describe('engine/llms-txt', () => {
   it('covers 100% of live ADAPTER_REGISTRY models, short codes, ports, PortTypes, and primary parameters with zero stale IDs', () => {
     const text = generateLlmsTxt();
     const adapterIds = Object.keys(ADAPTER_REGISTRY);
-    expect(adapterIds).toHaveLength(33);
+    expect(adapterIds).toHaveLength(37);
 
     for (const id of adapterIds) {
       expect(text).toContain(id);
@@ -75,6 +75,7 @@ describe('engine/llms-txt', () => {
       'ResidueTrack',
       'SequenceEmbedding',
       'ConditionSpec',
+      'PropertyTable',
     ];
     for (const portType of allPortTypes) {
       expect(text).toContain(portType);
@@ -220,7 +221,7 @@ describe('engine/llms-txt', () => {
 
     const bytes = Buffer.byteLength(first, 'utf8');
     expect(bytes).toBeGreaterThan(500);
-    expect(bytes).toBeLessThan(64 * 1024);
+    expect(bytes).toBeLessThan(80 * 1024);
     expect(first).toContain('Advanced params:');
 
     const compact = generateLlmsTxt({ includeAdvancedParams: false });

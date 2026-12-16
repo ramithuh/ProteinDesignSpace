@@ -4,6 +4,7 @@
   import { PORT_COLORS } from '$lib/engine/graph-utils';
   import DockingScoreCard from './DockingScoreCard.svelte';
   import EmbeddingPeekView from './peek/EmbeddingPeekView.svelte';
+  import PropertyTablePeekView from './peek/PropertyTablePeekView.svelte';
   import TrajectoryPeekView from './peek/TrajectoryPeekView.svelte';
   import { mmcifToPdb } from '$lib/protein-ops/pdb';
   import {
@@ -41,6 +42,7 @@
     FoldedStructure,
     MsaMode,
     MutationMatrixArtifact,
+    PropertyTableArtifact,
     ReferenceRelation,
     ResidueTrackArtifact,
     SequenceCandidate,
@@ -278,6 +280,7 @@
   let trackArt = $derived(artifact?.kind === 'ResidueTrack' ? (artifact as ResidueTrackArtifact) : null);
   let embArt = $derived(artifact?.kind === 'SequenceEmbedding' ? (artifact as SequenceEmbeddingArtifact) : null);
   let trajArt = $derived(artifact?.kind === 'TrajectoryFrames' ? (artifact as TrajectoryFramesArtifact) : null);
+  let tableArt = $derived(artifact?.kind === 'PropertyTable' ? (artifact as PropertyTableArtifact) : null);
 
   $effect(() => {
     void artifact?.id;
@@ -2017,6 +2020,13 @@
       {contextStructure}
       {formatAdapterName}
       {formatCollectionKind}
+      {safeFilename}
+      {onDownloadText}
+    />
+  {:else if tableArt}
+    <PropertyTablePeekView
+      artifact={tableArt}
+      {formatAdapterName}
       {safeFilename}
       {onDownloadText}
     />

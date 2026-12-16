@@ -2363,6 +2363,17 @@ function summarizeArtifact(art: CanonicalArtifact): ArtifactRef {
       },
     };
   }
+  if (art.kind === 'PropertyTable') {
+    return {
+      id: art.id,
+      kind: art.kind,
+      summary: {
+        entityKind: art.entityKind,
+        rowCount: art.rows.length,
+        columnCount: art.columns.length,
+      },
+    };
+  }
   if (art.kind !== 'DesignabilityMetrics') {
     // Generic Layer 1 / multi-domain PortType fallback (e.g. future PropertyTable / SmallMolecule)
     const rawArt = art as unknown as { id: string; kind: string };

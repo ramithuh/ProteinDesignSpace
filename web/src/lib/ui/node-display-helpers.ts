@@ -4,6 +4,10 @@ import { resolveEffectiveMaxSequences } from '$lib/engine/batch-flow';
 import { formatBioemu2LagNs } from '$lib/engine/bioemu2-constants';
 import { parseFixedPositionsAndChains } from '$lib/engine/mpnn-spec';
 import { LOCALFOLD_MODEL_OPTIONS, MPNN_VARIANT_OPTIONS, RFD4_BENCHMARK_OPTIONS } from '$lib/engine/registry';
+import { formatAdmetAiSummary } from '$lib/plugins/admet-ai/helpers';
+import { formatStabDdgSummary } from '$lib/plugins/stab-ddg/helpers';
+import { formatPalmSummary } from '$lib/plugins/palm/helpers';
+import { formatAbLang2Summary } from '$lib/plugins/ablang2/helpers';
 import { computeUploadDigest, isValidSha256Hex, validateSequenceText } from '$lib/engine/param-validation';
 import type {
   ArtifactProvenance,
@@ -595,6 +599,14 @@ export function formatNodeParamSummary(
       if (p.preserveLigands === false) parts.push('no ligands');
       return parts.join(' · ');
     }
+    case 'admet-ai':
+      return formatAdmetAiSummary(p);
+    case 'stab-ddg':
+      return formatStabDdgSummary(p);
+    case 'palm':
+      return formatPalmSummary(p);
+    case 'ablang2':
+      return formatAbLang2Summary(p);
     default:
       return '';
   }

@@ -52,7 +52,7 @@ describe('CodeQL #1/#2 (js/redos): flow-dsl semicolon continuation regexes', () 
     expect(tied('12=34')).toBe('INVALID_PARAM'); // continued, then rejected by the param validator
     expect(tied('A=B')).toBe('UNKNOWN_MODEL');
     expect(tied('1=2')).toBe('UNKNOWN_MODEL');
-    expect(tied('A2')).toBe('UNKNOWN_MODEL');
+    expect(tied('Z9')).toBe('UNKNOWN_MODEL'); // A2 is now ablang2's short code
     expect(tied('A2=B26x')).toBe('UNKNOWN_MODEL');
     expect(tied('m2:mpnn')).toBe('MISSING_REQUIRED_INPUT');
   });

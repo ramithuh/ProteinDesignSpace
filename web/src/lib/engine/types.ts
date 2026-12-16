@@ -14,7 +14,8 @@ export type PortType =
   | 'MutationMatrix'
   | 'ResidueTrack'
   | 'SequenceEmbedding'
-  | 'ConditionSpec';
+  | 'ConditionSpec'
+  | 'PropertyTable';
 
 export type BioEntityKind = 'protein' | 'dna' | 'rna' | 'ligand';
 
@@ -731,6 +732,32 @@ export interface ConditionSpecArtifact {
   summary: string;
 }
 
+export interface PropertyTableColumn {
+  key: string;
+  label: string;
+  category?: string;
+  type: 'classification' | 'regression' | 'metric';
+  units?: string;
+}
+
+export interface PropertyTableRow {
+  id: string;
+  label: string;
+  input: string;
+  values: Record<string, number | null>;
+}
+
+export interface PropertyTableArtifact {
+  kind: 'PropertyTable';
+  id: string;
+  label?: string;
+  sourceModelId: string;
+  entityKind: 'small-molecule' | 'mutation';
+  columns: PropertyTableColumn[];
+  rows: PropertyTableRow[];
+  provenance?: ArtifactProvenance;
+}
+
 export type CanonicalArtifact =
   | StructureArtifact
   | TrajectoryFramesArtifact
@@ -740,7 +767,8 @@ export type CanonicalArtifact =
   | MutationMatrixArtifact
   | ResidueTrackArtifact
   | SequenceEmbeddingArtifact
-  | ConditionSpecArtifact;
+  | ConditionSpecArtifact
+  | PropertyTableArtifact;
 
 /** Content-addressed lightweight handle suitable for Agents / WebMCP / Campaign logs. */
 export interface ArtifactRef {

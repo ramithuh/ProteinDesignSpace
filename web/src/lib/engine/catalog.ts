@@ -92,7 +92,7 @@ export const CATALOG_STAGE_GROUPS: { title: string; ids: string[] }[] = [
   },
   { title: 'Structure Prediction', ids: ['localfold-af2'] },
   { title: 'Refinement / Backmapping', ids: ['pulchra', 'cg2all'] },
-  { title: 'Property Prediction', ids: ['thermompnn', 'esmc', 'dyna1', 'gnina'] },
+  { title: 'Property Prediction', ids: ['thermompnn', 'esmc', 'dyna1', 'gnina', 'admet-ai', 'stab-ddg', 'palm', 'ablang2'] },
   { title: 'Evaluation', ids: ['top-k-filter', 'code-transform', 'designability-scorer', 'structure-compare'] },
 ];
 
@@ -124,6 +124,10 @@ export const CONCISE_BLOCK_ROLES: Record<string, string> = {
   esmc: 'ESM-C 300M zero-shot L×20 LLR fitness heatmap, naturalness & masked fill',
   dyna1: 'Millisecond conformational exchange & flexibility prediction (ESM-3 + Dyna-1)',
   gnina: '3D CNN protein–ligand docking score, pocket attribution & pose minimization (GNINA 1.3)',
+  'admet-ai': '41-endpoint small-molecule ADMET profiling from SMILES (Chemprop v2 D-MPNN ensemble)',
+  'stab-ddg': 'Protein–protein binding affinity & monomer folding ΔΔG via Monte Carlo ProteinMPNN',
+  palm: 'Sequence & per-residue amyloidogenicity / aggregation propensity (5-fold LightAttention over ESM-2 8M)',
+  ablang2: 'Paired antibody (VH|VL) & TCR (α|β) language model: CDR LLR, residue restoration, naturalness & embeddings',
   'top-k-filter': 'Rank and filter top-K sequences per backbone or globally before folding',
   'code-transform': 'Filter, mutate, or score candidates with a sandboxed QuickJS-WASM script',
   'designability-scorer': 'Kabsch alignment, scRMSD, scTM & pLDDT pass rate',
@@ -1145,6 +1149,10 @@ export const CATALOG_CATEGORIES: CatalogCategory[] = [
     const ec = ADAPTER_REGISTRY.esmc;
     const dy = ADAPTER_REGISTRY.dyna1;
     const gn = ADAPTER_REGISTRY.gnina;
+    const ad = ADAPTER_REGISTRY['admet-ai'];
+    const sd = ADAPTER_REGISTRY['stab-ddg'];
+    const pl = ADAPTER_REGISTRY.palm;
+    const a2 = ADAPTER_REGISTRY.ablang2;
     const items: CatalogSubItem[] = [
       {
         key: 'thermompnn',
@@ -1156,6 +1164,15 @@ export const CATALOG_CATEGORIES: CatalogCategory[] = [
           `${th.id} ${th.shortName} ${th.displayName} ${CONCISE_BLOCK_ROLES.thermompnn} thermompnn ddg stability mutation ssm site saturation heatmap bfactor kuhlman mit property`.toLowerCase(),
       },
       {
+        key: 'stab-ddg',
+        label: sd.displayName,
+        subtitle: CONCISE_BLOCK_ROLES['stab-ddg'],
+        meta: `~${sd.approxWeightsMB} MB · MIT`,
+        insert: { adapterId: 'stab-ddg', label: 'StaB-ddG' },
+        searchBlob:
+          `${sd.id} ${sd.shortName} ${sd.displayName} ${CONCISE_BLOCK_ROLES['stab-ddg']} stabddg stab-ddg ddg binding affinity ppi interface stability folding multi-mutant property`.toLowerCase(),
+      },
+      {
         key: 'esmc',
         label: ec.displayName,
         subtitle: CONCISE_BLOCK_ROLES.esmc,
@@ -1163,6 +1180,24 @@ export const CATALOG_CATEGORIES: CatalogCategory[] = [
         insert: { adapterId: 'esmc', label: 'ESM-C 300M' },
         searchBlob:
           `${ec.id} ${ec.shortName} ${ec.displayName} ${CONCISE_BLOCK_ROLES.esmc} esmc esm-c llr naturalness fitness mutation plm masked fill property`.toLowerCase(),
+      },
+      {
+        key: 'ablang2',
+        label: a2.displayName,
+        subtitle: CONCISE_BLOCK_ROLES.ablang2,
+        meta: `~${a2.approxWeightsMB} MB · BSD-3-Clause`,
+        insert: { adapterId: 'ablang2', label: 'AbLang2' },
+        searchBlob:
+          `${a2.id} ${a2.shortName} ${a2.displayName} ${CONCISE_BLOCK_ROLES.ablang2} ablang2 ablang tcrlang antibody tcr cdr vh vl llr restore humanness naturalness embedding property`.toLowerCase(),
+      },
+      {
+        key: 'palm',
+        label: pl.displayName,
+        subtitle: CONCISE_BLOCK_ROLES.palm,
+        meta: `~${pl.approxWeightsMB} MB · MIT`,
+        insert: { adapterId: 'palm', label: 'PALM' },
+        searchBlob:
+          `${pl.id} ${pl.shortName} ${pl.displayName} ${CONCISE_BLOCK_ROLES.palm} palm amyloid amyloidogenicity aggregation fibrillation peptide waltzdb canya developability property`.toLowerCase(),
       },
       {
         key: 'dyna1',
@@ -1182,17 +1217,26 @@ export const CATALOG_CATEGORIES: CatalogCategory[] = [
         searchBlob:
           `${gn.id} ${gn.shortName} ${gn.displayName} ${CONCISE_BLOCK_ROLES.gnina} gnina docking ligand affinity cnnscore cnnaffinity cnn_vs vina small molecule pocket scan minimize pose property`.toLowerCase(),
       },
+      {
+        key: 'admet-ai',
+        label: ad.displayName,
+        subtitle: CONCISE_BLOCK_ROLES['admet-ai'],
+        meta: `~${ad.approxWeightsMB} MB · MIT`,
+        insert: { adapterId: 'admet-ai', label: 'ADMET-AI' },
+        searchBlob:
+          `${ad.id} ${ad.shortName} ${ad.displayName} ${CONCISE_BLOCK_ROLES['admet-ai']} admet admet-ai chemprop dmpnn smiles small molecule toxicity solubility bbb herg pk pharmacokinetics property`.toLowerCase(),
+      },
     ];
-    const subGroups: CatalogSubGroup[] = [{ title: 'Stability, Fitness, Dynamics & Docking', items }];
-    const identityBlob = 'property prediction properties biophysical stability fitness dynamics flexibility docking ligand affinity ddg llr nmr vina cnn';
+    const subGroups: CatalogSubGroup[] = [{ title: 'Stability, Binding, Fitness, Amyloid, Dynamics, Docking & ADMET', items }];
+    const identityBlob = 'property prediction properties biophysical stability binding fitness antibody amyloid aggregation dynamics flexibility docking ligand affinity admet smiles toxicity ddg llr nmr vina cnn';
     const searchBlob = `${identityBlob} ${items.map((i) => i.searchBlob).join(' ')}`;
     return {
       id: 'property-prediction',
       title: 'Property Prediction',
       stage: 'score',
-      subtitle: 'ThermoMPNN (ΔΔG), ESM-C 300M (LLR), Dyna-1 & GNINA 1.3 (ligand)',
+      subtitle: 'ThermoMPNN, StaB-ddG, ESM-C, AbLang2, PALM, Dyna-1, GNINA & ADMET-AI',
       countLabel: `${items.length}`,
-      footnote: 'Runs locally over WebGPU — stability, evolutionary fitness, dynamics & protein–ligand docking',
+      footnote: 'Runs locally over WebGPU — stability, binding ΔΔG, antibody/PLM fitness, amyloid, dynamics, docking & small-molecule ADMET',
       subGroups,
       identityBlob,
       searchBlob,

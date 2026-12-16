@@ -160,6 +160,10 @@
       if (art.kind === 'ConditionSpec') {
         return art.summary;
       }
+      if (art.kind === 'PropertyTable') {
+        const entityUnit = art.entityKind === 'mutation' ? 'mut' : 'mol';
+        return `${art.rows.length} ${entityUnit} · ${art.columns.length} endpoints`;
+      }
     }
     return null;
   });

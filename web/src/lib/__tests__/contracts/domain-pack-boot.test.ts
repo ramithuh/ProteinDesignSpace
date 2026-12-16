@@ -32,19 +32,20 @@ describe('Phase 2 contract: @domain/protein-biopolymer DomainPack & live 26-plug
       'ResidueTrack',
       'SequenceEmbedding',
       'ConditionSpec',
+      'PropertyTable',
     ];
     for (const pt of expectedPortTypes) {
       expect(defaultPluginRegistry.portTypes.has(pt), `Missing PortType ${pt}`).toBe(true);
     }
 
     const plugins = defaultPluginRegistry.listPlugins();
-    expect(plugins).toHaveLength(33);
+    expect(plugins).toHaveLength(37);
     expect(plugins.map((p) => p.id).sort()).toEqual(Object.keys(ADAPTER_REGISTRY).sort());
 
-    // Short codes are bijective across all 33 plugins
+    // Short codes are bijective across all 37 plugins
     const { adapterToShort, shortToAdapter } = defaultPluginRegistry.getShortCodeMaps();
-    expect(Object.keys(adapterToShort)).toHaveLength(33);
-    expect(Object.keys(shortToAdapter)).toHaveLength(33);
+    expect(Object.keys(adapterToShort)).toHaveLength(37);
+    expect(Object.keys(shortToAdapter)).toHaveLength(37);
 
     // LocalFold ESMFold2 worker isolation hook works without scheduler hardcoding
     const lf = defaultPluginRegistry.getPlugin('localfold-af2')!;
@@ -56,6 +57,8 @@ describe('Phase 2 contract: @domain/protein-biopolymer DomainPack & live 26-plug
       .filter((p) => p.execution.supportsCooperativeAbort)
       .sort((a, b) => a.id.localeCompare(b.id));
     expect(coopPlugins.map((p) => p.id)).toEqual([
+      'ablang2',
+      'admet-ai',
       'antifold-esmif1',
       'artios-backbone',
       'artios-potts',
@@ -71,12 +74,14 @@ describe('Phase 2 contract: @domain/protein-biopolymer DomainPack & live 26-plug
       'la-proteina',
       'lasermpnn',
       'ligandmpnn',
+      'palm',
       'proteina',
       'proton-pottsmpnn',
       'protpardelle',
       'rfd3',
       'rfdiffusion',
       'sid-protein',
+      'stab-ddg',
     ]);
     for (const p of coopPlugins) {
       expect(p.execution.abortGraceMs ?? 0).toBeGreaterThanOrEqual(1500);
@@ -131,7 +136,7 @@ describe('Phase 2 contract: @domain/protein-biopolymer DomainPack & live 26-plug
           viewerId: 'molecule-table-viewer',
         },
         {
-          typeId: 'PropertyTable',
+          typeId: 'AdmetPropertyTable',
           domainId: 'property-prediction',
           label: 'ADMET Properties',
           color: { bg: '#22c55e', fg: '#ffffff', border: '#16a34a' },
@@ -170,7 +175,7 @@ describe('Phase 2 contract: @domain/protein-biopolymer DomainPack & live 26-plug
         licenseNote: 'MIT',
         description: 'Browser-native ADMET & solubility prediction',
         inputs: { molecules: { type: 'MoleculeSet', required: true } },
-        outputs: { properties: { type: 'PropertyTable' } },
+        outputs: { properties: { type: 'AdmetPropertyTable' } },
       },
       execution: {
         runtime: 'wgsl-custom',
@@ -197,8 +202,9 @@ describe('Phase 2 contract: @domain/protein-biopolymer DomainPack & live 26-plug
       extraPlugins: [admetPlugin],
     });
 
-    expect(multiDomainReg.listPlugins()).toHaveLength(34);
+    expect(multiDomainReg.listPlugins()).toHaveLength(38);
     expect(multiDomainReg.resolveShortCode('ac')).toBe('admet-chemprop');
+    expect(multiDomainReg.portTypes.has('AdmetPropertyTable')).toBe(true);
     expect(multiDomainReg.portTypes.has('PropertyTable')).toBe(true);
     expect(multiDomainReg.portTypes.has('StructureArtifact')).toBe(true);
   });

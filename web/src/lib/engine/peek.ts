@@ -134,6 +134,7 @@ export function getNodePeekSlots(
 
 const PORT_TYPE_PRIORITY: Record<PortType, number> = {
   DesignabilityMetrics: 80,
+  PropertyTable: 72,
   MutationMatrix: 70,
   ResidueTrack: 65,
   FoldedStructure: 60,

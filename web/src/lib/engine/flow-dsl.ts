@@ -81,6 +81,10 @@ export const ADAPTER_TO_SHORT: Record<string, string> = {
   esmc: 'ec',
   dyna1: 'dy',
   gnina: 'gn',
+  'admet-ai': 'ad',
+  'stab-ddg': 'sd',
+  palm: 'pl',
+  ablang2: 'a2',
   'top-k-filter': 'tk',
   'code-transform': 'ct',
   'designability-scorer': 's',
@@ -257,6 +261,18 @@ export const FLOW_MODEL_ALIASES: Record<string, FlowAliasResolution> = {
   'cg2all-ca': { adapterId: 'cg2all' },
   'cg2all-fix': { adapterId: 'cg2all', presetParams: { variant: 'ca-fix' } },
   backmap: { adapterId: 'cg2all' },
+  admet: { adapterId: 'admet-ai' },
+  admetai: { adapterId: 'admet-ai' },
+  'chemprop-admet': { adapterId: 'admet-ai' },
+  stabddg: { adapterId: 'stab-ddg' },
+  'stab-binding': { adapterId: 'stab-ddg', presetParams: { variant: 'binding' } },
+  'stab-folding': { adapterId: 'stab-ddg', presetParams: { variant: 'stability' } },
+  'palm-amyloid': { adapterId: 'palm' },
+  'palm-nnk': { adapterId: 'palm', presetParams: { variant: 'palm_nnk' } },
+  'palm-oh': { adapterId: 'palm', presetParams: { variant: 'palm_nnk_oh' } },
+  ablang: { adapterId: 'ablang2' },
+  'ablang-2': { adapterId: 'ablang2' },
+  tcrlang: { adapterId: 'ablang2', presetParams: { variant: 'tcrlang-paired' } },
 };
 
 for (const opt of LOCALFOLD_MODEL_OPTIONS) {
@@ -421,6 +437,7 @@ const PORT_TYPE_LABELS: Record<PortType, string> = {
   ResidueTrack: 'Residue Profile',
   SequenceEmbedding: 'Embeddings',
   ConditionSpec: 'Design Constraints',
+  PropertyTable: 'Property Table',
 };
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;

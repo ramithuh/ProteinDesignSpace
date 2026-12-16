@@ -1761,6 +1761,225 @@ export const MODEL_CARDS: Record<string, ModelCardSpec> = {
       'Includes frozen ESM-2 650M (~644 MB INT8 download); runs ESM-2 once per generation before the 50-step SE(3) flow loop.',
     ],
   },
+
+  'admet-ai-webgpu': {
+    id: 'admet-ai-webgpu',
+    adapterId: 'admet-ai',
+    displayName: 'ADMET-AI',
+    status: 'live',
+    activePrecisionId: 'fp16',
+    precisions: [
+      {
+        id: 'fp16',
+        label: 'FP16',
+        quantizationDetail:
+          '10-model Chemprop v2 D-MPNN ensemble (5 classification × 31 tasks + 5 regression × 10 tasks; 6 shards, 6.50 MB; F16 weights with F32 accumulation)',
+        approxSizeMB: 6.5,
+        parityVsPytorchFp32: {
+          metric: 'WebGPU 41-endpoint output relRMS vs PyTorch FP32',
+          value: '4.317e-5 (weight relRMS 2.100e-4; maxAbsErr 7.469e-3)',
+          scope: 'All 41 ADMET endpoints across reference drug SMILES',
+          hardware: 'NVIDIA GB10 (ARM64), Chromium 1243 (Dawn Vulkan)',
+        },
+        latencyHint: '~4.6 ms warm (single molecule)',
+      },
+      {
+        id: 'int8',
+        label: 'INT8',
+        quantizationDetail:
+          'Symmetric per-output-row I8 weights + colocated F32 scales (2 shards, 3.31 MB)',
+        approxSizeMB: 3.3,
+        parityVsPytorchFp32: {
+          metric: 'WebGPU 41-endpoint output relRMS vs PyTorch FP32',
+          value: '2.167e-3 (weight relRMS 1.226e-2; maxAbsErr 3.487e-1 on PPBR_AZ scale)',
+          scope: 'All 41 ADMET endpoints across reference drug SMILES',
+          hardware: 'NVIDIA GB10 (ARM64), Chromium 1243 (Dawn Vulkan)',
+        },
+      },
+      {
+        id: 'fp32',
+        label: 'FP32',
+        quantizationDetail:
+          'Reference F32 Chemprop v2 ensemble (10 shards, 12.97 MB; bit-exact checkpoint reload)',
+        approxSizeMB: 13.0,
+        parityVsPytorchFp32: {
+          metric: 'WebGPU 41-endpoint output relRMS vs PyTorch FP32',
+          value: '< 1e-4 (bit-exact export round-trip, relRMS 0.000e+00)',
+          scope: 'All 41 ADMET endpoints across reference drug SMILES',
+          hardware: 'NVIDIA GB10 (ARM64), Chromium 1243 (Dawn Vulkan)',
+        },
+      },
+    ],
+    upstreamRepo: 'https://github.com/swansonk14/admet_ai',
+    upstreamCommit: 'c65bf0418e19c65d7228f9e40da5d0152aade756',
+    weightsRepo: 'https://huggingface.co/ramithuh/admet-ai-webgpu',
+    weightsRevision: 'cd5944faf439',
+    license: 'MIT (swansonk14/admet_ai · WebGPU port ramithuh/admet-ai-webgpu)',
+    citation:
+      'Swanson et al. (2024) ADMET-AI: a machine learning ADMET platform for evaluation of large-scale chemical libraries, Bioinformatics 40(7), btae416.',
+    limitations: [
+      'Accepts small-molecule SMILES strings; RDKit 2D physicochemical descriptors are not appended (uses the pure graph Chemprop v2 D-MPNN ensemble).',
+      'Predictions are statistical TDC-trained estimates and should not replace experimental ADMET assays.',
+    ],
+  },
+
+  'stab-ddg-webgpu': {
+    id: 'stab-ddg-webgpu',
+    adapterId: 'stab-ddg',
+    displayName: 'StaB-ddG',
+    status: 'live',
+    activePrecisionId: 'fp16',
+    precisions: [
+      {
+        id: 'fp16',
+        label: 'FP16',
+        quantizationDetail:
+          'ProteinMPNN-based StaB-ddG (1,660,485 params, 118 tensors, 1 shard, 3.36 MB per variant: stabddg / stability_finetuned; F16 weights decoded on GPU with F32 accumulation)',
+        approxSizeMB: 3.4,
+        parityVsPytorchFp32: {
+          metric: 'WebGPU traces/dG relRMS vs matching PyTorch (and FP16 vs FP32 ddG)',
+          value: '≤ 3.35e-6 vs matching oracle · 1.76e-4–4.30e-3 ddG relRMS vs FP32 (maxAbsDiff ≤ 0.0019 kcal/mol)',
+          scope: 'Binding & stability ΔΔG across small_complex, 1C1Y, 1AO7',
+          hardware: 'NVIDIA GB10 (ARM64), Chromium 1243 (Dawn Vulkan)',
+        },
+        latencyHint: 'Antithetic MC (20 samples, noise 0.1 Å)',
+      },
+      {
+        id: 'int8',
+        label: 'INT8',
+        quantizationDetail:
+          'Symmetric per-output-row I8 weights + colocated F32 scales (1 shard, 1.75 MB per variant)',
+        approxSizeMB: 1.8,
+        parityVsPytorchFp32: {
+          metric: 'WebGPU traces/dG relRMS vs matching PyTorch (and INT8 vs FP32 ddG)',
+          value: '≤ 3.35e-6 vs matching oracle · 2.40e-2–1.71e-1 ddG relRMS vs FP32 (maxAbsDiff ≤ 0.173 kcal/mol)',
+          scope: 'Binding & stability ΔΔG across small_complex, 1C1Y, 1AO7',
+          hardware: 'NVIDIA GB10 (ARM64), Chromium 1243 (Dawn Vulkan)',
+        },
+      },
+      {
+        id: 'fp32',
+        label: 'FP32',
+        quantizationDetail:
+          'Reference F32 weights (1 shard, 6.65 MB per variant); exact PyTorch reload',
+        approxSizeMB: 6.7,
+        parityVsPytorchFp32: {
+          metric: 'WebGPU traces/dG relRMS vs PyTorch FP32',
+          value: '≤ 3.35e-6 across encoder, decoder, log_probs & dG',
+          scope: 'Binding & stability ΔΔG across small_complex, 1C1Y, 1AO7',
+          hardware: 'NVIDIA GB10 (ARM64), Chromium 1243 (Dawn Vulkan)',
+        },
+      },
+    ],
+    upstreamRepo: 'https://github.com/LDeng0205/StaB-ddG',
+    upstreamCommit: 'b19a5d72637a6b581b16f38af39383658e5ae1a5',
+    weightsRepo: 'https://huggingface.co/ramithuh/stab-ddg-webgpu',
+    weightsRevision: 'd94bd1d5a15d',
+    license: 'MIT (StaB-ddG · WebGPU port ramithuh/stab-ddg-webgpu)',
+    citation:
+      'StaB-ddG: ProteinMPNN-based zero-shot & fine-tuned prediction of protein–protein binding and folding ΔΔG.',
+    limitations: [
+      'Mutation indices use 1-based positions within each parsed chain sequence (matching upstream PPIDataset.mutations_to_seq), not PDB author residue numbers when chains have gaps.',
+      'Backbone-only estimator (N, Cα, C, O); does not model explicit sidechain repacking or non-protein ligands.',
+    ],
+  },
+
+  'palm-webgpu': {
+    id: 'palm-webgpu',
+    adapterId: 'palm',
+    displayName: 'PALM',
+    status: 'live',
+    activePrecisionId: 'fp16',
+    precisions: [
+      {
+        id: 'fp16',
+        label: 'FP16',
+        quantizationDetail:
+          'ESM-2 8M + 5-fold LightAttention ensemble (PALM / PALM_NNK: 25.3 MB; PALM_NNK_OH OneHot: 0.06 MB; F16 weights with F32 accumulation)',
+        approxSizeMB: 25.3,
+        parityVsPytorchFp32: {
+          metric: 'WebGPU seq_score / residue_scores relRMS vs PyTorch FP32',
+          value: 'seq_score 9.338e-5 · residue_scores 1.739e-4 (worst max|Δ| 5.113e-5)',
+          scope: 'PALM, PALM_NNK & PALM_NNK_OH across WaltzDB / IAPP / KLVFFAE fixtures',
+          hardware: 'NVIDIA GB10 (ARM64), Chromium 1243 (Dawn Vulkan)',
+        },
+        latencyHint: 'Single GPU submission for embedder + all 5 folds',
+      },
+      {
+        id: 'int8',
+        label: 'INT8',
+        quantizationDetail:
+          'Symmetric per-channel I8 weights + colocated F32 scales (PALM / PALM_NNK: 12.8 MB; PALM_NNK_OH: 0.04 MB)',
+        approxSizeMB: 12.8,
+        parityVsPytorchFp32: {
+          metric: 'WebGPU seq_score / residue_scores relRMS vs PyTorch FP32',
+          value: 'seq_score 4.168e-2 · residue_scores 4.601e-2 (binary calls unchanged on all fixtures)',
+          scope: 'PALM, PALM_NNK & PALM_NNK_OH across WaltzDB / IAPP / KLVFFAE fixtures',
+          hardware: 'NVIDIA GB10 (ARM64), Chromium 1243 (Dawn Vulkan)',
+        },
+        caveat: 'Size/quality trade-off (~2× smaller than FP16); use FP16 for tightest probability parity.',
+      },
+    ],
+    upstreamRepo: 'https://github.com/novonordisk-research/PALM',
+    upstreamCommit: '8cf063e614c920baf0398fbafdc4b5b19c9c0a87',
+    weightsRepo: 'https://huggingface.co/ramithuh/palm-webgpu',
+    weightsRevision: 'c82deba84ae5',
+    license: 'MIT (novonordisk-research/PALM · facebook/esm2_t6_8M_UR50D · WebGPU port ramithuh/palm-webgpu)',
+    citation:
+      'PALM: Peptide Amyloidogenicity prediction with LightAttention Models (Novo Nordisk Research).',
+    limitations: [
+      'Hosted on Hugging Face in FP16 (default) and INT8 precisions across PALM (WaltzDB), PALM_NNK (CANYA), and PALM_NNK_OH (OneHot).',
+      'Faithfully reproduces upstream ESM-2 [:seq_len] slicing and eval-mode token_dropout scaling for exact parity with upstream inference.py.',
+    ],
+  },
+
+  'ablang2-webgpu': {
+    id: 'ablang2-webgpu',
+    adapterId: 'ablang2',
+    displayName: 'AbLang2 / TCRLang',
+    status: 'live',
+    activePrecisionId: 'int8',
+    precisions: [
+      {
+        id: 'int8',
+        label: 'INT8',
+        quantizationDetail:
+          '44.81M-parameter 12-layer RoPE/SwiGLU paired LM (2 shards, 45.47 MB per variant: ablang2-paired / tcrlang-paired; symmetric per-row I8 + F32 scales & LayerNorm)',
+        approxSizeMB: 45.5,
+        parityVsPytorchFp32: {
+          metric: 'Output relRMS & Pearson r across all Mode Matrix tasks vs PyTorch FP32',
+          value: 'relRMS 1.35e-3–6.13e-2 · min Pearson r 0.997899 (GPU vs matching oracle < 1e-4)',
+          scope: 'rescoding, seqcoding, likelihood, probability, restore, confidence, pll, cdr_llr on ablang2-paired & tcrlang-paired',
+          hardware: 'NVIDIA GB10 (ARM64), Chromium 1243 (Dawn Vulkan)',
+        },
+      },
+      {
+        id: 'fp16',
+        label: 'FP16',
+        quantizationDetail:
+          '44.81M-parameter 12-layer RoPE/SwiGLU paired LM in F16 (4 shards, 89.86 MB per variant; F32 LayerNorm eps=1e-12 & accumulation)',
+        approxSizeMB: 89.9,
+        parityVsPytorchFp32: {
+          metric: 'Output relRMS & Pearson r across all Mode Matrix tasks vs PyTorch FP32',
+          value: 'relRMS 1.06e-5–1.17e-3 · min Pearson r 0.999999 (GPU vs matching oracle < 1e-4)',
+          scope: 'rescoding, seqcoding, likelihood, probability, restore, confidence, pll, cdr_llr on ablang2-paired & tcrlang-paired',
+          hardware: 'NVIDIA GB10 (ARM64), Chromium 1243 (Dawn Vulkan)',
+        },
+      },
+    ],
+    upstreamRepo: 'https://github.com/oxpig/AbLang2',
+    upstreamCommit: '586af3083c32b5fb2f0a1c855f2ad4f1cad15ec3',
+    weightsRepo: 'https://huggingface.co/ramithuh/ablang2-webgpu',
+    weightsRevision: 'f8d2fc71bd47',
+    license: 'BSD-3-Clause (oxpig/AbLang2 · WebGPU port ramithuh/ablang2-webgpu)',
+    citation:
+      'Olsen, Moal & Deane (2024) Addressing the antibody germline bias and its effect on language models for improved antibody design, Bioinformatics 40(11), btae618.',
+    limitations: [
+      'Hosted on Hugging Face in INT8 (default, ~45.5 MB) and FP16 (~89.9 MB) for both ablang2-paired (VH|VL) and tcrlang-paired (α|β).',
+      'Sequence-only paired language model; ANARCI/HMMER alignment (align=True) is not bundled.',
+      'In cdr_llr mode, native AbLang2 amino-acid columns (MRHKDESTNQCGPAVIFYWL) are automatically reordered to canonical alphabetical order (ACDEFGHIKLMNPQRSTVWY).',
+    ],
+  },
 };
 
 for (const card of Object.values(MODEL_CARDS)) {
