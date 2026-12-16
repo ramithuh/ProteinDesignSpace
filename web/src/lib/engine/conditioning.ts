@@ -4400,6 +4400,7 @@ export const LOCALFOLD_AF3_MODELS: ReadonlySet<string> = new Set([
   'protenix2',
   'opendde',
   'mol1',
+  'nucleo1',
   'intellifold2',
   'af3',
 ]);

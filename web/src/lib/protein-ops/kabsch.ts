@@ -240,10 +240,39 @@ function weightedKabsch(
 }
 
 /**
- * Kabsch-align `mobile` Cα coords [n*3] onto `target` Cα coords [n*3].
+ * US-align RNA d0(L) normalization scale for RNA TM-score (Zhang et al., Nature Methods 2022).
+ * Matches Nucleo & colabfold-js `tmScoreRnaD0`.
+ */
+export function computeRnaTmD0(n: number): number {
+  if (n < 12) return 0.3;
+  if (n < 16) return 0.4;
+  if (n < 20) return 0.5;
+  if (n < 24) return 0.6;
+  if (n < 30) return 0.7;
+  return 0.6 * Math.sqrt(n - 0.5) - 2.5;
+}
+
+export interface KabschAlignOptions {
+  /** Use US-align RNA d0 when superposing nucleic acid structures (`'rna'` or `'dna'`). */
+  polymerType?: 'protein' | 'rna' | 'dna' | 'mixed';
+}
+
+export interface GeometryStatsOptions {
+  /** Polymer classification (`'rna'` / `'dna'` uses 8.0 Å trace chain-break threshold and skips protein helix/sheet SS%). */
+  polymerType?: 'protein' | 'rna' | 'dna' | 'mixed';
+  /** Per-residue polymer classification aligned 1:1 with `caCoords` for mixed protein+nucleic complexes. */
+  residueKinds?: readonly ('protein' | 'rna' | 'dna')[];
+}
+
+/**
+ * Kabsch-align `mobile` Cα (or nucleic C1'/C4'/P trace) coords [n*3] onto `target` coords [n*3].
  * Also computes sequence-order TM-score with iterative weighting refinement.
  */
-export function kabschAlign(mobile: Float32Array, target: Float32Array): KabschResult {
+export function kabschAlign(
+  mobile: Float32Array,
+  target: Float32Array,
+  options?: KabschAlignOptions,
+): KabschResult {
   const n = Math.floor(Math.min(mobile.length, target.length) / 3);
   if (n < 3) {
     return {
@@ -259,8 +288,9 @@ export function kabschAlign(mobile: Float32Array, target: Float32Array): KabschR
   const { R, t } = weightedKabsch(mobile, target);
   const aligned = new Float32Array(n * 3);
   let sqSum = 0;
-  const d0 = n > 21 ? 1.24 * Math.cbrt(n - 15) - 1.8 : 0.5;
-  const d0Sq = Math.max(0.25, d0 * d0);
+  const isNucleic = options?.polymerType === 'rna' || options?.polymerType === 'dna';
+  const d0 = isNucleic ? computeRnaTmD0(n) : (n > 21 ? 1.24 * Math.cbrt(n - 15) - 1.8 : 0.5);
+  const d0Sq = isNucleic ? Math.max(0.09, d0 * d0) : Math.max(0.25, d0 * d0);
   let tmSum = 0;
 
   for (let i = 0; i < n; i++) {
@@ -1194,12 +1224,13 @@ export function applyTransformToPdb(
   return out.join('\n');
 }
 
-/** Fast Cα-only geometric quality & secondary structure estimator (P-SEA-inspired). */
+/** Fast Cα / nucleic trace geometric quality & secondary structure estimator (P-SEA-inspired). */
 export function computeGeometryStats(
   caCoords: Float32Array,
   chainIds?: readonly string[],
   resNums?: readonly number[],
   insCodes?: readonly string[],
+  options?: GeometryStatsOptions,
 ): GeometryStats {
   const L = Math.floor(caCoords.length / 3);
   if (L === 0) {
@@ -1208,18 +1239,24 @@ export function computeGeometryStats(
   const hasChains = Boolean(chainIds && chainIds.length === L);
   const hasResNums = Boolean(resNums && resNums.length === L);
   const hasInsCodes = Boolean(insCodes && insCodes.length === L);
-  const sameChain = (i: number, j: number): boolean => !hasChains || chainIds![i] === chainIds![j];
+  const hasResidueKinds = Boolean(options?.residueKinds && options.residueKinds.length === L);
+  const defaultNucleic = options?.polymerType === 'rna' || options?.polymerType === 'dna';
+  const isNucleicAt = (i: number): boolean =>
+    hasResidueKinds ? options!.residueKinds![i] !== 'protein' : defaultNucleic;
+  const sameChain = (i: number, j: number): boolean =>
+    (!hasChains || chainIds![i] === chainIds![j]) && isNucleicAt(i) === isNucleicAt(j);
   const isBonded = (i: number): boolean => {
     if (!sameChain(i, i + 1)) return false;
     if (!hasResNums) return true;
     const dr = resNums![i + 1] - resNums![i];
     if (dr === 1) return true;
     // Insertion-code neighbors (e.g. 100 -> 100A -> 100B): treat as bonded when
-    // insCodes differ or Cα-Cα distance is within peptide bond range (<= 4.5 Å).
+    // insCodes differ or trace distance is within polymer bond range (<= 4.5 Å protein, <= 8.0 Å nucleic).
     if (dr === 0) {
       if (hasInsCodes && insCodes![i + 1] !== insCodes![i]) return true;
       const d = dist(caCoords, i, i + 1);
-      if (Number.isFinite(d) && d <= 4.5) return true;
+      const maxBond = isNucleicAt(i) ? 8.0 : 4.5;
+      if (Number.isFinite(d) && d <= maxBond) return true;
     }
     return false;
   };
@@ -1253,7 +1290,11 @@ export function computeGeometryStats(
     );
     distSum += d;
     bondedPairs++;
-    if (d > 4.5 || d < 2.8) chainBreaks++;
+    if (isNucleicAt(i)) {
+      if (d > 8.0 || d < 2.0) chainBreaks++;
+    } else if (d > 4.5 || d < 2.8) {
+      chainBreaks++;
+    }
   }
   const meanCaDist = bondedPairs > 0 ? distSum / bondedPairs : 0;
 
@@ -1292,11 +1333,13 @@ export function computeGeometryStats(
     contigRun[i] = isBonded(i) ? contigRun[i + 1] + 1 : 0;
   }
 
-  // Fast Cα distance-based SS estimate: i..i+3 ~5.0-6.0Å & i..i+4 ~5.5-7.0Å => helix;
-  // extended i..i+2 ~6.0-7.4Å & i..i+3 ~8.8-11.2Å => strand.
+  // Fast Cα distance-based SS estimate (protein residues only; skipped for RNA/DNA).
+  let proteinCount = 0;
   let helix = 0;
   let sheet = 0;
   for (let i = 0; i < L; i++) {
+    if (isNucleicAt(i)) continue;
+    proteinCount++;
     const d2 = contigRun[i] >= 2 ? dist(caCoords, i, i + 2) : 0;
     const d3 = contigRun[i] >= 3 ? dist(caCoords, i, i + 3) : 0;
     const d4 = contigRun[i] >= 4 ? dist(caCoords, i, i + 4) : 0;
@@ -1306,9 +1349,9 @@ export function computeGeometryStats(
       sheet++;
     }
   }
-  const helixPct = (100 * helix) / L;
-  const sheetPct = (100 * sheet) / L;
-  const coilPct = Math.max(0, 100 - helixPct - sheetPct);
+  const helixPct = proteinCount > 0 ? (100 * helix) / proteinCount : 0;
+  const sheetPct = proteinCount > 0 ? (100 * sheet) / proteinCount : 0;
+  const coilPct = proteinCount > 0 ? Math.max(0, 100 - helixPct - sheetPct) : 0;
 
   return { length: L, rg, meanCaDist, chainBreaks, clashes, helixPct, sheetPct, coilPct };
 }

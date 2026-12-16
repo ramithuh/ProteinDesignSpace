@@ -676,21 +676,63 @@ const MULTICHAIN_RFD4_PRESETS = new Set(['ppi_pdl1', 'yaml_5o45_binder']);
 const LIGAND_RFD4_PRESETS = new Set(['sm_sam']);
 const DNA_RFD4_PRESETS = new Set(['dna_7m5w']);
 
-/** Split a FASTA or raw sequence entry on `:` or `/` into per-chain amino acid strings. */
-export function splitMultiChainSequence(rawSeq: string): {
+/** Split a FASTA or raw sequence entry on `:` or `/` into per-chain biopolymer strings and kinds. */
+export function splitMultiChainSequence(
+  rawSeq: string,
+  polymerMode: 'auto' | 'protein' | 'rna' | 'dna' = 'auto',
+): {
   concatenated: string;
   chains: string[];
   chainLengths: number[];
+  chainKinds: Array<'protein' | 'rna' | 'dna'>;
+  polymerType: 'protein' | 'rna' | 'dna' | 'mixed';
 } {
-  const parts = rawSeq
+  const rawParts = rawSeq
     .split(/[:/]+/)
-    .map((p) => p.replace(/[^ACDEFGHIKLMNPQRSTVWY]/gi, '').toUpperCase())
+    .map((p) => p.replace(/\s+/g, '').toUpperCase())
     .filter((p) => p.length > 0);
-  const concatenated = parts.join('');
+  const chains: string[] = [];
+  const chainKinds: Array<'protein' | 'rna' | 'dna'> = [];
+  for (const part of rawParts) {
+    let kind: 'protein' | 'rna' | 'dna';
+    let cleaned: string;
+    if (polymerMode === 'rna') {
+      kind = 'rna';
+      cleaned = part.replace(/[^ACGU]/g, '');
+    } else if (polymerMode === 'dna') {
+      kind = 'dna';
+      cleaned = part.replace(/[^ACGT]/g, '');
+    } else if (polymerMode === 'protein') {
+      kind = 'protein';
+      cleaned = part.replace(/[^ACDEFGHIKLMNPQRSTVWY]/g, '');
+    } else if (part.includes('U') && /^[ACGU]+$/.test(part)) {
+      kind = 'rna';
+      cleaned = part;
+    } else {
+      kind = 'protein';
+      cleaned = part.replace(/[^ACDEFGHIKLMNPQRSTVWY]/g, '');
+    }
+    if (cleaned.length > 0) {
+      chains.push(cleaned);
+      chainKinds.push(kind);
+    }
+  }
+  const concatenated = chains.join('');
+  const uniqueKinds = new Set(chainKinds);
+  const polymerType: 'protein' | 'rna' | 'dna' | 'mixed' =
+    uniqueKinds.size > 1
+      ? 'mixed'
+      : uniqueKinds.size === 1
+        ? chainKinds[0]
+        : polymerMode === 'auto'
+          ? 'protein'
+          : polymerMode;
   return {
     concatenated,
-    chains: parts,
-    chainLengths: parts.map((p) => p.length),
+    chains,
+    chainLengths: chains.map((p) => p.length),
+    chainKinds,
+    polymerType,
   };
 }
 
@@ -1395,25 +1437,38 @@ function inferNodeOutputProfile(
     }
   } else if (node.adapterId === 'sequence-input') {
     const raw = String(node.params.sequence ?? '').trim();
+    const rawPoly = String(node.params.polymerType ?? 'auto').trim().toLowerCase();
+    const polyMode: 'auto' | 'protein' | 'rna' | 'dna' =
+      rawPoly === 'protein' || rawPoly === 'rna' || rawPoly === 'dna' ? rawPoly : 'auto';
     const blocks = raw.includes('>')
       ? raw.split(/^>/m).filter((b) => b.trim().length > 0).map((b) => b.split('\n').slice(1).join(''))
       : [raw];
     let maxChains = 1;
     let maxLen = 0;
     let dnaFlag = false;
+    const entities = new Set<BioEntityKind>();
+    let proteinChains = 0;
     for (const blk of blocks) {
-      const split = splitMultiChainSequence(blk);
+      const split = splitMultiChainSequence(blk, polyMode);
       if (split.chains.length > maxChains) maxChains = split.chains.length;
       if (split.concatenated.length > maxLen) maxLen = split.concatenated.length;
-      if (looksLikePureDna(split.concatenated)) dnaFlag = true;
+      for (const k of split.chainKinds) {
+        entities.add(k);
+        if (k === 'protein') proteinChains++;
+      }
+      if (polyMode !== 'rna' && polyMode !== 'dna' && split.polymerType === 'protein' && looksLikePureDna(split.concatenated)) {
+        dnaFlag = true;
+      }
     }
+    if (entities.size === 0) entities.add(polyMode === 'rna' ? 'rna' : polyMode === 'dna' ? 'dna' : 'protein');
     profile = {
-      entities: new Set<BioEntityKind>(['protein']),
+      entities,
       stoichiometry: maxChains > 1 ? 'multimer' : 'monomer',
       chainCount: maxChains,
+      ...(entities.has('protein') ? { proteinChainCount: Math.max(1, proteinChains) } : { proteinChainCount: 0 }),
       estimatedTokens: maxLen,
       looksLikeDnaSequence: dnaFlag,
-      fromNaturalProtein: true,
+      fromNaturalProtein: entities.has('protein'),
     };
   } else if (node.adapterId === 'rfd4-proteina') {
     const mode = String(node.params.mode ?? 'unconditional');

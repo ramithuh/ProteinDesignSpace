@@ -30,7 +30,7 @@ All neural inference executes locally in sequential, VRAM-isolated Dedicated Web
 | **Sequence** | **Proton-PottsMPNN** | pH-aware Potts sequence design & scoring over explicit protonation states (30-token v6 vocabulary, pH-selective block descent on `(1−λ)·z(E_global) + λ·z(Σ(E_P − E_D))`, per-centre `E_P`/`E_D`/`ΔE` & per-residue site energies) | [`ramithuh/proton-pottsmpnn-webgpu`](https://huggingface.co/ramithuh/proton-pottsmpnn-webgpu) | MIT / BSD-3-Clause |
 | **Sequence** | **AntiFold & ESM-IF1** | Antibody CDR inverse folding & GVP-Transformer inverse folding | [`ramithuh/antifold-esmif1-webgpu`](https://huggingface.co/ramithuh/antifold-esmif1-webgpu) | BSD-3 / MIT |
 | **Sequence** | **EvoDiff-Seq (38M)** | MSA-free order-agnostic discrete sequence diffusion & inpainting | [`ramithuh/evodiff-webgpu`](https://huggingface.co/ramithuh/evodiff-webgpu) | MIT / CC-BY-4.0 |
-| **Prediction** | **LocalFold Suite** | AF2, AF2-Multimer, AF3*, Boltz-2, RF3, Protenix-v2, OpenFold 3, IntelliFold 2, OpenDDE, Mol1, ESMFold2 | [`sokrypton/localfold`](https://github.com/sokrypton/localfold) | Beer-Ware (code) · Apache-2.0 / MIT / CC-BY-4.0 (*AF3 non-commercial) |
+| **Prediction** | **LocalFold Suite** | AF2, AF2-Multimer, AF3*, Boltz-2, RF3, Protenix-v2, OpenFold 3, Nucleo (RNA 3D), IntelliFold 2, OpenDDE, Mol1, ESMFold2 | [`sokrypton/localfold`](https://github.com/sokrypton/localfold) · [`ramithuh/nucleo1-webgpu`](https://huggingface.co/ramithuh/nucleo1-webgpu) | Beer-Ware (code) · Apache-2.0 / MIT / CC-BY-4.0 (*AF3 non-commercial) |
 | **Property** | **ThermoMPNN** | Full L×20 site-saturation ΔΔG stability scan & 3D B-factor painting | [`ramithuh/thermompnn-webgpu`](https://huggingface.co/ramithuh/thermompnn-webgpu) | MIT |
 | **Property** | **ESM-C 300M** | Zero-shot L×20 LLR fitness heatmap, pseudo-perplexity & masked fill | [`ramithuh/esmc-webgpu`](https://huggingface.co/ramithuh/esmc-webgpu) | MIT |
 | **Property** | **Dyna-1** | Millisecond conformational exchange & flexibility prediction | [`ramithuh/dyna1-webgpu`](https://huggingface.co/ramithuh/dyna1-webgpu) | MIT / ESM-3 Open |
@@ -85,6 +85,7 @@ All neural inference executes locally in sequential, VRAM-isolated Dedicated Web
   - **OpenBind-0 / OpenFold 3** — OpenFold Consortium
   - **OpenDDE** — Aureka Research
   - **Mol-1** — Molence Bio
+  - **Nucleo (`nucleo_post_casp` v1.0.3)** — Stanford Das Lab, HHMI Janelia & NVIDIA · [`RNA-Structure-AI-HHMI/nucleo`](https://github.com/RNA-Structure-AI-HHMI/nucleo) (Apache-2.0; Protenix v1.0.0 backbone by ByteDance, Apache-2.0; WebGPU INT5-g32 weights [`ramithuh/nucleo1-webgpu`](https://huggingface.co/ramithuh/nucleo1-webgpu) @ `7a2c381f48b2`)
   - **IntelliFold 2** — intelligenAI
   - **ESMFold2** — Chan Zuckerberg Biohub / EvolutionaryScale (folding trunk & ESM-C) with confidence head trained by **Synthyra**
 

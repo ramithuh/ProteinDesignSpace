@@ -24,7 +24,11 @@ import {
   resolveGninaLigandSource,
 } from '$lib/protein-ops/gnina-prep';
 import { getBenchmarkById } from './benchmarks';
-import { sanitizeEvoDiffFixedSequence, validateSequenceText } from './param-validation';
+import {
+  normalizeSequencePolymerMode,
+  sanitizeEvoDiffFixedSequence,
+  validateSequenceText,
+} from './param-validation';
 import {
   selectFoldWorkItems,
   splitMultiChainSequence,
@@ -628,25 +632,30 @@ function tryMaterializeLocalPdbInputSequences(
 function tryMaterializeLocalSequenceInput(node: WorkflowNode): SequenceSet | null {
   const raw = String(node.params.sequence ?? '').trim();
   if (!raw) return null;
-  if (validateSequenceText(raw).status === 'error') return null;
+  const polyMode = normalizeSequencePolymerMode(node.params.polymerType);
+  if (validateSequenceText(raw, polyMode).status === 'error') return null;
   const candidates: SequenceSet['candidates'] = [];
+  const allKinds = new Set<'protein' | 'rna' | 'dna'>();
   if (raw.includes('>')) {
     const blocks = raw.split(/^\s*>/m).filter((b) => b.trim().length > 0);
     const seenIds = new Set<string>();
     blocks.forEach((b, idx) => {
       const lines = b.split('\n');
       const baseHeader = lines[0].trim().split(/\s+/)[0] || `seq-${idx + 1}`;
-      const split = splitMultiChainSequence(lines.slice(1).join(''));
+      const split = splitMultiChainSequence(lines.slice(1).join(''), polyMode);
       if (split.concatenated.length >= 5) {
         let id = baseHeader;
         let suffix = 2;
         while (seenIds.has(id)) id = `${baseHeader}_${suffix++}`;
         seenIds.add(id);
+        for (const k of split.chainKinds) allKinds.add(k);
+        const hasNucleic = split.chainKinds.some((k) => k !== 'protein');
         candidates.push({
           id,
           key: id,
           sequence: split.concatenated,
           ...(split.chains.length > 1 ? { chainLengths: split.chainLengths } : {}),
+          ...(hasNucleic ? { polymerType: split.polymerType, chainKinds: split.chainKinds } : {}),
           score: null,
           globalScore: null,
           sourceModelId: 'sequence-input',
@@ -655,14 +664,17 @@ function tryMaterializeLocalSequenceInput(node: WorkflowNode): SequenceSet | nul
       }
     });
   } else {
-    const split = splitMultiChainSequence(raw);
+    const split = splitMultiChainSequence(raw, polyMode);
     if (split.concatenated.length >= 5) {
       const id = String(node.params.label || 'custom-seq-1');
+      for (const k of split.chainKinds) allKinds.add(k);
+      const hasNucleic = split.chainKinds.some((k) => k !== 'protein');
       candidates.push({
         id,
         key: id,
         sequence: split.concatenated,
         ...(split.chains.length > 1 ? { chainLengths: split.chainLengths } : {}),
+        ...(hasNucleic ? { polymerType: split.polymerType, chainKinds: split.chainKinds } : {}),
         score: null,
         globalScore: null,
         sourceModelId: 'sequence-input',
@@ -671,8 +683,15 @@ function tryMaterializeLocalSequenceInput(node: WorkflowNode): SequenceSet | nul
     }
   }
   if (candidates.length === 0) return null;
+  const setPolymerType: 'protein' | 'rna' | 'dna' | 'mixed' | undefined =
+    allKinds.size > 1
+      ? 'mixed'
+      : allKinds.size === 1 && !allKinds.has('protein')
+        ? [...allKinds][0]
+        : undefined;
   return {
     kind: 'SequenceSet',
+    ...(setPolymerType ? { polymerType: setPolymerType } : {}),
     id: `seqin-${fnv1a(JSON.stringify(candidates))}`,
     parentStructureId: 'none',
     sourceStructureId: 'none',

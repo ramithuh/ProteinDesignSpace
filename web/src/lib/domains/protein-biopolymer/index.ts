@@ -116,12 +116,25 @@ const PROTEIN_PORT_TYPES: PortTypeDescriptor[] = [
         kind: art.kind,
         foldCount: folds.length,
         topMeanPlddt: typeof top?.meanPlddt === 'number' ? top.meanPlddt : null,
+        ...(typeof top?.ptmRna === 'number' && Number.isFinite(top.ptmRna)
+          ? { topPtmRna: top.ptmRna }
+          : {}),
       };
     },
     formatNodeFooterKpi: (art) => {
       const p = payloadOf(art);
       const folds = Array.isArray(p.folds) ? p.folds : [];
       const top = folds[0] as Record<string, unknown> | undefined;
+      if (typeof top?.ptmRna === 'number' && Number.isFinite(top.ptmRna)) {
+        const plddtStr =
+          typeof top?.meanPlddt === 'number' && Number.isFinite(top.meanPlddt)
+            ? ` · pLDDT ${top.meanPlddt.toFixed(1)}`
+            : '';
+        return {
+          text: `pTM_RNA ${top.ptmRna.toFixed(2)}${plddtStr}`,
+          tone: top.ptmRna >= 0.6 ? 'ok' : top.ptmRna >= 0.45 ? 'neutral' : 'warn',
+        };
+      }
       if (typeof top?.meanPlddt === 'number' && Number.isFinite(top.meanPlddt)) {
         return {
           text: `pLDDT ${top.meanPlddt.toFixed(1)}`,

@@ -86,7 +86,7 @@ describe('engine/llms-txt', () => {
     }
   });
 
-  it('documents all FLOW_MODEL_ALIASES, LOCALFOLD_MODEL_ALIASES, 21 LocalFold checkpoints, 3 MPNN variants, and 8 presets', () => {
+  it('documents all FLOW_MODEL_ALIASES, LOCALFOLD_MODEL_ALIASES, 22 LocalFold checkpoints, 3 MPNN variants, and 8 presets', () => {
     const text = generateLlmsTxt();
 
     for (const alias of Object.keys(FLOW_MODEL_ALIASES)) {
@@ -96,7 +96,7 @@ describe('engine/llms-txt', () => {
       expect(text).toContain(alias);
     }
 
-    expect(LOCALFOLD_MODEL_OPTIONS).toHaveLength(21);
+    expect(LOCALFOLD_MODEL_OPTIONS).toHaveLength(22);
     for (const opt of LOCALFOLD_MODEL_OPTIONS) {
       expect(text).toContain(opt.id);
     }

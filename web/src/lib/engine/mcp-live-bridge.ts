@@ -172,6 +172,7 @@ export function summarizeArtifactForMcp(artifact: CanonicalArtifact): Record<str
         sequence: cand.sequence.length > 160 ? `${cand.sequence.slice(0, 160)}…` : cand.sequence,
         meanPlddt: roundNum(cand.meanPlddt, 2),
         ptm: roundNum(cand.ptm, 4),
+        ...(cand.ptmRna !== undefined && cand.ptmRna !== null ? { ptmRna: roundNum(cand.ptmRna, 4) } : {}),
         iptm: roundNum(cand.iptm, 4),
         ipsae: roundNum(cand.ipsae, 4),
         executionTier: cand.provenance?.executionTier,

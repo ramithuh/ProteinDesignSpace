@@ -121,7 +121,13 @@ export async function materializePdbInputNode(
   if (parsed.nResidues > 0) summaryParts.push(`L=${parsed.nResidues}`);
   if (parsed.diagnostics.ligandNames.length > 0) summaryParts.push(parsed.diagnostics.ligandNames.join('+'));
   if (parsed.diagnostics.nucleicAcidChains.length > 0) {
-    summaryParts.push(`DNA(${parsed.diagnostics.nucleicAcidChains.join(',')})`);
+    const rna = parsed.diagnostics.rnaChains ?? [];
+    const dna = parsed.diagnostics.dnaChains ?? [];
+    if (rna.length > 0) summaryParts.push(`RNA(${rna.join(',')})`);
+    if (dna.length > 0) summaryParts.push(`DNA(${dna.join(',')})`);
+    if (rna.length === 0 && dna.length === 0) {
+      summaryParts.push(`DNA(${parsed.diagnostics.nucleicAcidChains.join(',')})`);
+    }
   }
   const summaryTag = summaryParts.join(' · ') || 'context';
 

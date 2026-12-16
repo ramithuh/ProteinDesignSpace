@@ -1,10 +1,10 @@
 // Layer 3 Plugin CPU Runner — sequence-input
 // Pure CPU materializer shared by ExecutionScheduler and instant live preview.
 
-import { validateSequenceText } from '$lib/engine/param-validation';
+import { normalizeSequencePolymerMode, validateSequenceText } from '$lib/engine/param-validation';
 import { splitMultiChainSequence } from '$lib/engine/bio-capabilities';
 import { fnv1a } from '$lib/kernel/hash-utils';
-import type { CanonicalArtifact, SequenceSet, WorkflowNode } from '$lib/engine/types';
+import type { CanonicalArtifact, SequenceCandidate, SequenceSet, WorkflowNode } from '$lib/engine/types';
 
 /**
  * Pure CPU materializer for a `sequence-input` node.
@@ -13,37 +13,33 @@ import type { CanonicalArtifact, SequenceSet, WorkflowNode } from '$lib/engine/t
 export function materializeSequenceInputNode(node: WorkflowNode): SequenceSet {
   const raw = String(node.params.sequence ?? '').trim();
   if (!raw) throw new Error('Sequence Input is empty');
-  const seqCheck = validateSequenceText(raw);
+  const polymerMode = normalizeSequencePolymerMode(node.params.polymerType);
+  const seqCheck = validateSequenceText(raw, polymerMode);
   if (seqCheck.status === 'error') {
     throw new Error(seqCheck.message);
   }
-  const candidates: Array<{
-    id: string;
-    key: string;
-    sequence: string;
-    chainLengths?: number[];
-    score: null;
-    globalScore: null;
-    sourceModelId: string;
-    sourceStructureId: string;
-  }> = [];
+  const candidates: SequenceCandidate[] = [];
+  const allKinds = new Set<'protein' | 'rna' | 'dna'>();
   if (raw.includes('>')) {
     const blocks = raw.split(/^\s*>/m).filter((b) => b.trim().length > 0);
     const seenIds = new Set<string>();
     blocks.forEach((b, idx) => {
       const lines = b.split('\n');
       const baseHeader = lines[0].trim().split(/\s+/)[0] || `seq-${idx + 1}`;
-      const split = splitMultiChainSequence(lines.slice(1).join(''));
+      const split = splitMultiChainSequence(lines.slice(1).join(''), polymerMode);
       if (split.concatenated.length >= 5) {
         let id = baseHeader;
         let suffix = 2;
         while (seenIds.has(id)) id = `${baseHeader}_${suffix++}`;
         seenIds.add(id);
+        for (const k of split.chainKinds) allKinds.add(k);
+        const hasNucleic = split.chainKinds.some((k) => k !== 'protein');
         candidates.push({
           id,
           key: id,
           sequence: split.concatenated,
           ...(split.chains.length > 1 ? { chainLengths: split.chainLengths } : {}),
+          ...(hasNucleic ? { polymerType: split.polymerType, chainKinds: split.chainKinds } : {}),
           score: null,
           globalScore: null,
           sourceModelId: 'sequence-input',
@@ -52,14 +48,17 @@ export function materializeSequenceInputNode(node: WorkflowNode): SequenceSet {
       }
     });
   } else {
-    const split = splitMultiChainSequence(raw);
+    const split = splitMultiChainSequence(raw, polymerMode);
     if (split.concatenated.length >= 5) {
       const id = String(node.params.label || 'custom-seq-1');
+      for (const k of split.chainKinds) allKinds.add(k);
+      const hasNucleic = split.chainKinds.some((k) => k !== 'protein');
       candidates.push({
         id,
         key: id,
         sequence: split.concatenated,
         ...(split.chains.length > 1 ? { chainLengths: split.chainLengths } : {}),
+        ...(hasNucleic ? { polymerType: split.polymerType, chainKinds: split.chainKinds } : {}),
         score: null,
         globalScore: null,
         sourceModelId: 'sequence-input',
@@ -67,7 +66,13 @@ export function materializeSequenceInputNode(node: WorkflowNode): SequenceSet {
       });
     }
   }
-  if (candidates.length === 0) throw new Error('No valid amino acid sequences (>= 5 aa) found');
+  if (candidates.length === 0) throw new Error('No valid biopolymer sequences (>= 5 residues) found');
+  const setPolymerType: 'protein' | 'rna' | 'dna' | 'mixed' | undefined =
+    allKinds.size > 1
+      ? 'mixed'
+      : allKinds.size === 1 && !allKinds.has('protein')
+        ? [...allKinds][0]
+        : undefined;
   return {
     kind: 'SequenceSet',
     id: `seqin-${fnv1a(JSON.stringify(candidates))}`,
@@ -75,6 +80,7 @@ export function materializeSequenceInputNode(node: WorkflowNode): SequenceSet {
     sourceStructureId: 'none',
     sourceModelId: 'sequence-input',
     collectionKind: 'independent-candidates',
+    ...(setPolymerType ? { polymerType: setPolymerType } : {}),
     candidates,
   };
 }

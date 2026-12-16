@@ -201,7 +201,7 @@ export const localfoldAf2Plugin: ModelPlugin = {
   },
   catalog: {
     categoryId: 'fold',
-    conciseRole: 'Predict 3D structures (AlphaFold2, RF3, Boltz-2, AlphaFold 3 & more)',
+    conciseRole: 'Predict 3D structures (AlphaFold2, RF3, Boltz-2, Nucleo RNA, AlphaFold 3 & more)',
     searchKeywords: [
       'localfold',
       'alphafold',
@@ -217,6 +217,10 @@ export const localfoldAf2Plugin: ModelPlugin = {
       'protenix2',
       'opendde',
       'mol1',
+      'nucleo',
+      'nucleo1',
+      'rna',
+      'rna3d',
       'intellifold2',
       'esmfold2',
       'bioemu2',

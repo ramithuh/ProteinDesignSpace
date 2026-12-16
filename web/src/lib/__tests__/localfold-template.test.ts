@@ -204,13 +204,13 @@ function makeStructureArtifact(opts: { pdbText?: string; cifText?: string }): St
 // ---------------------------------------------------------------------------
 
 describe('LocalFold Template Support (M1)', () => {
-  it('classifies all 21 LocalFold models accurately and matches vendored AF3 dialect templatePolicyFor', async () => {
+  it('classifies all 22 LocalFold models accurately and matches vendored AF3 dialect templatePolicyFor', async () => {
     const [dialectMod, manifestsMod] = await Promise.all([
       importVendor('shared/af3/dialect.js'),
       importVendor('shared/bundles/manifests/index.js'),
     ]);
 
-    expect(LOCALFOLD_MODEL_OPTIONS).toHaveLength(21);
+    expect(LOCALFOLD_MODEL_OPTIONS).toHaveLength(22);
 
     const expectedFamily: Record<string, ReturnType<typeof localFoldTemplateFamily>> = {
       monomer: 'af2-monomer',
@@ -229,6 +229,7 @@ describe('LocalFold Template Support (M1)', () => {
       protenix2: 'af3',
       opendde: 'af3',
       mol1: 'af3',
+      nucleo1: 'none',
       intellifold2: 'af3',
       af3: 'af3',
       'ef2-fast-300m': 'none',
@@ -244,7 +245,9 @@ describe('LocalFold Template Support (M1)', () => {
     expect(localFoldTemplateFamily('unknown-model')).toBe('none');
 
     // Verify AF3 dialect policies against vendored templatePolicyFor(dialectFor(...))
-    for (const opt of LOCALFOLD_MODEL_OPTIONS.filter((m) => m.family === 'af3')) {
+    for (const opt of LOCALFOLD_MODEL_OPTIONS.filter(
+      (m) => m.family === 'af3' && isLocalFoldTemplateCapable(m.id),
+    )) {
       const bundle = manifestsMod.MODEL_BUNDLES[opt.id];
       const dialect = dialectMod.dialectFor(bundle.model);
       const vendorPolicy = dialectMod.templatePolicyFor(dialect);
@@ -254,6 +257,8 @@ describe('LocalFold Template Support (M1)', () => {
       expect(tsPolicy.altlocFirst).toBe(vendorPolicy.altloc === 'first');
       expect(tsPolicy.gapWhereNoAtoms).toBe(Boolean(dialect.templateGapWhereNoAtoms));
     }
+    // Verify template-free AF3 bundle (nucleo1) matches dialect.noTemplateEmbedder === true
+    expect(dialectMod.dialectFor(manifestsMod.MODEL_BUNDLES.nucleo1.model).noTemplateEmbedder).toBe(true);
 
     expect(suggestTemplateCapableModel('monomer-3')).toEqual({ modelId: 'monomer', label: 'AF2 Model 1' });
     expect(suggestTemplateCapableModel('monomer-4', { isMultimer: true })).toEqual({
@@ -683,7 +688,9 @@ describe('LocalFold Template Support (M1)', () => {
         .filter((l) => l.startsWith('ATOM  ')),
     ].join('\n');
 
-    const af3Models = LOCALFOLD_MODEL_OPTIONS.filter((m) => m.family === 'af3');
+    const af3Models = LOCALFOLD_MODEL_OPTIONS.filter(
+      (m) => m.family === 'af3' && isLocalFoldTemplateCapable(m.id),
+    );
     expect(af3Models).toHaveLength(8);
 
     const zn = ccdMod.parseCcdComponent([

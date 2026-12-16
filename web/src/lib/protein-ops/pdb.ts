@@ -12,6 +12,17 @@ export const BACKBONE_MASK_O = 1 << 3;
 
 export type BackboneAtomName = 'N' | 'CA' | 'C' | 'O';
 
+export type PolymerKind = 'protein' | 'rna' | 'dna';
+
+export interface ParseBackboneOptions {
+  /**
+   * Include nucleic acid residues (RNA/DNA, including common modified ribonucleotides) using
+   * representative trace atom `C1'` (fallback `C4'` -> `P`) into `caCoords`.
+   * Defaults to `false` to preserve strict protein-only Cα coordinates for protein-only tools.
+   */
+  includeNucleic?: boolean;
+}
+
 export interface BackboneAtomPresence {
   hasN: boolean;
   hasCA: boolean;
@@ -19,6 +30,8 @@ export interface BackboneAtomPresence {
   hasO: boolean;
   /** True when O in `backbone4Coords` was deterministically reconstructed from observed (N, CA, C). */
   oReconstructed?: boolean;
+  /** True when this entry represents a nucleic acid residue (RNA/DNA trace atom in `caCoords`). */
+  isNucleic?: boolean;
 }
 
 export interface SourceResidueId {
@@ -474,11 +487,43 @@ const WATER_RESNAMES = new Set([
   'ACT', 'ACY', 'DMS', 'DMSO', 'PEG', 'PG4', 'PGE', '1PE', 'PE4', 'P6G',
   'MPD', 'TRS', 'CIT', 'FMT', 'MES', 'EPE', 'HEP', 'IPA', 'BME', 'UNX',
 ]);
+const RNA_RESNAME_TO_1: Readonly<Record<string, string>> = {
+  A: 'A', C: 'C', G: 'G', U: 'U', I: 'G',
+  ADE: 'A', CYT: 'C', GUA: 'G', URA: 'U',
+  // Common modified RNA nucleotides
+  PSU: 'U', H2U: 'U', '5MU': 'U', '4SU': 'U',
+  OMG: 'G', OMC: 'C', M2G: 'G', '1MA': 'A', '5MC': 'C', '7MG': 'G',
+};
+const DNA_RESNAME_TO_1: Readonly<Record<string, string>> = {
+  DA: 'A', DC: 'C', DG: 'G', DT: 'T', DU: 'U', DI: 'G',
+  T: 'T', THY: 'T',
+};
 const NUCLEIC_RESNAMES = new Set([
-  'DA', 'DC', 'DG', 'DT', 'DU', 'DI',
-  'A', 'C', 'G', 'U', 'T', 'I',
-  'ADE', 'CYT', 'GUA', 'THY', 'URA',
+  ...Object.keys(RNA_RESNAME_TO_1),
+  ...Object.keys(DNA_RESNAME_TO_1),
 ]);
+const NUCLEIC_TRACE_ATOMS = new Set(["C1'", "C4'", 'P', "C3'", "O4'", "O2'"]);
+
+function normalizeNucleicAtomName(raw: string): string {
+  return raw.includes('*') ? raw.replace(/\*/g, "'") : raw;
+}
+
+function classifyNucleicResname(resName: string): 'rna' | 'dna' | null {
+  if (Object.hasOwn(DNA_RESNAME_TO_1, resName)) return 'dna';
+  if (Object.hasOwn(RNA_RESNAME_TO_1, resName)) return 'rna';
+  return null;
+}
+
+function nucleicOneLetter(resName: string): string {
+  return RNA_RESNAME_TO_1[resName] ?? DNA_RESNAME_TO_1[resName] ?? 'N';
+}
+
+function resolvePolymerType(kinds: readonly PolymerKind[]): 'protein' | 'rna' | 'dna' | 'mixed' | undefined {
+  if (kinds.length === 0) return undefined;
+  const set = new Set(kinds);
+  if (set.size === 1) return kinds[0];
+  return 'mixed';
+}
 
 export interface StructureParseDiagnostics {
   chainCount: number;
@@ -489,6 +534,10 @@ export interface StructureParseDiagnostics {
   omittedLigands?: string[];
   hasNucleicAcids: boolean;
   nucleicAcidChains: string[];
+  /** Nucleic acid chain IDs identified as RNA (`A/C/G/U` / modified ribonucleotides / `O2'`). */
+  rnaChains?: string[];
+  /** Nucleic acid chain IDs identified as DNA (`DA/DC/DG/DT/T`). */
+  dnaChains?: string[];
 }
 
 export function computeChainLengthsFromIds(chainIds: readonly string[]): number[] {
@@ -640,6 +689,12 @@ export interface ParsedStructure {
   atomPresence: BackboneAtomPresence[];
   /** Compact per-residue observed backbone bitmask (`BACKBONE_MASK_N/CA/C/O`). */
   observedBackboneMask: Uint8Array;
+  /** Coarse polymer classification of the parsed backbone (`'protein' | 'rna' | 'dna' | 'mixed'`). */
+  polymerType?: 'protein' | 'rna' | 'dna' | 'mixed';
+  /** Per-chain polymer classification keyed by chain ID. */
+  chainKinds?: Record<string, PolymerKind>;
+  /** Per-residue polymer classification aligned 1:1 with `caCoords` and `chainIds`. */
+  residueKinds?: PolymerKind[];
   pdbText: string;
   format: 'pdb' | 'mmcif';
   diagnostics: StructureParseDiagnostics;
@@ -714,14 +769,22 @@ export function getMissingBackboneResidues(
 /**
  * Parse a PDB (or basic mmCIF `_atom_site`) string into canonical backbone arrays
  * (`caCoords [L*3]` and `backbone4Coords [L*4*3]` with missing O reconstructed).
+ * Pass `{ includeNucleic: true }` to include RNA/DNA chains via `C1'` (fallback `C4'` -> `P`).
  * For multi-model PDBs, parses MODEL 1.
  */
-export function parseStructureText(text: string): ParsedStructure {
+export function parseStructureText(text: string, options?: ParseBackboneOptions): ParsedStructure {
   const trimmed = text.trimStart();
   if (trimmed.startsWith('data_') || trimmed.includes('_atom_site.')) {
-    return parseMmcifBackbone(text);
+    return parseMmcifBackbone(text, options);
   }
-  return parsePdbBackbone(text);
+  return parsePdbBackbone(text, options);
+}
+
+/**
+ * Parse all polymer chains (protein Cα + RNA/DNA C1'/C4'/P trace) from PDB or mmCIF text.
+ */
+export function parsePolymerBackbone(text: string): ParsedStructure {
+  return parseStructureText(text, { includeNucleic: true });
 }
 
 /** Tokenize a single mmCIF data row while respecting single- and double-quoted strings. */
@@ -754,7 +817,8 @@ function tokenizeCifLine(line: string): string[] {
   return toks;
 }
 
-export function parsePdbBackbone(pdbText: string): ParsedStructure {
+export function parsePdbBackbone(pdbText: string, options?: ParseBackboneOptions): ParsedStructure {
+  const includeNucleic = Boolean(options?.includeNucleic);
   interface ResAccum {
     chain: string;
     resKey: string;
@@ -762,6 +826,7 @@ export function parsePdbBackbone(pdbText: string): ParsedStructure {
     resName: string;
     resNumStr: string;
     insCode: string;
+    kind: PolymerKind;
     atoms: Record<string, [number, number, number]>;
     atomAltPrio: Record<string, number>;
   }
@@ -772,6 +837,8 @@ export function parsePdbBackbone(pdbText: string): ParsedStructure {
   let maxSerial = 0;
   const ligandSet = new Set<string>();
   const nucleicChains = new Set<string>();
+  const rnaChains = new Set<string>();
+  const dnaChains = new Set<string>();
   const hetSiteBest = new Map<string, { prio: number; comps: Set<string> }>();
   const reconstructedOKeys = new Set<string>();
   for (const line of lines) {
@@ -799,6 +866,12 @@ export function parsePdbBackbone(pdbText: string): ParsedStructure {
           const chain = line[21]?.trim() || 'A';
           if (NUCLEIC_RESNAMES.has(hetRes)) {
             nucleicChains.add(chain);
+            const rawAtom = normalizeNucleicAtomName(line.slice(12, 16).trim());
+            const nk = rawAtom === "O2'" ? 'rna' : (classifyNucleicResname(hetRes) ?? 'rna');
+            if (nk === 'rna') rnaChains.add(chain);
+            else dnaChains.add(chain);
+            if (!includeNucleic) continue;
+            // Fall through when includeNucleic is enabled (e.g. HETATM PSU/modified RNA)
           } else {
             const prio = altLocPriority(line[16] ?? ' ');
             const resNumStr = line.slice(22, 26).trim();
@@ -810,28 +883,41 @@ export function parsePdbBackbone(pdbText: string): ParsedStructure {
             } else if (prio === prev.prio) {
               prev.comps.add(hetRes);
             }
+            continue;
           }
+        } else {
+          continue;
         }
-        continue;
       }
-      // Fall through for HETATM MSE so selenomethionine is parsed as protein residue M
+      // Fall through for HETATM MSE (and modified nucleic residues when includeNucleic=true)
     }
     if ((!isAtom && !isHet) || line.length < 54) continue;
     const rawResName = line.slice(17, 20).trim().toUpperCase();
     if (PEPTIDE_CAP_RESNAMES.has(rawResName)) {
       continue;
     }
-    if (NUCLEIC_RESNAMES.has(rawResName)) {
-      nucleicChains.add(line[21]?.trim() || 'A');
-      continue;
+    const isNucleicRes = NUCLEIC_RESNAMES.has(rawResName);
+    if (isNucleicRes) {
+      const chain = line[21]?.trim() || 'A';
+      nucleicChains.add(chain);
+      const rawAtom = normalizeNucleicAtomName(line.slice(12, 16).trim());
+      const nk = rawAtom === "O2'" ? 'rna' : (classifyNucleicResname(rawResName) ?? 'rna');
+      if (nk === 'rna') rnaChains.add(chain);
+      else dnaChains.add(chain);
+      if (!includeNucleic) continue;
     }
     const altLoc = line[16];
     const prio = altLocPriority(altLoc);
     if (prio > 1) continue;
-    const atomName = line.slice(12, 16).trim();
-    if (atomName !== 'N' && atomName !== 'CA' && atomName !== 'C' && atomName !== 'O') continue;
+    const rawAtomName = line.slice(12, 16).trim();
+    const atomName = isNucleicRes ? normalizeNucleicAtomName(rawAtomName) : rawAtomName;
+    if (isNucleicRes) {
+      if (!NUCLEIC_TRACE_ATOMS.has(atomName)) continue;
+    } else if (atomName !== 'N' && atomName !== 'CA' && atomName !== 'C' && atomName !== 'O') {
+      continue;
+    }
 
-    const resName = line.slice(17, 20).trim().toUpperCase();
+    const resName = rawResName;
     const chain = line[21]?.trim() || 'A';
     const resNumStr = line.slice(22, 26).trim();
     const insCode = (line[26] ?? ' ').trim();
@@ -843,18 +929,24 @@ export function parsePdbBackbone(pdbText: string): ParsedStructure {
 
     let entry = byKey.get(key);
     if (!entry) {
+      const kind: PolymerKind = isNucleicRes
+        ? (atomName === "O2'" ? 'rna' : (classifyNucleicResname(resName) ?? 'rna'))
+        : 'protein';
       entry = {
         chain,
         resKey: key,
-        aa1: AA3_TO_AA1[resName] ?? 'X',
+        aa1: isNucleicRes ? nucleicOneLetter(resName) : (AA3_TO_AA1[resName] ?? 'X'),
         resName: resName || 'UNK',
         resNumStr,
         insCode,
+        kind,
         atoms: {},
         atomAltPrio: {},
       };
       byKey.set(key, entry);
       residues.push(entry);
+    } else if (isNucleicRes && atomName === "O2'") {
+      entry.kind = 'rna';
     }
     if (!entry.atoms[atomName] || prio < entry.atomAltPrio[atomName]) {
       entry.atoms[atomName] = [x, y, z];
@@ -866,8 +958,12 @@ export function parsePdbBackbone(pdbText: string): ParsedStructure {
     for (const comp of entry.comps) ligandSet.add(comp);
   }
 
-  // Keep residues with at least CA
-  const valid = residues.filter((r) => r.atoms.CA !== undefined);
+  // Keep protein residues with CA, and (when includeNucleic) nucleic residues with C1' -> C4' -> P
+  const valid = residues.filter((r) =>
+    r.kind === 'protein'
+      ? r.atoms.CA !== undefined
+      : r.atoms["C1'"] !== undefined || r.atoms["C4'"] !== undefined || r.atoms.P !== undefined,
+  );
   const L = valid.length;
   const caCoords = new Float32Array(L * 3);
   const ncac = new Float32Array(L * 3 * 3);
@@ -876,12 +972,37 @@ export function parsePdbBackbone(pdbText: string): ParsedStructure {
   const insCodes: string[] = [];
   const atomPresence: BackboneAtomPresence[] = [];
   const observedBackboneMask = new Uint8Array(L);
+  const residueKinds: PolymerKind[] = [];
+  const chainKinds: Record<string, PolymerKind> = {};
 
   for (let i = 0; i < L; i++) {
     const r = valid[i];
     seq += r.aa1;
     chainIds.push(r.chain);
     insCodes.push(r.insCode);
+    residueKinds.push(r.kind);
+    if (!Object.hasOwn(chainKinds, r.chain) || r.kind === 'rna') {
+      chainKinds[r.chain] = r.kind;
+    }
+    if (r.kind !== 'protein') {
+      const presence: BackboneAtomPresence = {
+        hasN: false,
+        hasCA: false,
+        hasC: false,
+        hasO: false,
+        isNucleic: true,
+      };
+      atomPresence.push(presence);
+      observedBackboneMask[i] = 0;
+      const rep = r.atoms["C1'"] ?? r.atoms["C4'"] ?? r.atoms.P!;
+      caCoords[i * 3 + 0] = rep[0];
+      caCoords[i * 3 + 1] = rep[1];
+      caCoords[i * 3 + 2] = rep[2];
+      // Leave ncac NaN for nucleic residues so reconstructBackboneOxygen never synthesizes peptide O
+      for (let k = 0; k < 9; k++) ncac[i * 9 + k] = Number.NaN;
+      continue;
+    }
+
     const hasN = r.atoms.N !== undefined;
     const hasCA = true;
     const hasC = r.atoms.C !== undefined;
@@ -914,6 +1035,18 @@ export function parsePdbBackbone(pdbText: string): ParsedStructure {
 
   for (let i = 0; i < L; i++) {
     const r = valid[i];
+    if (r.kind !== 'protein') {
+      // Store nucleic backbone trace [P, C4', C1', C3'] in backbone4Coords (NaN where absent)
+      const nucSlots = [r.atoms.P, r.atoms["C4'"], r.atoms["C1'"], r.atoms["C3'"]];
+      for (let s = 0; s < 4; s++) {
+        const pt = nucSlots[s];
+        const dst = (i * 4 + s) * 3;
+        backbone4Coords[dst + 0] = pt ? pt[0] : Number.NaN;
+        backbone4Coords[dst + 1] = pt ? pt[1] : Number.NaN;
+        backbone4Coords[dst + 2] = pt ? pt[2] : Number.NaN;
+      }
+      continue;
+    }
     if (r.atoms.O) {
       backbone4Coords[(i * 4 + 3) * 3 + 0] = r.atoms.O[0];
       backbone4Coords[(i * 4 + 3) * 3 + 1] = r.atoms.O[1];
@@ -1003,6 +1136,10 @@ export function parsePdbBackbone(pdbText: string): ParsedStructure {
     projectedChainId: projectedChainIds[i],
   }));
 
+  const polymerType = resolvePolymerType(residueKinds);
+  const rnaChainList = [...rnaChains];
+  const dnaChainList = [...dnaChains].filter((c) => !rnaChains.has(c));
+
   return {
     sequence: seq,
     nResidues: L,
@@ -1016,6 +1153,9 @@ export function parsePdbBackbone(pdbText: string): ParsedStructure {
     chainIdMap,
     atomPresence,
     observedBackboneMask,
+    ...(polymerType ? { polymerType } : {}),
+    ...(Object.keys(chainKinds).length > 0 ? { chainKinds } : {}),
+    ...(residueKinds.length > 0 ? { residueKinds } : {}),
     pdbText: normalizedPdb,
     format: 'pdb',
     diagnostics: {
@@ -1025,11 +1165,14 @@ export function parsePdbBackbone(pdbText: string): ParsedStructure {
       ligandNames: [...ligandSet],
       hasNucleicAcids: nucleicChains.size > 0,
       nucleicAcidChains: [...nucleicChains],
+      ...(rnaChainList.length > 0 ? { rnaChains: rnaChainList } : {}),
+      ...(dnaChainList.length > 0 ? { dnaChains: dnaChainList } : {}),
     },
   };
 }
 
-function parseMmcifBackbone(cifText: string): ParsedStructure {
+export function parseMmcifBackbone(cifText: string, options?: ParseBackboneOptions): ParsedStructure {
+  const includeNucleic = Boolean(options?.includeNucleic);
   interface CifRes {
     chain: string;
     labelChain?: string;
@@ -1038,6 +1181,7 @@ function parseMmcifBackbone(cifText: string): ParsedStructure {
     insCode: string;
     aa1: string;
     resName: string;
+    kind: PolymerKind;
     atoms: Record<string, [number, number, number]>;
     atomAltPrio: Record<string, number>;
   }
@@ -1051,6 +1195,8 @@ function parseMmcifBackbone(cifText: string): ParsedStructure {
   const byKey = new Map<string, CifRes>();
   const ligandSet = new Set<string>();
   const nucleicChains = new Set<string>();
+  const rnaChains = new Set<string>();
+  const dnaChains = new Set<string>();
   const hetSiteBest = new Map<string, { prio: number; comps: Set<string> }>();
 
   // Resolved _atom_site column indices (populated lazily once header finishes)
@@ -1152,15 +1298,20 @@ function parseMmcifBackbone(cifText: string): ParsedStructure {
     }
 
     // Detect nucleic acid chains (ATOM or HETATM) via resolved column indices
-    if (NUCLEIC_RESNAMES.has(comp)) {
+    const isNucleicRes = NUCLEIC_RESNAMES.has(comp);
+    if (isNucleicRes) {
       nucleicChains.add(chain);
-      continue;
+      const rawAtom = normalizeNucleicAtomName(cifVal(iLabelAtom) || cifVal(iAuthAtom));
+      const nk = rawAtom === "O2'" ? 'rna' : (classifyNucleicResname(comp) ?? 'rna');
+      if (nk === 'rna') rnaChains.add(chain);
+      else dnaChains.add(chain);
+      if (!includeNucleic) continue;
     }
 
     // Detect HETATM ligands (prioritizing primary altLoc per site, with fallback to B/C/non-standard),
-    // while allowing HETATM MSE (selenomethionine) as protein residue M
+    // while allowing HETATM MSE (selenomethionine) as protein residue M (and modified nucleic residues when includeNucleic=true)
     if (group === 'HETATM') {
-      if (comp !== 'MSE') {
+      if (comp !== 'MSE' && !(includeNucleic && isNucleicRes)) {
         if (comp && !WATER_RESNAMES.has(comp) && !AA3_TO_AA1[comp]) {
           const hetSeqId = cifVal(iAuthSeq) || cifVal(iLabelSeq);
           const hetInsCode = cifVal(iIns);
@@ -1178,11 +1329,16 @@ function parseMmcifBackbone(cifText: string): ParsedStructure {
       continue;
     }
 
-    // Filter protein backbone ATOM/MSE to primary altLoc with B/2 fallback when primary is absent
+    // Filter protein/nucleic backbone ATOM/MSE to primary altLoc with B/2 fallback when primary is absent
     if (prio > 1) continue;
 
-    const atomName = cifVal(iLabelAtom) || cifVal(iAuthAtom);
-    if (atomName !== 'N' && atomName !== 'CA' && atomName !== 'C' && atomName !== 'O') continue;
+    const rawAtomName = cifVal(iLabelAtom) || cifVal(iAuthAtom);
+    const atomName = isNucleicRes ? normalizeNucleicAtomName(rawAtomName) : rawAtomName;
+    if (isNucleicRes) {
+      if (!NUCLEIC_TRACE_ATOMS.has(atomName)) continue;
+    } else if (atomName !== 'N' && atomName !== 'CA' && atomName !== 'C' && atomName !== 'O') {
+      continue;
+    }
     const seqId = cifVal(iAuthSeq) || cifVal(iLabelSeq);
     const labelSeqRaw = cifVal(iLabelSeq);
     const parsedLabelSeq = labelSeqRaw ? parseInt(labelSeqRaw, 10) : Number.NaN;
@@ -1195,19 +1351,25 @@ function parseMmcifBackbone(cifText: string): ParsedStructure {
     const key = `${chain}:${seqId}:${insCode}`;
     let entry = byKey.get(key);
     if (!entry) {
+      const kind: PolymerKind = isNucleicRes
+        ? (atomName === "O2'" ? 'rna' : (classifyNucleicResname(comp) ?? 'rna'))
+        : 'protein';
       entry = {
         chain,
         ...(labelChain ? { labelChain } : {}),
         seqId,
         ...(Number.isFinite(parsedLabelSeq) ? { labelSeqId: parsedLabelSeq } : {}),
         insCode,
-        aa1: AA3_TO_AA1[comp] ?? 'X',
+        aa1: isNucleicRes ? nucleicOneLetter(comp) : (AA3_TO_AA1[comp] ?? 'X'),
         resName: comp,
+        kind,
         atoms: {},
         atomAltPrio: {},
       };
       byKey.set(key, entry);
       residues.push(entry);
+    } else if (isNucleicRes && atomName === "O2'") {
+      entry.kind = 'rna';
     }
     if (!entry.atoms[atomName] || prio < entry.atomAltPrio[atomName]) {
       entry.atoms[atomName] = [x, y, z];
@@ -1219,7 +1381,11 @@ function parseMmcifBackbone(cifText: string): ParsedStructure {
     for (const comp of entry.comps) ligandSet.add(comp);
   }
 
-  const valid = residues.filter((r) => r.atoms.CA !== undefined);
+  const valid = residues.filter((r) =>
+    r.kind === 'protein'
+      ? r.atoms.CA !== undefined
+      : r.atoms["C1'"] !== undefined || r.atoms["C4'"] !== undefined || r.atoms.P !== undefined,
+  );
   const L = valid.length;
   const caCoords = new Float32Array(L * 3);
   const ncac = new Float32Array(L * 3 * 3);
@@ -1229,6 +1395,8 @@ function parseMmcifBackbone(cifText: string): ParsedStructure {
   const insCodes: string[] = [];
   const atomPresence: BackboneAtomPresence[] = [];
   const observedBackboneMask = new Uint8Array(L);
+  const residueKinds: PolymerKind[] = [];
+  const chainKinds: Record<string, PolymerKind> = {};
 
   for (let i = 0; i < L; i++) {
     const r = valid[i];
@@ -1237,6 +1405,27 @@ function parseMmcifBackbone(cifText: string): ParsedStructure {
     const parsedNum = parseInt(r.seqId, 10);
     resNums.push(Number.isFinite(parsedNum) ? parsedNum : i + 1);
     insCodes.push(r.insCode);
+    residueKinds.push(r.kind);
+    if (!Object.hasOwn(chainKinds, r.chain) || r.kind === 'rna') {
+      chainKinds[r.chain] = r.kind;
+    }
+    if (r.kind !== 'protein') {
+      const presence: BackboneAtomPresence = {
+        hasN: false,
+        hasCA: false,
+        hasC: false,
+        hasO: false,
+        isNucleic: true,
+      };
+      atomPresence.push(presence);
+      observedBackboneMask[i] = 0;
+      const rep = r.atoms["C1'"] ?? r.atoms["C4'"] ?? r.atoms.P!;
+      caCoords[i * 3 + 0] = rep[0];
+      caCoords[i * 3 + 1] = rep[1];
+      caCoords[i * 3 + 2] = rep[2];
+      for (let k = 0; k < 9; k++) ncac[i * 9 + k] = Number.NaN;
+      continue;
+    }
 
     const hasN = r.atoms.N !== undefined;
     const hasCA = true;
@@ -1264,7 +1453,19 @@ function parseMmcifBackbone(cifText: string): ParsedStructure {
   const backbone4Coords = reconstructBackboneOxygen(ncac, L, chainIds);
   // Preserve real parsed O coordinates wherever present in the mmCIF
   for (let i = 0; i < L; i++) {
-    const o = valid[i].atoms.O;
+    const r = valid[i];
+    if (r.kind !== 'protein') {
+      const nucSlots = [r.atoms.P, r.atoms["C4'"], r.atoms["C1'"], r.atoms["C3'"]];
+      for (let s = 0; s < 4; s++) {
+        const pt = nucSlots[s];
+        const dst = (i * 4 + s) * 3;
+        backbone4Coords[dst + 0] = pt ? pt[0] : Number.NaN;
+        backbone4Coords[dst + 1] = pt ? pt[1] : Number.NaN;
+        backbone4Coords[dst + 2] = pt ? pt[2] : Number.NaN;
+      }
+      continue;
+    }
+    const o = r.atoms.O;
     if (o) {
       backbone4Coords[(i * 4 + 3) * 3 + 0] = o[0];
       backbone4Coords[(i * 4 + 3) * 3 + 1] = o[1];
@@ -1298,6 +1499,9 @@ function parseMmcifBackbone(cifText: string): ParsedStructure {
     projectedChainId: projectedChainIds[i],
   }));
   const chainLengths = computeChainLengthsFromIds(chainIds);
+  const polymerType = resolvePolymerType(residueKinds);
+  const rnaChainList = [...rnaChains];
+  const dnaChainList = [...dnaChains].filter((c) => !rnaChains.has(c));
   return {
     sequence: seq,
     nResidues: L,
@@ -1311,6 +1515,9 @@ function parseMmcifBackbone(cifText: string): ParsedStructure {
     chainIdMap,
     atomPresence,
     observedBackboneMask,
+    ...(polymerType ? { polymerType } : {}),
+    ...(Object.keys(chainKinds).length > 0 ? { chainKinds } : {}),
+    ...(residueKinds.length > 0 ? { residueKinds } : {}),
     pdbText,
     format: 'mmcif',
     diagnostics: {
@@ -1320,6 +1527,8 @@ function parseMmcifBackbone(cifText: string): ParsedStructure {
       ligandNames: [...ligandSet],
       hasNucleicAcids: nucleicChains.size > 0,
       nucleicAcidChains: [...nucleicChains],
+      ...(rnaChainList.length > 0 ? { rnaChains: rnaChainList } : {}),
+      ...(dnaChainList.length > 0 ? { dnaChains: dnaChainList } : {}),
     },
   };
 }

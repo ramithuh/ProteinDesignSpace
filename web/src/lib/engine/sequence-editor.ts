@@ -42,6 +42,29 @@ export const AA_BY_CODE: Record<string, AminoAcidMeta> = Object.fromEntries(
 
 export const STANDARD_AA_SET = new Set(STANDARD_AAS.map((m) => m.code));
 
+export const STANDARD_RNA_BASES: AminoAcidMeta[] = [
+  { code: 'A', three: 'Ade', name: 'Adenosine', group: 'positive' },
+  { code: 'C', three: 'Cyt', name: 'Cytidine', group: 'polar' },
+  { code: 'G', three: 'Gua', name: 'Guanosine', group: 'aromatic' },
+  { code: 'U', three: 'Ura', name: 'Uridine', group: 'negative' },
+];
+
+export const STANDARD_DNA_BASES: AminoAcidMeta[] = [
+  { code: 'A', three: 'dA', name: 'Deoxyadenosine', group: 'positive' },
+  { code: 'C', three: 'dC', name: 'Deoxycytidine', group: 'polar' },
+  { code: 'G', three: 'dG', name: 'Deoxyguanosine', group: 'aromatic' },
+  { code: 'T', three: 'dT', name: 'Thymidine', group: 'negative' },
+];
+
+export const RNA_BASE_BY_CODE: Record<string, AminoAcidMeta> = Object.fromEntries(
+  STANDARD_RNA_BASES.map((m) => [m.code, m]),
+);
+export const DNA_BASE_BY_CODE: Record<string, AminoAcidMeta> = Object.fromEntries(
+  STANDARD_DNA_BASES.map((m) => [m.code, m]),
+);
+export const STANDARD_RNA_SET = new Set(STANDARD_RNA_BASES.map((m) => m.code));
+export const STANDARD_DNA_SET = new Set(STANDARD_DNA_BASES.map((m) => m.code));
+
 export interface ParsedResidueCell {
   /** 1-indexed position across the entry's residues. */
   pos: number;
@@ -143,9 +166,16 @@ export function mutateResidueInRaw(
   entryIdx: number,
   pos1: number,
   nextAa: string,
+  polymerKind: 'protein' | 'rna' | 'dna' = 'protein',
 ): string | null {
   const upper = nextAa.trim().toUpperCase();
-  if (!STANDARD_AA_SET.has(upper)) return null;
+  const validSet =
+    polymerKind === 'rna'
+      ? STANDARD_RNA_SET
+      : polymerKind === 'dna'
+        ? STANDARD_DNA_SET
+        : STANDARD_AA_SET;
+  if (!validSet.has(upper)) return null;
   const entries = parseSequenceEntries(raw);
   const entry = entries[entryIdx];
   if (!entry) return null;
@@ -165,9 +195,20 @@ export type MutationCommandResult =
  * - "Y45L" / "Y45->L" / "Y45→L" -> verify pos 45 is Y, mutate to L
  * - "45L" / "45->L" / "45→L" / "45 L" -> mutate pos 45 to L
  */
-export function parseMutationCommand(input: string): MutationCommandResult {
+export function parseMutationCommand(
+  input: string,
+  polymerKind: 'protein' | 'rna' | 'dna' = 'protein',
+): MutationCommandResult {
   const s = input.trim().replace(/\s+/g, '');
-  if (!s) return { kind: 'error', message: 'Enter a position (e.g. 45) or mutation (e.g. Y45L).' };
+  const validSet =
+    polymerKind === 'rna'
+      ? STANDARD_RNA_SET
+      : polymerKind === 'dna'
+        ? STANDARD_DNA_SET
+        : STANDARD_AA_SET;
+  const targetLabel = polymerKind === 'protein' ? 'amino acid' : 'nucleotide';
+  const example = polymerKind === 'rna' ? 'U12G' : polymerKind === 'dna' ? 'T12G' : 'Y45L';
+  if (!s) return { kind: 'error', message: `Enter a position (e.g. 12) or mutation (e.g. ${example}).` };
 
   const jumpOnly = /^(\d+)$/.exec(s);
   if (jumpOnly) {
@@ -181,11 +222,11 @@ export function parseMutationCommand(input: string): MutationCommandResult {
     const expectedWt = fullMut[1].toUpperCase();
     const pos = Number(fullMut[2]);
     const targetAa = fullMut[3].toUpperCase();
-    if (!STANDARD_AA_SET.has(expectedWt)) {
+    if (!validSet.has(expectedWt)) {
       return { kind: 'error', message: `Unknown residue "${expectedWt}".` };
     }
-    if (!STANDARD_AA_SET.has(targetAa)) {
-      return { kind: 'error', message: `Unknown target amino acid "${targetAa}".` };
+    if (!validSet.has(targetAa)) {
+      return { kind: 'error', message: `Unknown target ${targetLabel} "${targetAa}".` };
     }
     if (pos < 1) return { kind: 'error', message: 'Position must be ≥ 1.' };
     return { kind: 'mutate', expectedWt, pos, targetAa };
@@ -195,14 +236,14 @@ export function parseMutationCommand(input: string): MutationCommandResult {
   if (posMut) {
     const pos = Number(posMut[1]);
     const targetAa = posMut[2].toUpperCase();
-    if (!STANDARD_AA_SET.has(targetAa)) {
-      return { kind: 'error', message: `Unknown target amino acid "${targetAa}".` };
+    if (!validSet.has(targetAa)) {
+      return { kind: 'error', message: `Unknown target ${targetLabel} "${targetAa}".` };
     }
     if (pos < 1) return { kind: 'error', message: 'Position must be ≥ 1.' };
     return { kind: 'mutate', pos, targetAa };
   }
 
-  return { kind: 'error', message: 'Use format like Y45L, 45L, or 45.' };
+  return { kind: 'error', message: `Use format like ${example}, 12G, or 12.` };
 }
 
 export interface PointMutationDiff {

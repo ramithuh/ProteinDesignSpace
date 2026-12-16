@@ -98,6 +98,7 @@
     if (family === 'bioemu2') return 'Upstream default: 3 (4 trunk passes; max 3)';
     if (family === 'af2-multimer') return 'Upstream default: 20 (max 20)';
     if (modelId === 'mol1') return 'Upstream default: 10 (max 20)';
+    if (modelId === 'nucleo1') return 'Upstream default: 9 (10 trunk passes; max 10)';
     if (family === 'af3') return 'Upstream default: 10 (max 10)';
     return 'Upstream default: 3 (max 10)';
   }

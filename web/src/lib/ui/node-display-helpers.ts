@@ -8,7 +8,12 @@ import { formatAdmetAiSummary } from '$lib/plugins/admet-ai/helpers';
 import { formatStabDdgSummary } from '$lib/plugins/stab-ddg/helpers';
 import { formatPalmSummary } from '$lib/plugins/palm/helpers';
 import { formatAbLang2Summary } from '$lib/plugins/ablang2/helpers';
-import { computeUploadDigest, isValidSha256Hex, validateSequenceText } from '$lib/engine/param-validation';
+import {
+  computeUploadDigest,
+  isValidSha256Hex,
+  normalizeSequencePolymerMode,
+  validateSequenceText,
+} from '$lib/engine/param-validation';
 import type {
   ArtifactProvenance,
   CanonicalArtifact,
@@ -173,13 +178,25 @@ export function formatNodeParamSummary(
     }
     case 'sequence-input': {
       const raw = String(p.sequence ?? '');
-      const check = validateSequenceText(raw);
+      const check = validateSequenceText(raw, normalizeSequencePolymerMode(p.polymerType));
       const emptyCount = check.emptyHeaders?.length ?? 0;
       const emptyNote = emptyCount > 0 ? ` · ${emptyCount} empty` : '';
+      const unit =
+        check.detectedPolymer === 'rna' || check.detectedPolymer === 'dna'
+          ? 'nt'
+          : check.detectedPolymer === 'mixed'
+            ? 'res'
+            : 'aa';
+      const kindSuffix =
+        check.detectedPolymer === 'rna'
+          ? ' RNA'
+          : check.detectedPolymer === 'dna'
+            ? ' DNA'
+            : ' FASTA';
       if (check.numSequences > 1) {
-        return `${check.numSequences} seqs · ${check.totalResidues} aa${emptyNote}`;
+        return `${check.numSequences} seqs · ${check.totalResidues} ${unit}${emptyNote}`;
       }
-      return `${check.totalResidues || 0} aa FASTA${emptyNote}`;
+      return `${check.totalResidues || 0} ${unit}${kindSuffix}${emptyNote}`;
     }
     case 'rfd4-proteina': {
       const mode = String(p.mode ?? 'unconditional');
@@ -976,7 +993,7 @@ export function computeUpstreamLockSummary(
 }
 
 const LOCALFOLD_MODEL_ALIAS_RE =
-  /^(?:localfold|esmfold\s*2(?:\s+(?:experimental\s+)?fast)?(?:\s+(?:300m|600m))?|ef2(?:\s+fast)?(?:\s+(?:300m|600m))?|(?:af2|alphafold\s*2)(?:\s*-?\s*multimer(?:\s+v3)?)?(?:\s*(?:·|-)?\s*(?:model\s*)?[1-5])?|af3|alphafold\s*3|rf3|rosettafold\s*3|boltz-?2|protenix(?:\s*-?v?2)?|openbind(?:\s*-?0)?|openfold\s*3|opendde|mol-?1|intellifold(?:\s*-?2)?)$/i;
+  /^(?:localfold|esmfold\s*2(?:\s+(?:experimental\s+)?fast)?(?:\s+(?:300m|600m))?|ef2(?:\s+fast)?(?:\s+(?:300m|600m))?|(?:af2|alphafold\s*2)(?:\s*-?\s*multimer(?:\s+v3)?)?(?:\s*(?:·|-)?\s*(?:model\s*)?[1-5])?|af3|alphafold\s*3|rf3|rosettafold\s*3|boltz-?2|protenix(?:\s*-?v?2)?|openbind(?:\s*-?0)?|openfold\s*3|opendde|mol-?1|nucleo(?:\s*-?1)?(?:\s*\(rna\))?|intellifold(?:\s*-?2)?)$/i;
 
 const LOCALFOLD_ROLE_SUFFIX_RE =
   /\s+(?:re-?fold(?:ing)?|co-?fold(?:ing)?|fold(?:ing)?|predict(?:ion|or)?|oracle|verification|check)$/i;

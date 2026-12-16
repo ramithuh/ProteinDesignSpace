@@ -238,6 +238,10 @@ export interface StructureParseDiagnostics {
   ligandNames: string[];
   hasNucleicAcids: boolean;
   nucleicAcidChains: string[];
+  /** Nucleic acid chain IDs identified as RNA (`A/C/G/U` / modified ribonucleotides / `O2'`). */
+  rnaChains?: string[];
+  /** Nucleic acid chain IDs identified as DNA (`DA/DC/DG/DT/T`). */
+  dnaChains?: string[];
   /** Non-buffer ligands/ions present in the source structure that were dropped by an active crop. */
   omittedLigands?: string[];
 }
@@ -446,6 +450,12 @@ export interface StructureArtifact {
   atomGranularity?: AtomGranularity;
   /** Preserved non-protein / antibody molecular context for holo & specialized models. */
   molecularContext?: StructureMolecularContext;
+  /** Coarse polymer classification (`'protein' | 'rna' | 'dna' | 'mixed'`). */
+  polymerType?: 'protein' | 'rna' | 'dna' | 'mixed';
+  /** Per-chain polymer classification keyed by chain ID. */
+  chainKinds?: Record<string, 'protein' | 'rna' | 'dna'>;
+  /** Per-residue polymer classification aligned 1:1 with `caCoords` and `chainIds`. */
+  residueKinds?: Array<'protein' | 'rna' | 'dna'>;
   /** Optional GNINA 1.3 protein–ligand docking & affinity summary attached to scored/minimized complexes. */
   dockingMetrics?: DockingScoreSummary;
   /** Execution provenance (quantization, early stopping, fallback warnings). */
@@ -499,6 +509,10 @@ export interface SequenceCandidate {
   chainLengths?: number[];
   /** Ordered physical chain IDs matching `chainLengths` (prevents target-only MSA chain-role mismatch). */
   chainIds?: string[];
+  /** Coarse polymer classification (`'protein' | 'rna' | 'dna' | 'mixed'`). */
+  polymerType?: 'protein' | 'rna' | 'dna' | 'mixed';
+  /** Per-chain polymer kind matching `chainLengths` (`'protein' | 'rna' | 'dna'`). */
+  chainKinds?: Array<'protein' | 'rna' | 'dna'>;
 }
 
 export interface SequenceSet {
@@ -511,6 +525,8 @@ export interface SequenceSet {
   sourceStructureIds?: string[];
   sourceModelId: string;
   collectionKind?: CollectionKind;
+  /** Coarse polymer classification for this SequenceSet (`'protein' | 'rna' | 'dna' | 'mixed'`). */
+  polymerType?: 'protein' | 'rna' | 'dna' | 'mixed';
   /** Locked target chain IDs propagated from upstream structures (used by target-only MSA). */
   lockedChains?: string[];
   /** Chain roles propagated from upstream structures (used by target-only MSA & binder scoring). */
@@ -552,7 +568,13 @@ export interface FoldedCandidate {
   /** Explicitly indicates whether a confidence score is available (`false` for confidence-less samplers). */
   confidenceAvailable?: boolean;
   ptm: number | null;
+  /** RNA-specific predicted TM-score using US-align RNA d0 (emitted by Nucleo when RNA tokens are present). */
+  ptmRna?: number | null;
   iptm?: number | null;
+  /** Coarse polymer classification (`'protein' | 'rna' | 'dna' | 'mixed'`). */
+  polymerType?: 'protein' | 'rna' | 'dna' | 'mixed';
+  /** Per-chain polymer kind matching `chainLengths`. */
+  chainKinds?: Array<'protein' | 'rna' | 'dna'>;
   /** Per-chain pTM keyed by chain ID (e.g. { A: 0.85, B: 0.72 }). */
   chainPtm?: Record<string, number>;
   /** Per-chain mean interface pTM keyed by chain ID. */
@@ -614,7 +636,13 @@ export interface DesignabilityRow {
   /** Optional explicit confidence availability (`false` for confidence-less predictors). */
   confidenceAvailable?: boolean;
   ptm: number | null;
+  /** RNA-specific predicted TM-score using US-align RNA d0 (emitted by Nucleo when RNA tokens are present). */
+  ptmRna?: number | null;
   iptm?: number | null;
+  /** Coarse polymer classification (`'protein' | 'rna' | 'dna' | 'mixed'`). */
+  polymerType?: 'protein' | 'rna' | 'dna' | 'mixed';
+  /** Per-chain polymer kind matching `chainLengths`. */
+  chainKinds?: Array<'protein' | 'rna' | 'dna'>;
   /** Mean interface PAE (Å) across cross-chain residue pairs for multi-chain complexes. */
   ipae?: number;
   /** Dunbrack-lab ipSAE interface score (max directional ipSAE in [0, 1]) for multi-chain complexes. */

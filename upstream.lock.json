@@ -4,9 +4,10 @@
   "repos": [
     {
       "id": "localfold",
-      "repo": "https://github.com/sokrypton/colabfold-js.git",
-      "commit": "ada6e324f4",
-      "license": "Beerware (code only; model weights subject to upstream parameter licenses; includes LocalFold & RFD4-Proteina engines)",
+      "repo": "https://github.com/ruhspark/colabfold-js.git",
+      "commit": "494d66ff21a186328c14ef809693987937392c59",
+      "note": "Tracks feat/nucleo1 (Nucleo nucleo_post_casp v1.0.3 RNA co-folding support) pending upstream merge into sokrypton/colabfold-js",
+      "license": "Beerware (code only; model weights subject to upstream parameter licenses; includes LocalFold, Nucleo, & RFD4-Proteina engines)",
       "targetDir": "web/static/vendor/localfold",
       "sparsePaths": [
         "LICENSE",

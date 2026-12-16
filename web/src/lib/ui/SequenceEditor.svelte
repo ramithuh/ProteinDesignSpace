@@ -2,8 +2,14 @@
   import { onDestroy } from 'svelte';
   import {
     AA_BY_CODE,
+    DNA_BASE_BY_CODE,
+    RNA_BASE_BY_CODE,
     STANDARD_AAS,
     STANDARD_AA_SET,
+    STANDARD_DNA_BASES,
+    STANDARD_DNA_SET,
+    STANDARD_RNA_BASES,
+    STANDARD_RNA_SET,
     cursorToResiduePosition,
     diffEntryResidues,
     mutateResidueInRaw,
@@ -12,11 +18,12 @@
     type CursorResidueInfo,
     type ParsedResidueCell,
   } from '$lib/engine/sequence-editor';
-  import type { SequenceValidationResult } from '$lib/engine/param-validation';
+  import type { SequencePolymerMode, SequenceValidationResult } from '$lib/engine/param-validation';
 
   interface Props {
     nodeId: string;
     value: string;
+    polymerType?: SequencePolymerMode;
     disabled?: boolean;
     validation: SequenceValidationResult;
     onChange: (nextValue: string) => void;
@@ -27,12 +34,43 @@
   let {
     nodeId,
     value,
+    polymerType = 'auto',
     disabled = false,
     validation,
     onChange,
     onBlur = undefined,
     onNotify = undefined,
   }: Props = $props();
+
+  let activePolymerKind = $derived<'protein' | 'rna' | 'dna'>(
+    polymerType === 'rna' || (polymerType === 'auto' && validation.detectedPolymer === 'rna')
+      ? 'rna'
+      : polymerType === 'dna' || (polymerType === 'auto' && validation.detectedPolymer === 'dna')
+        ? 'dna'
+        : 'protein',
+  );
+  let activeMetaByCode = $derived(
+    activePolymerKind === 'rna'
+      ? RNA_BASE_BY_CODE
+      : activePolymerKind === 'dna'
+        ? DNA_BASE_BY_CODE
+        : AA_BY_CODE,
+  );
+  let activePalette = $derived(
+    activePolymerKind === 'rna'
+      ? STANDARD_RNA_BASES
+      : activePolymerKind === 'dna'
+        ? STANDARD_DNA_BASES
+        : STANDARD_AAS,
+  );
+  let activeValidSet = $derived(
+    activePolymerKind === 'rna'
+      ? STANDARD_RNA_SET
+      : activePolymerKind === 'dna'
+        ? STANDARD_DNA_SET
+        : STANDARD_AA_SET,
+  );
+  let unitLbl = $derived(activePolymerKind === 'protein' ? 'aa' : 'nt');
 
   const MAX_INTERACTIVE_RESIDUES = 2000;
   const BLOCK_SIZE = 10;
@@ -121,7 +159,7 @@
 
   function applyMutation(pos1: number, nextAa: string) {
     if (disabled) return;
-    const updated = mutateResidueInRaw(value, clampedEntryIdx, pos1, nextAa);
+    const updated = mutateResidueInRaw(value, clampedEntryIdx, pos1, nextAa, activePolymerKind);
     if (updated === null || updated === value) return;
     onChange(updated);
     cmdError = null;
@@ -130,13 +168,13 @@
   function submitCommand(ev: Event) {
     ev.preventDefault();
     if (!curEntry) return;
-    const parsed = parseMutationCommand(cmdInput);
+    const parsed = parseMutationCommand(cmdInput, activePolymerKind);
     if (parsed.kind === 'error') {
       cmdError = parsed.message;
       return;
     }
     if (parsed.pos > curEntry.residues.length) {
-      cmdError = `Position ${parsed.pos} exceeds length (${curEntry.residues.length} aa).`;
+      cmdError = `Position ${parsed.pos} exceeds length (${curEntry.residues.length} ${unitLbl}).`;
       return;
     }
     const existing = curEntry.residues[parsed.pos - 1];
@@ -183,7 +221,7 @@
       !ev.ctrlKey &&
       !ev.altKey &&
       ev.key.length === 1 &&
-      STANDARD_AA_SET.has(ev.key.toUpperCase())
+      activeValidSet.has(ev.key.toUpperCase())
     ) {
       ev.preventDefault();
       ev.stopPropagation();
@@ -230,7 +268,13 @@
 
 <div class="seq-editor" class:is-disabled={disabled}>
   <div class="seq-hdr">
-    <span class="seq-lbl">Amino acid sequence</span>
+    <span class="seq-lbl">
+      {activePolymerKind === 'rna'
+        ? 'RNA sequence'
+        : activePolymerKind === 'dna'
+          ? 'DNA sequence'
+          : 'Sequence'}
+    </span>
     <div class="seq-hdr-actions">
       {#if entries.length > 1 && effectiveMode === 'residues'}
         <select
@@ -309,7 +353,7 @@
       </form>
       <div class="seq-readout" aria-live="polite">
         {#if readoutCell}
-          {@const meta = AA_BY_CODE[readoutCell.aa]}
+          {@const meta = activeMetaByCode[readoutCell.aa]}
           <span class="ro-pos">Pos {readoutCell.pos}</span>
           <span class="ro-aa">{readoutCell.aa}</span>
           {#if meta}
@@ -345,7 +389,7 @@
             </div>
             <div class="seq-cells">
               {#each blk.cells as cell (cell.pos)}
-                {@const meta = AA_BY_CODE[cell.aa]}
+                {@const meta = activeMetaByCode[cell.aa]}
                 {@const isSelected = selectedPos === cell.pos}
                 {@const isMutated = mutatedPosSet.has(cell.pos)}
                 {#if cell.startsNewChain}
@@ -414,7 +458,7 @@
 
     <div class="seq-foot-right">
       {#if effectiveMode === 'raw' && rawCursor}
-        {@const cMeta = AA_BY_CODE[rawCursor.aa]}
+        {@const cMeta = activeMetaByCode[rawCursor.aa]}
         <span class="raw-cursor-chip">
           Pos {rawCursor.pos}/{rawCursor.total} · {rawCursor.aa}{cMeta ? ` (${cMeta.three})` : ''}
         </span>
@@ -447,7 +491,7 @@
   </div>
 
   {#if effectiveMode === 'residues' && selectedCell}
-    {@const selMeta = AA_BY_CODE[selectedCell.aa]}
+    {@const selMeta = activeMetaByCode[selectedCell.aa]}
     <div class="mut-picker" role="region" aria-label={`Mutate position ${selectedCell.pos}`}>
       <div class="mut-picker-top">
         <span class="mut-picker-title">
@@ -464,7 +508,7 @@
         </button>
       </div>
       <div class="aa-palette">
-        {#each STANDARD_AAS as aa (aa.code)}
+        {#each activePalette as aa (aa.code)}
           <button
             type="button"
             class="pal-btn grp-{aa.group}"

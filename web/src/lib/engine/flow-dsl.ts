@@ -123,6 +123,8 @@ export const LOCALFOLD_MODEL_ALIASES: Record<string, string> = {
   openfold3: 'openbind0',
   'protenix-v2': 'protenix2',
   'mol-1': 'mol1',
+  nucleo: 'nucleo1',
+  'nucleo-1': 'nucleo1',
   'intellifold-2': 'intellifold2',
   alphafold3: 'af3',
   esmfold2: 'ef2-fast-300m',
@@ -222,6 +224,9 @@ export const FLOW_MODEL_ALIASES: Record<string, FlowAliasResolution> = {
   opendde: { adapterId: 'localfold-af2', presetParams: { model: 'opendde' } },
   mol1: { adapterId: 'localfold-af2', presetParams: { model: 'mol1' } },
   'mol-1': { adapterId: 'localfold-af2', presetParams: { model: 'mol1' } },
+  nucleo: { adapterId: 'localfold-af2', presetParams: { model: 'nucleo1' } },
+  nucleo1: { adapterId: 'localfold-af2', presetParams: { model: 'nucleo1' } },
+  'nucleo-1': { adapterId: 'localfold-af2', presetParams: { model: 'nucleo1' } },
   intellifold2: { adapterId: 'localfold-af2', presetParams: { model: 'intellifold2' } },
   'intellifold-2': { adapterId: 'localfold-af2', presetParams: { model: 'intellifold2' } },
   af3: { adapterId: 'localfold-af2', presetParams: { model: 'af3' } },
@@ -552,10 +557,20 @@ function validateUniProtIdEdge(raw: string): string | null {
   return null;
 }
 
-function validateSequenceTextEdge(raw: string): string | null {
+const VALID_RNA_SET_EDGE = new Set(['A', 'C', 'G', 'U']);
+const VALID_DNA_SET_EDGE = new Set(['A', 'C', 'G', 'T']);
+
+function validateSequenceTextEdge(raw: string, polymerTypeRaw?: unknown): string | null {
+  const polyRaw = typeof polymerTypeRaw === 'string' ? polymerTypeRaw.trim().toLowerCase() : 'auto';
+  const polymerMode: 'auto' | 'protein' | 'rna' | 'dna' =
+    polyRaw === 'protein' || polyRaw === 'rna' || polyRaw === 'dna' ? polyRaw : 'auto';
   const text = raw.trim();
   if (!text) {
-    return 'Enter at least one amino acid sequence.';
+    return polymerMode === 'rna'
+      ? 'Enter at least one RNA sequence (A, C, G, U).'
+      : polymerMode === 'dna'
+        ? 'Enter at least one DNA sequence (A, C, G, T).'
+        : 'Enter at least one amino acid sequence (or RNA sequence).';
   }
   const lines = text.split(/\r?\n/);
   const entries: string[] = [];
@@ -583,29 +598,39 @@ function validateSequenceTextEdge(raw: string): string | null {
   let totalResidues = 0;
   let maxLen = 0;
   for (const seq of entries) {
-    let aaCount = 0;
-    for (const ch of seq) {
-      if (ch === ':' || ch === '/') continue;
-      if (!VALID_AA_SET_EDGE.has(ch)) {
-        illegal.add(ch);
-      } else {
-        aaCount++;
+    const chains = seq.split(/[:/]+/).filter(Boolean);
+    let count = 0;
+    for (const chain of chains) {
+      let allowed = VALID_AA_SET_EDGE;
+      if (polymerMode === 'rna') {
+        allowed = VALID_RNA_SET_EDGE;
+      } else if (polymerMode === 'dna') {
+        allowed = VALID_DNA_SET_EDGE;
+      } else if (polymerMode === 'auto' && chain.includes('U') && /^[ACGU]+$/.test(chain)) {
+        allowed = VALID_RNA_SET_EDGE;
+      }
+      for (const ch of chain) {
+        if (!allowed.has(ch)) {
+          illegal.add(ch);
+        } else {
+          count++;
+        }
       }
     }
-    totalResidues += aaCount;
-    if (aaCount > maxLen) maxLen = aaCount;
+    totalResidues += count;
+    if (count > maxLen) maxLen = count;
   }
 
   if (illegal.size > 0) {
     const shown = [...illegal].slice(0, 6).join(', ');
     const list = illegal.size > 6 ? `${shown} (+${illegal.size - 6} more)` : shown;
-    return `Invalid residue character${illegal.size > 1 ? 's' : ''}: ${list} (use standard 20 AAs, or ':' between chains).`;
+    return `Invalid residue character${illegal.size > 1 ? 's' : ''}: ${list} (use standard 20 AAs or RNA bases A/C/G/U, or ':' between chains).`;
   }
   if (totalResidues === 0 || maxLen === 0) {
-    return 'Sequence contains no amino acid residues (minimum 5 aa required).';
+    return 'Sequence contains no valid residues (minimum 5 required).';
   }
   if (maxLen < 5) {
-    return `Sequence too short (${maxLen} aa) — minimum 5 amino acids required.`;
+    return `Sequence too short (${maxLen} residues) — minimum 5 required.`;
   }
   return null;
 }
@@ -1332,7 +1357,7 @@ export function validateGraphEdge(
       if (p.sequence !== undefined && p.sequence !== null && typeof p.sequence !== 'string') {
         errors.push({ code: 'INVALID_PARAM', message: `"${nodeLabel}": sequence must be a string.`, nodeId: node.id, token: 'sequence' });
       } else {
-        const seqErr = validateSequenceTextEdge(safeStr(p.sequence));
+        const seqErr = validateSequenceTextEdge(safeStr(p.sequence), p.polymerType);
         if (seqErr) {
           errors.push({ code: 'INVALID_PARAM', message: `"${nodeLabel}": ${seqErr}`, nodeId: node.id, token: 'sequence' });
         }

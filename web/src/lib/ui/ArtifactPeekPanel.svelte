@@ -817,6 +817,9 @@
       ),
     ),
   );
+  let hasFoldPtmRnaMetrics = $derived(
+    Boolean(foldArt?.folds.some((f) => isFiniteNum(f.ptmRna))),
+  );
 
   function formatAdapterName(sourceModelId: string): string {
     return ADAPTER_REGISTRY[sourceModelId]?.shortName ?? sourceModelId;
@@ -1366,6 +1369,9 @@
           <th>Len</th>
           <th>pLDDT</th>
           <th>pTM</th>
+          {#if hasFoldPtmRnaMetrics}
+            <th title="US-align RNA predicted TM-score over RNA tokens (Nucleo)">pTM (RNA)</th>
+          {/if}
           {#if hasFoldMultiChainMetrics}
             <th title="Interface predicted TM-score (multi-chain)">ipTM</th>
             <th title={`Mean interface PAE (Å, pass < ${ipaeThreshold})`}>iPAE</th>
@@ -1381,16 +1387,20 @@
           {@const confAvail = f.confidenceAvailable !== false && isFiniteNum(f.meanPlddt)}
           {@const fIpae = hasFoldMultiChainMetrics ? computeIpaeFromPae(f.pae, f.chainLengths) : null}
           {@const fIpsae = hasFoldMultiChainMetrics ? resolveFoldIpsae(f) : null}
+          {@const fUnit = f.polymerType === 'rna' || f.polymerType === 'dna' ? 'nt' : f.polymerType === 'mixed' ? 'res' : 'aa'}
           <tr class:selected={i === selectedFoldIdx} onclick={() => onSelectFold(i)}>
             {#if foldMultiDesign}
               <td><span class="design-tag">{entry.designLabel || '—'}</span></td>
             {/if}
             <td><code>{f.sequenceId}</code></td>
-            <td>{f.sequence.length} aa</td>
+            <td>{f.sequence.length} {fUnit}</td>
             <td class:good-val={confAvail && f.meanPlddt >= plddtThreshold}>
               {confAvail ? fmtNum(f.meanPlddt, 1) : 'N/A'}
             </td>
             <td>{fmtNum(f.ptm, 2)}</td>
+            {#if hasFoldPtmRnaMetrics}
+              <td>{fmtNum(f.ptmRna, 2)}</td>
+            {/if}
             {#if hasFoldMultiChainMetrics}
               <td>{fmtNum(f.iptm, 2)}</td>
               <td class:good-val={isFiniteNum(fIpae) && fIpae < ipaeThreshold}>
@@ -1478,6 +1488,9 @@
           {/if}
           {#if isFiniteNum(activeFold.ptm)}
             <div><b>pTM:</b> {activeFold.ptm.toFixed(3)}</div>
+          {/if}
+          {#if isFiniteNum(activeFold.ptmRna)}
+            <div><b>pTM (RNA):</b> {activeFold.ptmRna.toFixed(3)}</div>
           {/if}
           {#if isFiniteNum(activeFold.iptm)}
             <div>

@@ -171,6 +171,12 @@ const LOCALFOLD_CHECKPOINT_META: Record<string, LocalFoldCheckpointMeta> = {
     familyNote:
       'Mol-1 (Apache-2.0, Molence Bio): 448-channel pair AF3-class model with 8 PairMixer blocks; keeps trunk single transition2 in FP32 for confidence calibration.',
   },
+  nucleo1: {
+    weightsRevision: '7a2c381f48b2',
+    quantizationDetail: '361 tensors (225 INT5 group-32 + 136 FP32 norms/biases) across 8 shards (~264.4 MiB) hosted at ramithuh/nucleo1-webgpu',
+    familyNote:
+      'Nucleo nucleo_post_casp v1.0.3 (Apache-2.0, Stanford Das Lab / HHMI Janelia / NVIDIA; Protenix v1.0.0 backbone by ByteDance): RNA & RNA–protein/DNA/ligand 3D co-folding with US-align RNA ptm_rna confidence. Template-free core bundle.',
+  },
   intellifold2: {
     weightsRevision: '6634c1398a78',
     quantizationDetail: '406 tensors at INT5 across 40 shards (~612 MB); 512-ch trunk pair, 256-ch template stack',

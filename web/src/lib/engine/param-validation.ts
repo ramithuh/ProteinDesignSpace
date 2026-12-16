@@ -232,6 +232,8 @@ export function clampNumeric(value: number, spec: NumericFieldSpec): number {
   return n;
 }
 
+export type SequencePolymerMode = 'auto' | 'protein' | 'rna' | 'dna';
+
 export interface SequenceValidationResult {
   status: 'ok' | 'warn' | 'error';
   numSequences: number;
@@ -239,10 +241,29 @@ export interface SequenceValidationResult {
   chainsInFirst: number;
   illegalChars: string[];
   emptyHeaders?: string[];
+  /** Resolved coarse polymer type across validated chains (`'protein' | 'rna' | 'dna' | 'mixed'`). */
+  detectedPolymer?: 'protein' | 'rna' | 'dna' | 'mixed';
   message: string;
 }
 
 const VALID_AA_SET = new Set('ACDEFGHIKLMNPQRSTVWY'.split(''));
+const VALID_RNA_SET = new Set(['A', 'C', 'G', 'U']);
+const VALID_DNA_SET = new Set(['A', 'C', 'G', 'T']);
+
+export function normalizeSequencePolymerMode(raw: unknown): SequencePolymerMode {
+  const s = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (s === 'protein' || s === 'rna' || s === 'dna' || s === 'auto') return s;
+  return 'auto';
+}
+
+/** Detect whether a single uppercase chain segment is strictly canonical RNA (`[ACGU]+` containing at least one `U`). */
+export function isAutoDetectedRnaChain(chain: string): boolean {
+  if (!chain || !chain.includes('U')) return false;
+  for (let i = 0; i < chain.length; i++) {
+    if (!VALID_RNA_SET.has(chain[i])) return false;
+  }
+  return true;
+}
 
 /**
  * Normalize EvoDiff template / fixedSequence inputs by converting explicit
@@ -256,8 +277,16 @@ export function sanitizeEvoDiffFixedSequence(raw: unknown): string {
 }
 
 /**
- * Validate plain or multi-FASTA amino acid sequence input (allowing `:` for multi-chain). */
-export function validateSequenceText(raw: string): SequenceValidationResult {
+ * Validate plain or multi-FASTA biopolymer sequence input (allowing `:` or `/` for multi-chain).
+ * Supports protein (`20 AA`), RNA (`A/C/G/U`), DNA (`A/C/G/T`), and `'auto'` (default: detects
+ * `U`-containing `[ACGU]+` chains as RNA while preserving strict 20-AA validation for proteins).
+ */
+export function validateSequenceText(
+  raw: string,
+  polymerModeRaw: SequencePolymerMode = 'auto',
+): SequenceValidationResult {
+  const polymerMode = normalizeSequencePolymerMode(polymerModeRaw);
+  const unitLabel = polymerMode === 'rna' || polymerMode === 'dna' ? 'nt' : 'aa';
   const text = raw.trim();
   if (!text) {
     return {
@@ -267,7 +296,12 @@ export function validateSequenceText(raw: string): SequenceValidationResult {
       chainsInFirst: 0,
       illegalChars: [],
       emptyHeaders: [],
-      message: 'Enter at least one amino acid sequence.',
+      message:
+        polymerMode === 'rna'
+          ? 'Enter at least one RNA sequence (A, C, G, U).'
+          : polymerMode === 'dna'
+            ? 'Enter at least one DNA sequence (A, C, G, T).'
+            : 'Enter at least one amino acid sequence (or RNA sequence).',
     };
   }
 
@@ -310,28 +344,71 @@ export function validateSequenceText(raw: string): SequenceValidationResult {
   }
 
   const illegal = new Set<string>();
+  const detectedKinds = new Set<'protein' | 'rna' | 'dna'>();
   let totalResidues = 0;
   let minLen = Infinity;
   let maxLen = 0;
   for (const seq of entries) {
-    let aaCount = 0;
-    for (const ch of seq) {
-      if (ch === ':' || ch === '/') continue;
-      if (!VALID_AA_SET.has(ch)) {
-        illegal.add(ch);
+    const chains = seq.split(/[:/]+/).filter(Boolean);
+    let entryCount = 0;
+    for (const chain of chains) {
+      let allowedSet: Set<string>;
+      let chainKind: 'protein' | 'rna' | 'dna';
+      if (polymerMode === 'rna') {
+        allowedSet = VALID_RNA_SET;
+        chainKind = 'rna';
+      } else if (polymerMode === 'dna') {
+        allowedSet = VALID_DNA_SET;
+        chainKind = 'dna';
+      } else if (polymerMode === 'protein') {
+        allowedSet = VALID_AA_SET;
+        chainKind = 'protein';
+      } else if (isAutoDetectedRnaChain(chain)) {
+        allowedSet = VALID_RNA_SET;
+        chainKind = 'rna';
       } else {
-        aaCount++;
+        allowedSet = VALID_AA_SET;
+        chainKind = 'protein';
+      }
+      detectedKinds.add(chainKind);
+      for (const ch of chain) {
+        if (!allowedSet.has(ch)) {
+          illegal.add(ch);
+        } else {
+          entryCount++;
+        }
       }
     }
-    totalResidues += aaCount;
-    if (aaCount < minLen) minLen = aaCount;
-    if (aaCount > maxLen) maxLen = aaCount;
+    totalResidues += entryCount;
+    if (entryCount < minLen) minLen = entryCount;
+    if (entryCount > maxLen) maxLen = entryCount;
   }
+
+  const detectedPolymer: 'protein' | 'rna' | 'dna' | 'mixed' =
+    detectedKinds.size > 1
+      ? 'mixed'
+      : detectedKinds.size === 1
+        ? [...detectedKinds][0]
+        : polymerMode === 'auto'
+          ? 'protein'
+          : polymerMode;
+  const displayUnit =
+    detectedPolymer === 'rna' || detectedPolymer === 'dna'
+      ? 'nt'
+      : detectedPolymer === 'mixed'
+        ? 'res'
+        : unitLabel;
 
   const chainsInFirst = entries[0].split(/[:/]/).filter(Boolean).length;
   if (illegal.size > 0) {
     const shown = [...illegal].slice(0, 6).join(', ');
     const list = illegal.size > 6 ? `${shown} (+${illegal.size - 6} more)` : shown;
+    const alphabetHint =
+      polymerMode === 'rna'
+        ? `use canonical RNA bases A, C, G, U, or ':' between chains`
+        : polymerMode === 'dna'
+          ? `use canonical DNA bases A, C, G, T, or ':' between chains`
+          : `use standard 20 AAs or RNA bases A/C/G/U, or ':' between chains`;
     return {
       status: 'error',
       numSequences: entries.length,
@@ -339,7 +416,8 @@ export function validateSequenceText(raw: string): SequenceValidationResult {
       chainsInFirst,
       illegalChars: [...illegal],
       emptyHeaders,
-      message: `Invalid residue character${illegal.size > 1 ? 's' : ''}: ${list} (use standard 20 AAs, or ':' between chains).`,
+      detectedPolymer,
+      message: `Invalid residue character${illegal.size > 1 ? 's' : ''}: ${list} (${alphabetHint}).`,
     };
   }
 
@@ -351,7 +429,8 @@ export function validateSequenceText(raw: string): SequenceValidationResult {
       chainsInFirst,
       illegalChars: [],
       emptyHeaders,
-      message: 'Sequence contains no amino acid residues (minimum 5 aa required).',
+      detectedPolymer,
+      message: `Sequence contains no valid residues (minimum 5 ${displayUnit} required).`,
     };
   }
 
@@ -363,7 +442,8 @@ export function validateSequenceText(raw: string): SequenceValidationResult {
       chainsInFirst,
       illegalChars: [],
       emptyHeaders,
-      message: `Sequence too short (${maxLen} aa) — minimum 5 amino acids required.`,
+      detectedPolymer,
+      message: `Sequence too short (${maxLen} ${displayUnit}) — minimum 5 ${displayUnit === 'nt' ? 'nucleotides' : 'amino acids'} required.`,
     };
   }
 
@@ -375,7 +455,8 @@ export function validateSequenceText(raw: string): SequenceValidationResult {
       chainsInFirst,
       illegalChars: [],
       emptyHeaders,
-      message: `Contains an entry shorter than 5 aa (${minLen} aa) which will be skipped.`,
+      detectedPolymer,
+      message: `Contains an entry shorter than 5 ${displayUnit} (${minLen} ${displayUnit}) which will be skipped.`,
     };
   }
 
@@ -392,15 +473,24 @@ export function validateSequenceText(raw: string): SequenceValidationResult {
       chainsInFirst,
       illegalChars: [],
       emptyHeaders,
+      detectedPolymer,
       message: `Empty FASTA record (${preview}${more}) has no sequence residues and will be skipped.`,
     };
   }
 
   const chainNote = chainsInFirst > 1 ? ` · ${chainsInFirst} chains` : '';
+  const kindTag =
+    detectedPolymer === 'rna'
+      ? ' RNA'
+      : detectedPolymer === 'dna'
+        ? ' DNA'
+        : detectedPolymer === 'mixed'
+          ? ' (mixed)'
+          : '';
   const summary =
     entries.length === 1
-      ? `${totalResidues} aa${chainNote}`
-      : `${entries.length} sequences · ${totalResidues} total aa${chainNote}`;
+      ? `${totalResidues} ${displayUnit}${kindTag}${chainNote}`
+      : `${entries.length} sequences · ${totalResidues} total ${displayUnit}${kindTag}${chainNote}`;
 
   return {
     status: 'ok',
@@ -409,6 +499,7 @@ export function validateSequenceText(raw: string): SequenceValidationResult {
     chainsInFirst,
     illegalChars: [],
     emptyHeaders: [],
+    detectedPolymer,
     message: summary,
   };
 }
@@ -905,7 +996,10 @@ export function validateNodeParams(
     if (p.sequence !== undefined && p.sequence !== null && typeof p.sequence !== 'string') {
       errs.push(`"${label}": sequence must be a string.`);
     } else {
-      const check = validateSequenceText(safeStr(p.sequence));
+      const check = validateSequenceText(
+        safeStr(p.sequence),
+        normalizeSequencePolymerMode(p.polymerType),
+      );
       if (check.status === 'error') {
         errs.push(`"${label}": ${check.message}`);
       }

@@ -26,13 +26,13 @@ import { validateNodeParams } from '$lib/engine/param-validation';
 import type { WorkflowGraph } from '$lib/engine/types';
 
 describe('engine/catalog & biologist terminology', () => {
-  it('exposes complete registry metadata for all 21 LocalFold models, 3 MPNN variants, 9 RFD4 tasks, and 7 presets', () => {
-    expect(LOCALFOLD_MODEL_OPTIONS).toHaveLength(21);
+  it('exposes complete registry metadata for all 22 LocalFold models, 3 MPNN variants, 9 RFD4 tasks, and 7 presets', () => {
+    expect(LOCALFOLD_MODEL_OPTIONS).toHaveLength(22);
     expect(LOCALFOLD_MODEL_OPTIONS.filter((m) => m.family === 'af2')).toHaveLength(5);
     expect(LOCALFOLD_MODEL_OPTIONS.filter((m) => m.family === 'af2-multimer')).toHaveLength(5);
-    expect(LOCALFOLD_MODEL_OPTIONS.filter((m) => m.family === 'af3')).toHaveLength(8);
+    expect(LOCALFOLD_MODEL_OPTIONS.filter((m) => m.family === 'af3')).toHaveLength(9);
     expect(LOCALFOLD_MODEL_OPTIONS.filter((m) => m.family === 'bioemu2').map((m) => m.id)).toEqual(['bioemu2']);
-    expect(new Set(LOCALFOLD_MODEL_OPTIONS.map((m) => m.id)).size).toBe(21);
+    expect(new Set(LOCALFOLD_MODEL_OPTIONS.map((m) => m.id)).size).toBe(22);
     for (const m of LOCALFOLD_MODEL_OPTIONS) {
       expect(m.approxMB).toBeGreaterThan(0);
       expect(m.license.length).toBeGreaterThan(0);
@@ -94,7 +94,7 @@ describe('engine/catalog & biologist terminology', () => {
     expect(lf.subGroups[4].items.map((m) => m.key)).toEqual(['bioemu2']);
     expect(lf.subGroups[0].items).toHaveLength(5);
     expect(lf.subGroups[1].items).toHaveLength(5);
-    expect(lf.subGroups[2].items).toHaveLength(8);
+    expect(lf.subGroups[2].items).toHaveLength(9);
     const fast = lf.subGroups[3].items;
     expect(fast.map((m) => m.key)).toEqual(['ef2-fast-300m', 'ef2-fast-600m']);
     for (const m of fast) {
@@ -148,7 +148,7 @@ describe('engine/catalog & biologist terminology', () => {
     const lfAf3 = af3Res.find((r) => r.item.id === 'localfold-af2')!;
     expect(lfAf3).toBeDefined();
     expect(lfAf3.hasNarrowedSubMatch).toBe(true);
-    expect(lfAf3.matchingSubItems).toHaveLength(8);
+    expect(lfAf3.matchingSubItems).toHaveLength(9);
     expect(lfAf3.matchingSubItems.some((s) => s.key === 'boltz2')).toBe(true);
     expect(lfAf3.matchingSubItems.some((s) => s.key === 'monomer')).toBe(false);
 
@@ -194,7 +194,7 @@ describe('engine/catalog & biologist terminology', () => {
 
     const pred = CATALOG_CATEGORIES.find((c) => c.id === 'prediction')!;
     expect(pred.footnote).toContain('LocalFold');
-    expect(pred.subGroups.flatMap((g) => g.items)).toHaveLength(21);
+    expect(pred.subGroups.flatMap((g) => g.items)).toHaveLength(22);
 
     const boltz = filterCatalogCategories('boltz');
     expect(boltz.map((b) => b.category.id).sort()).toEqual(['generation', 'prediction']);

@@ -18,6 +18,7 @@
     computeUploadDigest,
     isValidSha256Hex,
     validatePdbId,
+    normalizeSequencePolymerMode,
     validateSequenceText,
     validateStructureText,
     validateUniProtId,
@@ -1562,11 +1563,26 @@
       {/if}
 
     {:else if node.adapterId === 'sequence-input'}
-      {@const seqCheck = validateSequenceText(sequenceDraft)}
+      {@const seqPolymerMode = normalizeSequencePolymerMode(node.params.polymerType)}
+      {@const seqCheck = validateSequenceText(sequenceDraft, seqPolymerMode)}
+      <label class="full">
+        Polymer Type
+        <select
+          {disabled}
+          value={seqPolymerMode}
+          onchange={(e) => setParam('polymerType', e.currentTarget.value)}
+        >
+          <option value="auto">Auto (Protein / RNA)</option>
+          <option value="protein">Protein (20 AA)</option>
+          <option value="rna">RNA (A/C/G/U)</option>
+          <option value="dna">DNA (A/C/G/T)</option>
+        </select>
+      </label>
       <div class="full">
         <SequenceEditor
           nodeId={node.id}
           value={sequenceDraft}
+          polymerType={seqPolymerMode}
           {disabled}
           validation={seqCheck}
           onChange={(nextVal) => scheduleTextParam('sequence', nextVal)}

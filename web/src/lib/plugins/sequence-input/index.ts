@@ -1,7 +1,7 @@
 // Layer 3 Native ModelPlugin — sequence-input
 
 import { ADAPTER_REGISTRY } from '$lib/engine/registry';
-import { validateSequenceText } from '$lib/engine/param-validation';
+import { normalizeSequencePolymerMode, validateSequenceText } from '$lib/engine/param-validation';
 import { PROTEIN_DOMAIN_ID } from '$lib/domains/protein-biopolymer';
 import type { ArtifactEnvelope, KernelAdapterManifest, ModelPlugin } from '$lib/kernel';
 import type { WorkflowNode } from '$lib/engine/types';
@@ -40,21 +40,28 @@ export const sequenceInputPlugin: ModelPlugin = {
   },
   catalog: {
     categoryId: 'source',
-    conciseRole: 'Paste amino acid sequences (plain text or FASTA)',
-    searchKeywords: ['fasta', 'sequence', 'amino acid', 'input'],
+    conciseRole: 'Paste protein, RNA, or DNA sequences (plain text or FASTA)',
+    searchKeywords: ['fasta', 'sequence', 'amino acid', 'rna', 'dna', 'nucleotide', 'input'],
   },
   display: {
     formatCanvasSummary: (params) => {
       const raw = String(params.sequence ?? '').trim();
       if (!raw) return 'Sequence Input';
-      const check = validateSequenceText(raw);
-      return check.numSequences > 1 ? `${check.numSequences} sequences` : `${check.totalResidues} aa`;
+      const check = validateSequenceText(raw, normalizeSequencePolymerMode(params.polymerType));
+      const unit =
+        check.detectedPolymer === 'rna' || check.detectedPolymer === 'dna'
+          ? 'nt'
+          : check.detectedPolymer === 'mixed'
+            ? 'res'
+            : 'aa';
+      return check.numSequences > 1 ? `${check.numSequences} sequences` : `${check.totalResidues} ${unit}`;
     },
     sourceRole: 'sequence-source',
   },
   preflight: (ctx) => {
     const raw = typeof ctx.params.sequence === 'string' ? ctx.params.sequence.trim() : '';
-    const count = raw ? Math.max(1, validateSequenceText(raw).numSequences) : 1;
+    const poly = normalizeSequencePolymerMode(ctx.params.polymerType);
+    const count = raw ? Math.max(1, validateSequenceText(raw, poly).numSequences) : 1;
     return {
       estimatedVramMB: 0,
       estimatedDownloadMB: 0,

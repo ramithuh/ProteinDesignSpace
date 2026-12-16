@@ -35,10 +35,19 @@
       name: 'LocalFold',
       role: 'WebGPU Structure Prediction Runtime',
       detail:
-        'Browser-native WebGPU engine by Sergey Ovchinnikov powering AlphaFold2, AF2-Multimer v3, RoseTTAFold3, Boltz-2, Protenix-v2, OpenBind-0 (OpenFold3 v0.5.0), OpenDDE, Mol-1, IntelliFold-2 & AlphaFold 3 refolding.',
+        'Browser-native WebGPU engine by Sergey Ovchinnikov powering AlphaFold2, AF2-Multimer v3, RoseTTAFold3, Boltz-2, Protenix-v2, OpenBind-0 (OpenFold3 v0.5.0), OpenDDE, Mol-1, Nucleo (RNA 3D), IntelliFold-2 & AlphaFold 3 refolding.',
       license: 'Beer-Ware (code); upstream weight terms',
       url: 'https://github.com/sokrypton/localfold',
       linkLabel: 'sokrypton/localfold',
+    },
+    {
+      name: 'Nucleo (nucleo_post_casp v1.0.3)',
+      role: 'RNA & RNA-Complex 3D Structure Prediction',
+      detail:
+        'All-atom RNA and RNA–protein/DNA/ligand 3D co-folding with US-align ptm_rna confidence (Stanford Das Lab, HHMI Janelia & NVIDIA; Protenix v1.0.0 backbone by ByteDance), INT5-g32 WebGPU bundle.',
+      license: 'Apache-2.0',
+      url: 'https://github.com/RNA-Structure-AI-HHMI/nucleo',
+      linkLabel: 'RNA-Structure-AI-HHMI/nucleo',
     },
     {
       name: 'RFD4-Proteina WebGPU',

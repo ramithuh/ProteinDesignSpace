@@ -45,7 +45,7 @@ import {
   clampLocalFoldRecycles,
   computeAf2MsaBudgets,
   createMsaSearchCache,
-  parseCandidateProteinChains,
+  parseCandidatePolymerChains,
   resolveAf2Tolerance,
   resolveMsaChainIdsSafely,
   resolveMsaForCandidate,
@@ -86,9 +86,14 @@ const AF3_MODELS = new Set([
   'protenix2',
   'opendde',
   'mol1',
+  'nucleo1',
   'intellifold2',
   'af3',
 ]);
+
+// Pinned immutable Hugging Face revision for Nucleo (nucleo_post_casp v1.0.3, Apache-2.0) INT5-g32 bundle.
+const NUCLEO1_REMOTE_WEIGHTS_BASE =
+  'https://huggingface.co/ramithuh/nucleo1-webgpu/resolve/7a2c381f48b2e5922764a47c43798053d0a07be8/model-nucleo1-int5/';
 
 function collectOwnedTransferables(views: Array<ArrayBufferView | undefined>): Transferable[] {
   const seen = new Set<ArrayBuffer>();
@@ -290,7 +295,9 @@ async function ensureDevice() {
   if (!('gpu' in navigator) || !navigator.gpu) {
     throw new Error('WebGPU is required for LocalFold but is not available in this browser');
   }
-  const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+  const adapter =
+    (await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' })) ??
+    (await navigator.gpu.requestAdapter());
   if (!adapter) throw new Error('No compatible WebGPU adapter found for LocalFold');
   const dev: GPUDevice = await lfCore.requestAlphaFoldDevice(adapter, {
     memoryBudgetBytes: resolveLocalFoldMemoryBudgetBytes(),
@@ -454,7 +461,10 @@ async function ensureModelLoaded(ctx: WorkerRunContext, modelKey: string, maxTar
   if (AF3_MODELS.has(modelKey)) {
     await ensureAf3Modules(ctx);
     const manifest = await lfCore.loadManifest(modelKey);
-    const base = lfCore.bundleBaseUrl(modelKey);
+    let base = lfCore.bundleBaseUrl(modelKey);
+    if (modelKey === 'nucleo1' && !/^https?:\/\//i.test(String(base ?? ''))) {
+      base = NUCLEO1_REMOTE_WEIGHTS_BASE;
+    }
     const store = await lfCore.HttpTensorStore.fromManifest(
       base,
       manifest,
@@ -804,22 +814,53 @@ createWorkerHarness({
       }
       if (totalTokens > maxTargetTokens) maxTargetTokens = totalTokens;
     }
-    const parsedCandsByTarget: Array<ReturnType<typeof parseCandidateProteinChains>> = [];
+    const parsedCandsByTarget: Array<ReturnType<typeof parseCandidatePolymerChains>> = [];
     const alignmentsByTarget: Array<TemplateAlignmentResult | null> = [];
     for (let i = 0; i < targets.length; i++) {
       const { cand } = targets[i];
-      const parsedCand = parseCandidateProteinChains(cand.sequence, cand.chainLengths);
+      const parsedCand = parseCandidatePolymerChains(
+        cand.sequence,
+        cand.chainLengths,
+        cand.chainKinds,
+        cand.polymerType ?? seqSet.polymerType,
+      );
       parsedCandsByTarget.push(parsedCand);
+      const hasPrimaryNucleic = parsedCand.chainKinds.some((k) => k !== 'protein');
+      if (hasPrimaryNucleic && !isAf3 && !isEsmfold2 && !isBioemu2) {
+        throw new Error(
+          `Refusing to fold nucleic acid chain(s) in "${cand.id}" with ${modelMeta?.shortLabel ?? modelKey}: AlphaFold2 only folds protein chains. Switch to Nucleo (RNA) or an AF3-class model.`,
+        );
+      }
       if (!isEsmfold2) {
         const cleanSeq = parsedCand.cleanSeq;
         if (cleanSeq.length === 0) {
           throw new Error(`Refusing to fold "${cand.id}": sequence is empty`);
         }
-        const validCount = (cleanSeq.match(/[ACDEFGHIKLMNPQRSTVWY]/g) ?? []).length;
-        if (validCount / cleanSeq.length < 0.5) {
-          throw new Error(
-            `Refusing to fold "${cand.id}": ${cleanSeq.length - validCount}/${cleanSeq.length} residues are unknown/non-canonical (>50% unknown). Check the upstream generator output.`,
-          );
+        for (let cIdx = 0; cIdx < parsedCand.chainSeqs.length; cIdx++) {
+          const cSeq = parsedCand.chainSeqs[cIdx];
+          const cKind = parsedCand.chainKinds[cIdx];
+          if (cKind === 'rna') {
+            const validCount = (cSeq.match(/[ACGU]/g) ?? []).length;
+            if (validCount / cSeq.length < 0.5) {
+              throw new Error(
+                `Refusing to fold "${cand.id}": RNA chain #${cIdx + 1} has ${cSeq.length - validCount}/${cSeq.length} non-canonical bases.`,
+              );
+            }
+          } else if (cKind === 'dna') {
+            const validCount = (cSeq.match(/[ACGT]/g) ?? []).length;
+            if (validCount / cSeq.length < 0.5) {
+              throw new Error(
+                `Refusing to fold "${cand.id}": DNA chain #${cIdx + 1} has ${cSeq.length - validCount}/${cSeq.length} non-canonical bases.`,
+              );
+            }
+          } else {
+            const validCount = (cSeq.match(/[ACDEFGHIKLMNPQRSTVWY]/g) ?? []).length;
+            if (validCount / cSeq.length < 0.5) {
+              throw new Error(
+                `Refusing to fold "${cand.id}": ${cSeq.length - validCount}/${cSeq.length} residues are unknown/non-canonical (>50% unknown). Check the upstream generator output.`,
+              );
+            }
+          }
         }
       }
       if (parsedTemplate) {
@@ -849,8 +890,15 @@ createWorkerHarness({
         })
       : baseConfig;
     const effectiveEsmfold2Steps = effectiveConfig.effectiveEsmfold2Steps;
+    const hasPrimaryNucleicTarget = parsedCandsByTarget.some((pc) =>
+      pc.chainKinds.some((k) => k !== 'protein'),
+    );
     const hasHoloContext =
-      dnaSeqs.length > 0 || rnaSeqs.length > 0 || ligandCcdCodes.length > 0 || ligandSmiles.length > 0;
+      hasPrimaryNucleicTarget ||
+      dnaSeqs.length > 0 ||
+      rnaSeqs.length > 0 ||
+      ligandCcdCodes.length > 0 ||
+      ligandSmiles.length > 0;
     const hasMultiChainTarget = parsedCandsByTarget.some((pc) => pc.chainLengths.length > 1);
     const useHostCuda = shouldUseHostCudaKernel({
       hostKernel: ctx.hostKernel,
@@ -1487,11 +1535,11 @@ createWorkerHarness({
         const cand = target.cand;
         const itemSeed = target.seed;
         const parsedCand = parsedCandsByTarget[i];
-        const cleanSeq = parsedCand.cleanSeq;
+        const candCleanSeq = parsedCand.cleanSeq;
         const alignment = alignmentsByTarget[i];
-        const { chainLengths, chainSeqs: proteinChainSeqs } = parsedCand;
+        const { chainLengths: candChainLengths, chainSeqs: candChainSeqs, chainKinds: candChainKinds } = parsedCand;
         const msaChainInfo = resolveMsaChainIdsSafely({
-          chainCount: proteinChainSeqs.length,
+          chainCount: candChainSeqs.length,
           candidateChainIds: cand.chainIds,
           lockedChains,
           chainRoles,
@@ -1500,8 +1548,9 @@ createWorkerHarness({
         const msa = await resolveMsaForCandidate({
           msaMode,
           modelKey,
-          chainSeqs: proteinChainSeqs,
+          chainSeqs: candChainSeqs,
           chainIds: msaChainInfo.chainIds,
+          chainKinds: candChainKinds,
           lockedChains: msaChainInfo.ambiguous ? undefined : lockedChains,
           chainRoles: msaChainInfo.ambiguous ? undefined : chainRoles,
           msaA3mText,
@@ -1516,20 +1565,27 @@ createWorkerHarness({
           throw new Error('Workflow run cancelled');
         }
 
-        const allPolymerSeqs = [...proteinChainSeqs, ...dnaSeqs, ...rnaSeqs];
+        const allPolymerSeqs = [...candChainSeqs, ...dnaSeqs, ...rnaSeqs];
         const chainKinds: Array<'protein' | 'dna' | 'rna'> = [
-          ...proteinChainSeqs.map(() => 'protein' as const),
+          ...candChainKinds,
           ...dnaSeqs.map(() => 'dna' as const),
           ...rnaSeqs.map(() => 'rna' as const),
         ];
+        const hasNucleicChains = chainKinds.some((k) => k !== 'protein');
         const colonSeq = allPolymerSeqs.join(':');
-        const hasExtraContext = dnaSeqs.length > 0 || rnaSeqs.length > 0 || parsedLigands.length > 0;
+        const hasExtraContext = hasNucleicChains || parsedLigands.length > 0;
         const foldStart = performance.now();
+        const primaryUnit =
+          parsedCand.polymerType === 'rna' || parsedCand.polymerType === 'dna'
+            ? 'nt'
+            : parsedCand.polymerType === 'mixed'
+              ? 'res'
+              : 'aa';
 
         ctx.progress(
           'fold',
           i / targets.length,
-          `Folding ${cand.id} with ${modelKey} (${cleanSeq.length} aa${parsedLigands.length ? ` + ${ligandCcdCodes.join(',')}` : ''}${dnaSeqs.length ? ` + ${dnaSeqs.length} DNA` : ''}${rnaSeqs.length ? ` + ${rnaSeqs.length} RNA` : ''}, ${recycles} rec, ${diffusionSteps} steps${msa.msaDepth > 1 ? `, MSA ${msa.msaDepth}` : ''})...`,
+          `Folding ${cand.id} with ${modelKey} (${candCleanSeq.length} ${primaryUnit}${parsedLigands.length ? ` + ${ligandCcdCodes.join(',')}` : ''}${dnaSeqs.length ? ` + ${dnaSeqs.length} DNA` : ''}${rnaSeqs.length ? ` + ${rnaSeqs.length} RNA` : ''}, ${recycles} rec, ${diffusionSteps} steps${msa.msaDepth > 1 ? `, MSA ${msa.msaDepth}` : ''})...`,
         );
 
         // Use upstream af3BatchFromA3m for BOTH single-sequence (alignment = null) and MSA paths:
@@ -1597,7 +1653,11 @@ createWorkerHarness({
             : recycles;
         const earlyStopped = recyclesRun < recycles;
         const pdbText = String(result.pdb ?? '');
-        const parsed = parsePdbBackbone(pdbText);
+        const includeNucleicInFold = hasNucleicChains || modelKey === 'nucleo1';
+        const parsed = parsePdbBackbone(pdbText, { includeNucleic: includeNucleicInFold });
+        const allPolymerLengths = allPolymerSeqs.map((s) => s.length);
+        const cleanSeq = includeNucleicInFold ? allPolymerSeqs.join('') : candCleanSeq;
+        const foldChainLengths = includeNucleicInFold ? allPolymerLengths : candChainLengths;
         const L = cleanSeq.length;
         const plddt = new Float32Array(L);
         if (Array.isArray(result.perResiduePlddt)) {
@@ -1608,7 +1668,7 @@ createWorkerHarness({
         }
         let sumPlddt = 0;
         for (let k = 0; k < plddt.length; k++) sumPlddt += plddt[k];
-        // Keep meanPlddt mathematically consistent with the per-residue protein plddt array
+        // Keep meanPlddt mathematically consistent with the per-residue polymer plddt array
         // (upstream AF3/RF3 result.meanPlddt averages over ligand atoms too, which caused mean < min(range)).
         const meanPlddt =
           plddt.length > 0 && sumPlddt > 0
@@ -1620,17 +1680,22 @@ createWorkerHarness({
         const paeRaw = result.scores?.pae as Float32Array | undefined;
         const ptmVal =
           typeof result.ptm === 'number' && Number.isFinite(result.ptm) ? result.ptm : null;
+        const rawPtmRna = result.ptmRna ?? result.scores?.ptmRna;
+        const ptmRnaVal =
+          typeof rawPtmRna === 'number' && Number.isFinite(rawPtmRna) ? rawPtmRna : null;
         const rawIptm = result.iptm ?? result.scores?.iptm;
         const iptmVal = typeof rawIptm === 'number' && Number.isFinite(rawIptm) ? rawIptm : null;
         const chainIds =
-          parsed.chainIds.length === cleanSeq.length
+          parsed.chainIds.length === L
             ? parsed.chainIds
-            : chainIdsFromLengths(chainLengths);
+            : chainIdsFromLengths(foldChainLengths);
         const uniqueChains = [...new Set(chainIds)];
-        // Build distinct labels for EVERY polymer & ligand entity (1-based asymId order: protein, DNA, RNA, ligands)
+        // Build distinct labels for EVERY polymer & ligand entity (1-based asymId order: polymer chains, ligands)
         const entityLabels: string[] = [...uniqueChains];
-        for (let d = 0; d < dnaSeqs.length; d++) entityLabels.push(`DNA${d + 1}`);
-        for (let r = 0; r < rnaSeqs.length; r++) entityLabels.push(`RNA${r + 1}`);
+        if (!includeNucleicInFold) {
+          for (let d = 0; d < dnaSeqs.length; d++) entityLabels.push(`DNA${d + 1}`);
+          for (let r = 0; r < rnaSeqs.length; r++) entityLabels.push(`RNA${r + 1}`);
+        }
         const ligLabelCounts = new Map<string, number>();
         for (let lIdx = 0; lIdx < parsedLigands.length; lIdx++) {
           const base = (ligandCcdCodes[lIdx] || `LIG${lIdx + 1}`).trim();
@@ -1650,9 +1715,9 @@ createWorkerHarness({
           1,
         );
 
-        // For AF3/RF3 protein+DNA/RNA/ligand complexes, preserve per-entity chain IDs from batch.asymId
+        // For AF3/RF3/Nucleo protein+DNA/RNA/ligand complexes, preserve per-entity chain IDs from batch.asymId
         // so distinct non-protein entities are NEVER pooled into one synthetic 'LIG' chain for ipSAE!
-        let ipsaeChainLengths = chainLengths;
+        let ipsaeChainLengths = foldChainLengths;
         let ipsaeChainIds = chainIds;
         if (paeRaw && paeRaw.length > cleanSeq.length * cleanSeq.length) {
           const paeDim = Math.round(Math.sqrt(paeRaw.length));
@@ -1680,7 +1745,7 @@ createWorkerHarness({
               ipsaeChainLengths = entityLens;
             } else {
               const extraTokens = paeDim - cleanSeq.length;
-              ipsaeChainLengths = [...chainLengths, extraTokens];
+              ipsaeChainLengths = [...foldChainLengths, extraTokens];
               ipsaeChainIds = [...chainIds, ...Array<string>(extraTokens).fill('LIG')];
             }
           }
@@ -1706,14 +1771,17 @@ createWorkerHarness({
           confidence: Number.isFinite(meanPlddt) ? meanPlddt : null,
           confidenceAvailable: Number.isFinite(meanPlddt),
           ptm: ptmVal,
+          ...(ptmRnaVal !== null ? { ptmRna: ptmRnaVal } : {}),
           iptm: iptmVal,
+          ...(parsed.polymerType ? { polymerType: parsed.polymerType } : {}),
+          ...(includeNucleicInFold ? { chainKinds } : {}),
           ...chainScores,
-          chainLengths,
+          chainLengths: foldChainLengths,
           chainIds,
           resNums:
-            parsed.resNums.length === cleanSeq.length
+            parsed.resNums.length === L
               ? parsed.resNums
-              : sequentialResNumsFromChainLengths(chainLengths),
+              : sequentialResNumsFromChainLengths(foldChainLengths),
           pae: paeRaw ? new Float32Array(paeRaw) : undefined,
           ...(ipsaeRes ? { ipsae: ipsaeRes.ipsae, ipsaeMin: ipsaeRes.ipsaeMin } : {}),
           msaMode,
@@ -1798,7 +1866,13 @@ createWorkerHarness({
       idx: number,
       selection?: NonNullable<typeof rep>['selection'],
     ): StructureArtifact => {
-      const parsedFold = parsePdbBackbone(fold.pdbText);
+      const foldHasNucleic =
+        fold.polymerType === 'rna' ||
+        fold.polymerType === 'dna' ||
+        fold.polymerType === 'mixed' ||
+        Boolean(fold.chainKinds?.some((k) => k !== 'protein')) ||
+        modelKey === 'nucleo1';
+      const parsedFold = parsePdbBackbone(fold.pdbText, { includeNucleic: foldHasNucleic });
       const foldChainIds =
         fold.chainIds && fold.chainIds.length === parsedFold.nResidues
           ? fold.chainIds
@@ -1859,12 +1933,19 @@ createWorkerHarness({
         chainIdMap: parsedFold.chainIdMap,
         atomPresence: parsedFold.atomPresence,
         observedBackboneMask: parsedFold.observedBackboneMask,
+        ...(parsedFold.polymerType ? { polymerType: parsedFold.polymerType } : {}),
+        ...(parsedFold.chainKinds ? { chainKinds: parsedFold.chainKinds } : {}),
+        ...(parsedFold.residueKinds ? { residueKinds: parsedFold.residueKinds } : {}),
         diagnostics: parsedFold.diagnostics,
         geometry: computeGeometryStats(
           parsedFold.caCoords,
           foldChainIds,
           parsedFold.resNums,
           parsedFold.insCodes,
+          {
+            polymerType: parsedFold.polymerType,
+            residueKinds: parsedFold.residueKinds,
+          },
         ),
       };
     };

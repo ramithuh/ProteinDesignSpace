@@ -157,6 +157,8 @@ export interface ResolveMsaOptions {
   modelKey: string;
   chainSeqs: readonly string[];
   chainIds: readonly string[];
+  /** Optional per-chain polymer kind (`'protein' | 'rna' | 'dna'`) to preserve `U` in RNA A3Ms and skip protein MMseqs2 on nucleic chains. */
+  chainKinds?: readonly ('protein' | 'rna' | 'dna')[];
   lockedChains?: readonly string[];
   chainRoles?: Readonly<Record<string, 'target' | 'binder' | 'scaffold'>>;
   msaA3mText?: string;
@@ -194,6 +196,7 @@ const AMBIGUOUS_AA: Readonly<Record<string, string>> = {
 };
 
 const VALID_ALIGNED_RE = /^[ACDEFGHIKLMNPQRSTVWYX-]+$/;
+const VALID_NUCLEIC_ALIGNED_RE = /^[ACGTUNX-]+$/;
 
 interface ParsedBlock {
   query: string;
@@ -206,7 +209,8 @@ interface ParsedBlock {
   normalizedA3m: string;
 }
 
-function normalizeResidueCode(ch: string): string {
+function normalizeResidueCode(ch: string, preserveUracil = false): string {
+  if (preserveUracil && ch === 'U') return 'U';
   return AMBIGUOUS_AA[ch] ?? ch;
 }
 
@@ -214,20 +218,25 @@ function seqPreview(seq: string, maxLen = 16): string {
   return seq.length <= maxLen ? seq : `${seq.slice(0, maxLen)}…`;
 }
 
-function extractAlignedSequence(raw: string, description: string): { aligned: string; normalizedRaw: string } {
+function extractAlignedSequence(
+  raw: string,
+  description: string,
+  preserveUracil = false,
+): { aligned: string; normalizedRaw: string } {
   if (raw.length === 0) {
     throw new Error(`A3M sequence "${description}" is empty`);
   }
   let aligned = '';
   let normalizedRaw = '';
+  const validRe = preserveUracil ? VALID_NUCLEIC_ALIGNED_RE : VALID_ALIGNED_RE;
   for (let i = 0; i < raw.length; i++) {
     const ch = raw[i];
     if (ch >= 'a' && ch <= 'z') {
       normalizedRaw += ch;
       continue;
     }
-    const mapped = normalizeResidueCode(ch);
-    if (!VALID_ALIGNED_RE.test(mapped)) {
+    const mapped = normalizeResidueCode(ch, preserveUracil);
+    if (!validRe.test(mapped) && !(preserveUracil && VALID_ALIGNED_RE.test(mapped))) {
       throw new Error(`A3M sequence "${description}" contains invalid residue ${JSON.stringify(ch)}`);
     }
     aligned += mapped;
@@ -236,7 +245,7 @@ function extractAlignedSequence(raw: string, description: string): { aligned: st
   return { aligned, normalizedRaw };
 }
 
-function parseSingleA3mBlock(blockText: string): ParsedBlock {
+function parseSingleA3mBlock(blockText: string, preserveUracil = false): ParsedBlock {
   const descriptions: string[] = [];
   const rawInputs: string[] = [];
   let current = -1;
@@ -270,7 +279,7 @@ function parseSingleA3mBlock(blockText: string): ParsedBlock {
   const sequences: string[] = [];
   const rawSequences: string[] = [];
   for (let i = 0; i < rawInputs.length; i++) {
-    const { aligned, normalizedRaw } = extractAlignedSequence(rawInputs[i], descriptions[i]);
+    const { aligned, normalizedRaw } = extractAlignedSequence(rawInputs[i], descriptions[i], preserveUracil);
     sequences.push(aligned);
     rawSequences.push(normalizedRaw);
   }
@@ -415,32 +424,34 @@ function splitByFastaChainBoundaries(text: string, expectedChains: readonly stri
   return grouped.map((recs) => `${recs.map((r) => `>${r.desc}\n${r.raw}`).join('\n')}\n`);
 }
 
-function normalizeExpectedSeq(seq: string): string {
+function normalizeExpectedSeq(seq: string, preserveUracil = false): string {
   return seq
     .toUpperCase()
     .replace(/\s+/g, '')
     .split('')
-    .map(normalizeResidueCode)
+    .map((ch) => normalizeResidueCode(ch, preserveUracil))
     .join('');
 }
 
 /**
  * Parse and validate user-supplied `.a3m` text.
  * Supports:
- * - Single-chain A3M
+ * - Single-chain A3M (protein or RNA when `opts?.preserveUracil` is true)
  * - Concatenated multi-chain A3M (with or without leading `#length` metadata line)
  * - Per-chain A3M blocks separated by NUL (`\0`), `#` dividers, or `>` chain boundaries
  */
 export function validateAndParseA3mText(
   rawText: string,
   expectedChainSeqs?: readonly string[],
+  opts?: { preserveUracil?: boolean },
 ): ValidatedA3mResult {
   if (typeof rawText !== 'string' || rawText.trim().length === 0) {
     throw new Error('Custom A3M alignment is empty. Paste or upload a valid .a3m file.');
   }
+  const preserveUracil = Boolean(opts?.preserveUracil);
 
   const normalizedChains = (expectedChainSeqs ?? [])
-    .map(normalizeExpectedSeq)
+    .map((s) => normalizeExpectedSeq(s, preserveUracil))
     .filter((s) => s.length > 0);
   const expectedConcat = normalizedChains.join('');
 
@@ -448,7 +459,7 @@ export function validateAndParseA3mText(
     if (normalizedChains.length <= 1 || rawBlocks.length !== normalizedChains.length) {
       return null;
     }
-    const parsedBlocks = rawBlocks.map((b) => parseSingleA3mBlock(b));
+    const parsedBlocks = rawBlocks.map((b) => parseSingleA3mBlock(b, preserveUracil));
     for (let i = 0; i < normalizedChains.length; i++) {
       if (parsedBlocks[i].query !== normalizedChains[i]) {
         return null;
@@ -476,7 +487,7 @@ export function validateAndParseA3mText(
     const matched = tryPerChainBlocks(nulBlocks);
     if (matched) return matched;
     if (normalizedChains.length === 1 && nulBlocks.length >= 1) {
-      const single = parseSingleA3mBlock(nulBlocks[0]);
+      const single = parseSingleA3mBlock(nulBlocks[0], preserveUracil);
       if (single.query === expectedConcat) {
         return {
           a3m: single.normalizedA3m,
@@ -507,7 +518,7 @@ export function validateAndParseA3mText(
   let singleError: Error | null = null;
   let singleBlock: ParsedBlock | null = null;
   try {
-    singleBlock = parseSingleA3mBlock(rawText);
+    singleBlock = parseSingleA3mBlock(rawText, preserveUracil);
   } catch (err) {
     singleError = err instanceof Error ? err : new Error(String(err));
   }
@@ -578,6 +589,88 @@ export function computeTargetOnlyOffMask(
 
   // Search positively identified target/locked chains only; skip binders, scaffolds, and unmarked chains.
   return chainIds.map((_, idx) => !isTarget[idx]);
+}
+
+/**
+ * Parse a candidate biopolymer sequence (protein, RNA, DNA, or mixed chains) while preserving
+ * `U` in RNA chains and inline chain separators (`:` or `/`).
+ */
+export function parseCandidatePolymerChains(
+  rawSequence: string,
+  declaredChainLengths?: readonly number[],
+  declaredChainKinds?: readonly ('protein' | 'rna' | 'dna')[],
+  declaredPolymerType?: 'protein' | 'rna' | 'dna' | 'mixed',
+): {
+  cleanSeq: string;
+  chainLengths: number[];
+  chainSeqs: string[];
+  chainKinds: Array<'protein' | 'rna' | 'dna'>;
+  polymerType: 'protein' | 'rna' | 'dna' | 'mixed';
+} {
+  const upper = rawSequence.toUpperCase().trim();
+  const hasInlineSep = /[:/]/.test(upper);
+  const inlineParts = hasInlineSep
+    ? upper
+        .split(/[:/]+/)
+        .map((seg) => seg.replace(/[\s,]+/g, ''))
+        .filter(Boolean)
+    : [];
+
+  const rawJoined = hasInlineSep ? inlineParts.join('') : upper.replace(/[\s/:,]+/g, '');
+  const validDeclared =
+    Array.isArray(declaredChainLengths) &&
+    declaredChainLengths.length > 0 &&
+    declaredChainLengths.every((n) => Number.isInteger(n) && n > 0) &&
+    declaredChainLengths.reduce((a, b) => a + b, 0) === rawJoined.length;
+
+  let rawParts: string[];
+  if (hasInlineSep && inlineParts.length > 1) {
+    rawParts = inlineParts;
+  } else if (validDeclared) {
+    rawParts = [];
+    let off = 0;
+    for (const len of declaredChainLengths!) {
+      rawParts.push(rawJoined.slice(off, off + len));
+      off += len;
+    }
+  } else {
+    rawParts = rawJoined.length > 0 ? [rawJoined] : [];
+  }
+
+  const chainSeqs: string[] = [];
+  const chainKinds: Array<'protein' | 'rna' | 'dna'> = [];
+  for (let i = 0; i < rawParts.length; i++) {
+    const seg = rawParts[i];
+    let kind: 'protein' | 'rna' | 'dna';
+    if (declaredChainKinds && declaredChainKinds.length === rawParts.length) {
+      kind = declaredChainKinds[i];
+    } else if (declaredPolymerType === 'rna' || declaredPolymerType === 'dna' || declaredPolymerType === 'protein') {
+      kind = declaredPolymerType;
+    } else if (seg.includes('U') && /^[ACGU]+$/.test(seg)) {
+      kind = 'rna';
+    } else {
+      kind = 'protein';
+    }
+    const clean =
+      kind === 'rna'
+        ? seg.replace(/[^ACGUN]/g, 'N')
+        : kind === 'dna'
+          ? seg.replace(/[^ACGTN]/g, 'N')
+          : seg.replace(/[^ACDEFGHIKLMNPQRSTVWYX]/g, 'X');
+    chainSeqs.push(clean);
+    chainKinds.push(kind);
+  }
+
+  const chainLengths = chainSeqs.map((s) => s.length);
+  const cleanSeq = chainSeqs.join('');
+  const uniqueKinds = new Set(chainKinds);
+  const polymerType: 'protein' | 'rna' | 'dna' | 'mixed' =
+    uniqueKinds.size > 1
+      ? 'mixed'
+      : uniqueKinds.size === 1
+        ? chainKinds[0]
+        : 'protein';
+  return { cleanSeq, chainLengths, chainSeqs, chainKinds, polymerType };
 }
 
 /**
@@ -759,7 +852,10 @@ export async function resolveMsaForCandidate(opts: ResolveMsaOptions): Promise<R
 
   // 2. Custom user-supplied .a3m alignment (100% local)
   if (msaMode === 'a3m') {
-    const validated = validateAndParseA3mText(msaA3mText ?? '', seqs);
+    const hasRnaChain = Boolean(opts.chainKinds?.some((k) => k === 'rna'));
+    const validated = validateAndParseA3mText(msaA3mText ?? '', seqs, {
+      preserveUracil: hasRnaChain,
+    });
     if (validated.wasPerChainBlocks && validated.perChainA3ms) {
       const merged = mmseqsApi.mergeSearchedChains({
         sequences: seqs,
@@ -783,7 +879,9 @@ export async function resolveMsaForCandidate(opts: ResolveMsaOptions): Promise<R
       };
     }
 
-    const counts = countRowsAndDistinct(validated.a3m, mmseqsApi.parseA3m);
+    const counts = hasRnaChain
+      ? { depth: validated.depth, distinctDepth: validated.distinctDepth }
+      : countRowsAndDistinct(validated.a3m, mmseqsApi.parseA3m);
     onProgress?.({
       phase: 'msa',
       detail: `MSA depth: ${counts.depth} seqs (.a3m)`,
@@ -803,8 +901,10 @@ export async function resolveMsaForCandidate(opts: ResolveMsaOptions): Promise<R
   // 3. MMseqs2 (`mmseqs2` or `target-only`)
   const offMask =
     msaMode === 'target-only'
-      ? computeTargetOnlyOffMask(chainIds, lockedChains, chainRoles)
-      : seqs.map(() => false);
+      ? computeTargetOnlyOffMask(chainIds, lockedChains, chainRoles).map(
+          (off, idx) => off || (opts.chainKinds?.[idx] !== undefined && opts.chainKinds[idx] !== 'protein'),
+        )
+      : seqs.map((_, idx) => opts.chainKinds?.[idx] !== undefined && opts.chainKinds[idx] !== 'protein');
   const keptSeqs = seqs.filter((_, idx) => !offMask[idx]);
 
   if (keptSeqs.length === 0) {

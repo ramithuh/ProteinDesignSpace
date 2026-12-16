@@ -135,6 +135,10 @@
     LEU: 'L', LYS: 'K', MET: 'M', PHE: 'F', PRO: 'P',
     SER: 'S', THR: 'T', TRP: 'W', TYR: 'Y', VAL: 'V',
     MSE: 'M', SEC: 'U', PYL: 'O',
+    // RNA & DNA nucleotides (including common modified RNA pseudouridine)
+    A: 'A', C: 'C', G: 'G', U: 'U',
+    DA: 'A', DC: 'C', DG: 'G', DT: 'T',
+    PSU: 'U',
   };
 
   interface HoveredResidueInfo {
@@ -322,7 +326,13 @@
               const v = bCol.value(el);
               if (typeof v !== 'number' || !Number.isFinite(v)) continue;
               polyValues.push(v);
-              if (atomIdCol && typeof atomIdCol.value === 'function' && atomIdCol.value(el) === 'CA') {
+              if (
+                atomIdCol &&
+                typeof atomIdCol.value === 'function' &&
+                (atomIdCol.value(el) === 'CA' ||
+                  atomIdCol.value(el) === "C1'" ||
+                  atomIdCol.value(el) === 'P')
+              ) {
                 caValues.push(v);
               }
             }

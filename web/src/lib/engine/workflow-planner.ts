@@ -115,6 +115,7 @@ export type FoldOracleId =
   | 'openbind0'
   | 'opendde'
   | 'mol1'
+  | 'nucleo1'
   | 'intellifold2'
   | 'ef2-fast-300m'
   | 'ef2-fast-600m'
@@ -1185,6 +1186,9 @@ function matchesTargetSelector(node: WorkflowNode, rawToken: string): boolean {
   }
   if (tok === 'mol-1') {
     return node.adapterId === 'localfold-af2' && String(node.params.model ?? '').trim() === 'mol1';
+  }
+  if (tok === 'nucleo' || tok === 'nucleo-1') {
+    return node.adapterId === 'localfold-af2' && String(node.params.model ?? '').trim() === 'nucleo1';
   }
   if (tok === 'intellifold-2') {
     return node.adapterId === 'localfold-af2' && String(node.params.model ?? '').trim() === 'intellifold2';
@@ -4817,6 +4821,7 @@ function extractPromptFoldModels(prompt: string): FoldOracleId[] {
   check(/\b(?:openbind[\s-]*0|openbind0|openfold[\s-]*3)\b/i, 'openbind0');
   check(/\b(?:opendde)\b/i, 'opendde');
   check(/\b(?:mol[\s-]*1|mol1)\b/i, 'mol1');
+  check(/\b(?:nucleo[\s-]*1|nucleo)\b/i, 'nucleo1');
   check(/\b(?:intellifold[\s-]*2|intellifold2)\b/i, 'intellifold2');
   const ef2_600 = /\b(?:esmfold[\s-]*2|ef2)[\s-]*(?:fast[\s-]*)?600m\b/i.exec(prompt);
   if (ef2_600) {
@@ -4944,6 +4949,9 @@ function resolveCanvasNodesForKeyword(
   }
   if (/\bmol[\s-]*1\b/i.test(clause)) {
     addMatch('mol1', (n) => n.adapterId === 'localfold-af2' && String(n.params.model ?? '').trim() === 'mol1');
+  }
+  if (/\bnucleo(?:[\s-]*1)?\b/i.test(clause)) {
+    addMatch('nucleo1', (n) => n.adapterId === 'localfold-af2' && String(n.params.model ?? '').trim() === 'nucleo1');
   }
   if (/\bintellifold[\s-]*2\b/i.test(clause)) {
     addMatch('intellifold2', (n) => n.adapterId === 'localfold-af2' && String(n.params.model ?? '').trim() === 'intellifold2');

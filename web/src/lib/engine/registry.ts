@@ -163,6 +163,7 @@ export const LOCALFOLD_MODEL_OPTIONS: LocalFoldModelMeta[] = [
   { id: 'protenix2', label: 'Protenix-v2', shortLabel: 'Protenix-v2', family: 'af3', approxMB: 334, license: 'Apache-2.0', pairChannels: 256 },
   { id: 'opendde', label: 'OpenDDE', shortLabel: 'OpenDDE', family: 'af3', approxMB: 473, license: 'Apache-2.0', pairChannels: 384, tokenExpansionFactor: 2 },
   { id: 'mol1', label: 'Mol-1', shortLabel: 'Mol-1', family: 'af3', approxMB: 510, license: 'Apache-2.0', pairChannels: 448 },
+  { id: 'nucleo1', label: 'Nucleo (RNA 3D · post-CASP v1.0.3)', shortLabel: 'Nucleo (RNA)', family: 'af3', approxMB: 265, license: 'Apache-2.0', pairChannels: 128 },
   { id: 'intellifold2', label: 'IntelliFold-2', shortLabel: 'IntelliFold-2', family: 'af3', approxMB: 612, license: 'Apache-2.0', pairChannels: 512 },
   { id: 'af3', label: 'AlphaFold 3 (Non-Commercial)', shortLabel: 'AlphaFold 3', family: 'af3', approxMB: 265, license: 'AF3 Non-Commercial', nonCommercial: true, pairChannels: 128 },
   { id: 'ef2-fast-300m', label: 'ESMFold2 Experimental Fast · ESM-C 300M', shortLabel: 'EF2 Fast 300M', family: 'esmfold2', approxMB: 270, license: 'Biohub / Synthyra model terms', pairChannels: 256 },
@@ -318,20 +319,34 @@ export const ADAPTER_REGISTRY: Record<string, AdapterManifest> = {
     approxWeightsMB: 0,
     licenseNote: 'Built-in sequence parser',
     description:
-      'Paste one or more amino acid sequences (plain text or FASTA) to fold directly with LocalFold without running an upstream backbone generator.',
+      'Paste one or more protein, RNA, or DNA sequences (plain text or FASTA) to fold directly with LocalFold (including Nucleo for RNA 3D) without running an upstream backbone generator.',
     inputs: {},
     outputs: {
       sequences: { type: 'SequenceSet' },
     },
     paramSchema: [
       {
+        key: 'polymerType',
+        label: 'Polymer Type',
+        kind: 'select',
+        tier: 'primary',
+        defaultValue: 'auto',
+        options: [
+          { value: 'auto', label: 'Auto (Protein / RNA)' },
+          { value: 'protein', label: 'Protein (20 AA)' },
+          { value: 'rna', label: 'RNA (A/C/G/U)' },
+          { value: 'dna', label: 'DNA (A/C/G/T)' },
+        ],
+        description: 'Select polymer alphabet or auto-detect U-containing RNA chains alongside protein chains.',
+      },
+      {
         key: 'sequence',
-        label: 'Amino acid sequence (plain or multi-FASTA)',
+        label: 'Sequence (plain or multi-FASTA)',
         kind: 'textarea',
         tier: 'primary',
         defaultValue: 'MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQQIAAALE',
-        placeholder: '>seq1\nMKTAYIAKQRQISFVK...',
-        description: 'Use standard 20 amino acids; separate multiple chains with ":" or "/".',
+        placeholder: '>seq1\nMKTAYIAKQRQISFVK... or GGCGUAAGCUUCGGCUGCUUACGGCC',
+        description: 'Use standard 20 amino acids or RNA bases (A/C/G/U); separate multiple chains with ":" or "/".',
       },
       {
         key: 'label',
@@ -3055,9 +3070,9 @@ export const ADAPTER_REGISTRY: Record<string, AdapterManifest> = {
     runtime: 'wgsl-custom',
     estimatedVramMB: 1400,
     approxWeightsMB: 97,
-    licenseNote: 'Beerware engine (sokrypton/localfold); model weights fetched per-checkpoint from Hugging Face (AF2 & AF2-Multimer CC-BY-4.0, RF3 BSD-3, Boltz-2 MIT, OpenBind-0/Protenix-2/OpenDDE/Mol-1/IF2 Apache-2.0, AF3 Non-Commercial, BioEmu2 MIT)',
+    licenseNote: 'Beerware engine (sokrypton/localfold); model weights fetched per-checkpoint from Hugging Face (AF2 & AF2-Multimer CC-BY-4.0, RF3 BSD-3, Boltz-2 MIT, OpenBind-0/Protenix-2/OpenDDE/Mol-1/Nucleo/IF2 Apache-2.0, AF3 Non-Commercial, BioEmu2 MIT)',
     description:
-      'In-browser protein structure prediction supporting AlphaFold2 Monomer (models 1–5), AlphaFold2-Multimer v3 (models 1–5), RoseTTAFold3, Boltz-2, OpenBind-0, Protenix-v2, OpenDDE, Mol-1, IntelliFold-2, AlphaFold 3, ESMFold2 Experimental Fast (300M and 600M), and BioEmu2 conformational-ensemble sampling.',
+      'In-browser biomolecular structure prediction supporting AlphaFold2 Monomer (models 1–5), AlphaFold2-Multimer v3 (models 1–5), RoseTTAFold3, Boltz-2, OpenBind-0, Protenix-v2, OpenDDE, Mol-1, Nucleo (RNA 3D co-folding), IntelliFold-2, AlphaFold 3, ESMFold2 Experimental Fast (300M and 600M), and BioEmu2 conformational-ensemble sampling.',
     inputs: {
       sequences: { type: 'SequenceSet' },
       template: { type: 'StructureArtifact', required: false },
