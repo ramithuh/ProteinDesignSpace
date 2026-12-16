@@ -59,6 +59,7 @@
     type NodeFlowInfo,
   } from '$lib/engine/batch-flow';
   import InspectorHeader from './InspectorHeader.svelte';
+  import CodeParamEditor from './CodeParamEditor.svelte';
   import LocalFoldWidget from './inspector/LocalFoldWidget.svelte';
   import NumericInput from './NumericInput.svelte';
   import SchemaParamFields from './SchemaParamFields.svelte';
@@ -99,6 +100,9 @@
     onRunUpTo?: (nodeId: string) => void;
     onOpenStudio?: () => void;
     onNotify?: (message: string, tone?: 'ok' | 'error') => void;
+    scriptTrustScope?: 'untrusted' | 'session' | 'device';
+    onTrustLocalScriptEdit?: (nodeId: string, code: string) => void;
+    onOpenScriptReview?: (nodeId: string) => void;
   }
 
   let {
@@ -122,6 +126,9 @@
     onRunUpTo = undefined,
     onOpenStudio = undefined,
     onNotify = undefined,
+    scriptTrustScope = 'untrusted',
+    onTrustLocalScriptEdit = undefined,
+    onOpenScriptReview = undefined,
   }: Props = $props();
 
   const NUM_DESIGNS_SPEC: NumericFieldSpec = {
@@ -2530,6 +2537,16 @@
         onTemplateFileUpload={handleTemplateFileUpload}
         onClearInlineTemplate={clearInlineTemplate}
         onClearTemplateMissingExpectation={clearTemplateMissingExpectation}
+      />
+
+    {:else if node.adapterId === 'code-transform'}
+      <CodeParamEditor
+        {node}
+        {disabled}
+        trustScope={scriptTrustScope}
+        {onUpdate}
+        onTrustLocalEdit={onTrustLocalScriptEdit}
+        onOpenReview={onOpenScriptReview}
       />
 
     {:else if node.adapterId === 'designability-scorer'}

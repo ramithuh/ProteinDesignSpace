@@ -253,7 +253,14 @@ export default defineConfig({
   // onnxruntime-web ships its own WASM artifacts and uses dynamic imports —
   // letting Vite optimize-deps it usually breaks the WASM resolution.
   optimizeDeps: {
-    exclude: ['onnxruntime-web', 'onnxruntime-web/webgpu', 'onnxruntime-web/jspi', 'onnxruntime-web/wasm'],
+    exclude: [
+      'onnxruntime-web',
+      'onnxruntime-web/webgpu',
+      'onnxruntime-web/jspi',
+      'onnxruntime-web/wasm',
+      'quickjs-emscripten-core',
+      '@jitl/quickjs-wasmfile-release-sync',
+    ],
   },
   build: {
     rollupOptions: {

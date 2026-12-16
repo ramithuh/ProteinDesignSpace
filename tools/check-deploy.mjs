@@ -118,8 +118,27 @@ if (ortRefsMissing.length > 0) {
   process.exit(1);
 }
 
+// Ensure QuickJS-WASM binary for `code-transform` is present and strictly under 2 MiB
+// (catches accidental debug or asyncify variants).
+const MAX_QUICKJS_WASM_BYTES = 2 * 1024 * 1024;
+const quickJsWasmFiles = files.filter(
+  (f) => f.path.includes('emscripten-module') && f.path.endsWith('.wasm'),
+);
+if (quickJsWasmFiles.length === 0) {
+  console.error('[check:deploy] FAIL: QuickJS WASM asset (emscripten-module*.wasm) not found in web/build.');
+  process.exit(1);
+}
+for (const qf of quickJsWasmFiles) {
+  if (qf.bytes > MAX_QUICKJS_WASM_BYTES) {
+    console.error(
+      `[check:deploy] FAIL: QuickJS WASM asset ${qf.path} is ${(qf.bytes / 1024 / 1024).toFixed(2)} MiB (> 2 MiB guard).`,
+    );
+    process.exit(1);
+  }
+}
+
 console.log(
-  `[check:deploy] PASS: ${files.length} files, ${(totalBytes / 1024 / 1024).toFixed(2)} MiB total (max ${(files[0].bytes / 1024 / 1024).toFixed(2)} MiB < 25 MiB)`,
+  `[check:deploy] PASS: ${files.length} files, ${(totalBytes / 1024 / 1024).toFixed(2)} MiB total (max ${(files[0].bytes / 1024 / 1024).toFixed(2)} MiB < 25 MiB; QuickJS WASM ${(quickJsWasmFiles[0].bytes / 1024).toFixed(1)} KiB)`,
 );
 console.log('[check:deploy] Largest 5 assets:');
 for (const f of files.slice(0, 5)) {

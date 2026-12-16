@@ -27,6 +27,7 @@ import {
 } from './conditioning';
 import { ADAPTER_TO_SHORT, encodeGraphToFlow, parseFlowDsl, parseRecipeSafe } from './flow-dsl';
 import { validateGraph } from './graph-utils';
+import { computeUploadDigest } from './param-validation';
 import { isLocalFoldTemplateCapable } from './localfold-template';
 import { ADAPTER_REGISTRY, LOCALFOLD_MODEL_OPTIONS } from './registry';
 import type {
@@ -733,6 +734,14 @@ export interface CompileAndValidateInput {
   templateText?: string;
 }
 
+export interface ScriptNotice {
+  nodeId: string;
+  scriptSha256: string;
+  bytes: number;
+  lines: number;
+  staticWarnings: string[];
+}
+
 export interface CompileAndValidateResult {
   ok: boolean;
   graph: WorkflowGraph | null;
@@ -743,6 +752,7 @@ export interface CompileAndValidateResult {
   notes: string[];
   repairedFrom?: string[];
   conditioningChecks?: Record<string, ConditioningVerificationResult>;
+  scriptNotices?: ScriptNotice[];
 }
 
 function runBioReport(
@@ -880,6 +890,35 @@ export function compile_and_validate(input: CompileAndValidateInput): CompileAnd
     }
   }
 
+  const scriptNotices: ScriptNotice[] = [];
+  const utf8Enc = new TextEncoder();
+  for (const node of candidateGraph.nodes) {
+    if (node.adapterId !== 'code-transform') continue;
+    const code = typeof node.params?.code === 'string' ? node.params.code : '';
+    const bytes = utf8Enc.encode(code).byteLength;
+    const lines = code ? code.split(/\r?\n/).length : 0;
+    const staticWarnings: string[] = [];
+    if (/\b(fetch|XMLHttpRequest|WebSocket|indexedDB|localStorage|importScripts)\b/.test(code)) {
+      staticWarnings.push('References browser network/storage API unavailable inside QuickJS sandbox.');
+    }
+    if (/\b(eval|Function)\s*\(/.test(code)) {
+      staticWarnings.push('References dynamic eval/Function which is disabled inside QuickJS sandbox.');
+    }
+    if (/\bwhile\s*\(\s*true\s*\)/.test(code)) {
+      staticWarnings.push('Contains an unconditional while(true) loop (subject to deterministic fuel limit).');
+    }
+    if (bytes > 2_048) {
+      staticWarnings.push('Exceeds 2,048-byte ?flow= inline limit; share via #g= or encrypted snapshot.');
+    }
+    scriptNotices.push({
+      nodeId: node.id,
+      scriptSha256: computeUploadDigest(code),
+      bytes,
+      lines,
+      staticWarnings,
+    });
+  }
+
   const ok = graphErrors.length === 0 && bioReport.ok;
 
   return {
@@ -892,5 +931,6 @@ export function compile_and_validate(input: CompileAndValidateInput): CompileAnd
     notes,
     ...(repairedFrom.length > 0 ? { repairedFrom } : {}),
     ...(conditioningChecks ? { conditioningChecks } : {}),
+    ...(scriptNotices.length > 0 ? { scriptNotices } : {}),
   };
 }

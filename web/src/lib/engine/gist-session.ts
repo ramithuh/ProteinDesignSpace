@@ -4,6 +4,11 @@
 import { decodeWireValue, encodeWireValue } from './remote-codec';
 import { validateGraph } from './graph-utils';
 import { normalizeWorkflowGraph } from './share';
+import { computeUploadDigest } from './param-validation';
+import {
+  extractArtifactScriptSha256,
+  validateHydratedCodeTransformArtifact,
+} from '$lib/sandbox/output-validation';
 import { parseStructureText } from '$lib/protein-ops/pdb';
 import type {
   CanonicalArtifact,
@@ -802,20 +807,52 @@ export function deserializeGistSession(rawText: string): GistSessionPayload {
     throw new Error('Malformed outputs map in Gist session.');
   }
 
-  const validNodeIds = new Set(graph.nodes.map((n) => n.id));
+  const nodesById = new Map(graph.nodes.map((n) => [n.id, n]));
   const outputs: Record<string, Record<string, CanonicalArtifact>> = {};
 
   if (isPlainObject(decoded.outputs)) {
     for (const [nodeId, rawPorts] of Object.entries(decoded.outputs)) {
-      if (FORBIDDEN_KEYS.has(nodeId) || !validNodeIds.has(nodeId)) continue;
+      const node = nodesById.get(nodeId);
+      if (FORBIDDEN_KEYS.has(nodeId) || !node) continue;
       if (!isPlainObject(rawPorts)) {
         throw new Error(`Malformed outputs entry for node "${nodeId}" in Gist session.`);
       }
+      const isCodeTransform = node.adapterId === 'code-transform';
+      const expectedScriptSha = isCodeTransform
+        ? computeUploadDigest(typeof node.params?.code === 'string' ? node.params.code : '')
+        : null;
+      const expectedCodeTransformPort = isCodeTransform
+        ? (() => {
+            const m = typeof node.params?.mode === 'string' ? node.params.mode.trim() : 'filter-sequences';
+            if (m === 'filter-sequences' || m === 'transform-sequences') return 'sequences';
+            if (m === 'filter-folds') return 'folds';
+            if (m === 'filter-metrics') return 'metrics';
+            if (m === 'score-residues') return 'track';
+            return null;
+          })()
+        : null;
       const hydratedPorts: Record<string, CanonicalArtifact> = {};
       for (const [portName, rawArt] of Object.entries(rawPorts)) {
         if (FORBIDDEN_KEYS.has(portName)) continue;
+        let hydrated = rehydrateArtifactFromGist(rawArt);
+        if (isCodeTransform) {
+          if (!expectedCodeTransformPort || portName !== expectedCodeTransformPort) {
+            continue;
+          }
+          try {
+            hydrated = validateHydratedCodeTransformArtifact(portName, hydrated);
+          } catch {
+            // Drop malformed code-transform outputs instead of surfacing forged shapes
+            continue;
+          }
+          const artSha = extractArtifactScriptSha256(hydrated);
+          // Require an exact matching provenance.script.sha256 (drop missing OR mismatched hashes)
+          if (!expectedScriptSha || !artSha || artSha !== expectedScriptSha) {
+            continue;
+          }
+        }
         Object.defineProperty(hydratedPorts, portName, {
-          value: rehydrateArtifactFromGist(rawArt),
+          value: hydrated,
           enumerable: true,
           writable: true,
           configurable: true,

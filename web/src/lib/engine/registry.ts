@@ -4032,6 +4032,147 @@ export const ADAPTER_REGISTRY: Record<string, AdapterManifest> = {
       },
     ],
   },
+  'code-transform': {
+    id: 'code-transform',
+    displayName: 'Code Transform (sandboxed script)',
+    shortName: 'Code',
+    stage: 'score',
+    runtime: 'cpu-ts',
+    estimatedVramMB: 0,
+    approxWeightsMB: 0,
+    licenseNote: 'User script in a QuickJS WASM sandbox (MIT); no network or storage access',
+    description:
+      'Filter, rank, mutate, or score candidates with a short sandboxed JavaScript script in an isolated QuickJS-WASM worker.',
+    inputs: {
+      sequences: { type: 'SequenceSet', required: false },
+      structure: { type: 'StructureArtifact', required: false },
+      folds: { type: 'FoldedStructure', required: false },
+      metrics: { type: 'DesignabilityMetrics', required: false },
+    },
+    outputs: {
+      sequences: { type: 'SequenceSet', required: false },
+      folds: { type: 'FoldedStructure', required: false },
+      metrics: { type: 'DesignabilityMetrics', required: false },
+      track: { type: 'ResidueTrack', required: false },
+    },
+    modeParamKey: 'mode',
+    modes: [
+      {
+        id: 'filter-sequences',
+        label: 'Filter sequences',
+        description: 'Select and optionally re-rank candidate sequences without mutating sequence strings.',
+        requiredInputs: ['sequences'],
+        activeOutputs: ['sequences'],
+      },
+      {
+        id: 'transform-sequences',
+        label: 'Transform sequences',
+        description: 'Emit mutated or derived sequences referencing upstream candidates.',
+        requiredInputs: ['sequences'],
+        activeOutputs: ['sequences'],
+      },
+      {
+        id: 'filter-folds',
+        label: 'Filter folds',
+        description: 'Select a subset of folded structures by pLDDT, pTM, geometry, or custom criteria.',
+        requiredInputs: ['folds'],
+        activeOutputs: ['folds'],
+      },
+      {
+        id: 'filter-metrics',
+        label: 'Filter metrics',
+        description: 'Filter designability scoring rows and recompute pass rate / best candidate.',
+        requiredInputs: ['metrics'],
+        activeOutputs: ['metrics'],
+      },
+      {
+        id: 'score-residues',
+        label: 'Score residues',
+        description: 'Compute a per-residue numeric ResidueTrack from input structure coordinates.',
+        requiredInputs: ['structure'],
+        activeOutputs: ['track'],
+      },
+    ],
+    paramSchema: [
+      {
+        key: 'mode',
+        label: 'Transform mode',
+        kind: 'select',
+        tier: 'primary',
+        defaultValue: 'filter-sequences',
+        options: [
+          { value: 'filter-sequences', label: 'Filter sequences (SequenceSet → SequenceSet)' },
+          { value: 'transform-sequences', label: 'Transform sequences (SequenceSet → SequenceSet)' },
+          { value: 'filter-folds', label: 'Filter folds (FoldedStructure → FoldedStructure)' },
+          { value: 'filter-metrics', label: 'Filter metrics (DesignabilityMetrics → DesignabilityMetrics)' },
+          { value: 'score-residues', label: 'Score residues (Structure → ResidueTrack)' },
+        ],
+        description: 'Controls the required input port, active output port, and return-object contract.',
+      },
+      {
+        key: 'code',
+        label: 'Script (QuickJS sandbox)',
+        kind: 'textarea',
+        tier: 'primary',
+        defaultValue:
+          '// keep soluble-looking designs; best score first\n' +
+          'const ok = input.sequences.filter(s =>\n' +
+          '  bio.seq.gravy(s.sequence) < 0.2 && Math.abs(bio.seq.charge(s.sequence, 7)) <= 6);\n' +
+          'ok.sort((a, b) => (a.score ?? 1e9) - (b.score ?? 1e9));\n' +
+          'return { keep: ok.slice(0, 8).map(s => s.index) };',
+        placeholder: 'return { keep: input.sequences.map(s => s.index) };',
+        description:
+          'JavaScript function body executed in an isolated QuickJS-WASM worker with `input`, `bio`, and `console.log`. Zero network or storage access.',
+      },
+      {
+        key: 'seed',
+        label: 'PRNG seed',
+        kind: 'integer',
+        tier: 'advanced',
+        defaultValue: 0,
+        min: 0,
+        max: 4294967295,
+        step: 1,
+        description: 'Deterministic 32-bit seed backing Math.random() and bio.rng(seed).',
+      },
+      {
+        key: 'runtime',
+        label: 'Sandbox runtime',
+        kind: 'select',
+        tier: 'advanced',
+        defaultValue: 'quickjs-v1',
+        options: [{ value: 'quickjs-v1', label: 'QuickJS (JavaScript)' }],
+        description: 'Pinned WASM interpreter build bound into cache keys and provenance.',
+      },
+      {
+        key: 'trackLabel',
+        label: 'Track label',
+        kind: 'text',
+        tier: 'advanced',
+        defaultValue: 'Custom score',
+        modes: ['score-residues'],
+        description: 'Display label for the emitted ResidueTrack in score-residues mode.',
+      },
+    ],
+    crossValidate: (p, ctx) => {
+      const errs: string[] = [];
+      if (ctx?.connectedInputs !== undefined) {
+        const mode = typeof p.mode === 'string' && p.mode ? p.mode : 'filter-sequences';
+        const reqMap: Record<string, string> = {
+          'filter-sequences': 'sequences',
+          'transform-sequences': 'sequences',
+          'filter-folds': 'folds',
+          'filter-metrics': 'metrics',
+          'score-residues': 'structure',
+        };
+        const reqPort = reqMap[mode];
+        if (reqPort && !ctx.connectedInputs.has(reqPort)) {
+          errs.push(`Mode "${mode}" requires a connected "${reqPort}" input.`);
+        }
+      }
+      return errs;
+    },
+  },
   'structure-compare': {
     id: 'structure-compare',
     displayName: '3D Superpose / Compare',

@@ -4,7 +4,7 @@
 
 import { ADAPTER_REGISTRY, LOCALFOLD_MODEL_OPTIONS, RFD4_BENCHMARK_OPTIONS } from './registry';
 import { computePlannedFlowMap, resolveEffectiveMaxSequences } from './batch-flow';
-import { validateSequenceText } from './param-validation';
+import { computeUploadDigest, validateSequenceText } from './param-validation';
 import { getActivePluginRegistry } from '$lib/kernel/active-registry';
 import type { PluginRegistry } from '$lib/kernel/plugin-registry';
 import type { AdapterManifest, WorkflowGraph, WorkflowNode } from './types';
@@ -38,6 +38,14 @@ export interface BatchTruncationNotice {
   severity: 'warning' | 'info';
 }
 
+export interface UntrustedScriptPreflightNotice {
+  nodeId: string;
+  label: string;
+  scriptSha256: string;
+  bytes: number;
+  lines: number;
+}
+
 export interface RunPreflightSummary {
   models: PreflightModelItem[];
   totalDownloadMB: number;
@@ -46,6 +54,8 @@ export interface RunPreflightSummary {
   hasNonCommercialModel: boolean;
   /** External sequence transfers required by remote ColabFold MMseqs2 MSA nodes in this run. */
   remoteMsaTransfers?: RemoteMsaTransferNotice[];
+  /** Untrusted `code-transform` script nodes requiring explicit user review & trust before execution. */
+  untrustedScripts?: UntrustedScriptPreflightNotice[];
   /** Implicit downstream truncation notices (excluding intentional Top-K Filters). */
   truncationNotices?: BatchTruncationNotice[];
   /** True when the run crosses a high sequential compute threshold (e.g. >16 folds). */
@@ -404,7 +414,7 @@ const AF2_DELTA_BASE: Record<string, { baseId: string; baseMB: number }> = {
 
 export function estimateRunRequirements(
   graph: WorkflowGraph,
-  opts?: { registry?: PluginRegistry },
+  opts?: { registry?: PluginRegistry; isScriptTrusted?: (scriptSha256: string) => boolean },
 ): RunPreflightSummary {
   const registry = opts?.registry ?? getActivePluginRegistry();
   const byKey = new Map<string, PreflightModelItem>();
@@ -782,7 +792,23 @@ export function estimateRunRequirements(
       : 1;
 
   const remoteMsaTransfers: RemoteMsaTransferNotice[] = [];
+  const untrustedScripts: UntrustedScriptPreflightNotice[] = [];
+  const utf8Enc = new TextEncoder();
   for (const node of graph.nodes) {
+    if (node.adapterId === 'code-transform') {
+      const code = typeof node.params?.code === 'string' ? node.params.code : '';
+      const scriptSha256 = computeUploadDigest(code);
+      const trusted = opts?.isScriptTrusted ? opts.isScriptTrusted(scriptSha256) : false;
+      if (!trusted) {
+        untrustedScripts.push({
+          nodeId: node.id,
+          label: node.label || 'Code',
+          scriptSha256,
+          bytes: utf8Enc.encode(code).byteLength,
+          lines: code ? code.split(/\r?\n/).length : 0,
+        });
+      }
+    }
     if (node.adapterId === 'localfold-af2') {
       const msaMode = String(node.params?.msaMode ?? 'single').trim().toLowerCase();
       if (msaMode === 'mmseqs2' || msaMode === 'target-only') {
@@ -822,6 +848,7 @@ export function estimateRunRequirements(
     usesWebGpu,
     hasNonCommercialModel,
     ...(remoteMsaTransfers.length > 0 ? { remoteMsaTransfers } : {}),
+    ...(untrustedScripts.length > 0 ? { untrustedScripts } : {}),
     ...(truncationNotices.length > 0 ? { truncationNotices } : {}),
     ...(hasHighWorkRisk ? { hasHighWorkRisk } : {}),
     plannedBackbones: workload.plannedBackbones,

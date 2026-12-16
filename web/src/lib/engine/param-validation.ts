@@ -6,6 +6,7 @@ import { isValidPdbId, normalizePdbId } from '$lib/protein-ops/rcsb';
 import { isValidUniProtId, normalizeUniProtId } from '$lib/protein-ops/alphafold-db';
 import { parseStructureText } from '$lib/protein-ops/pdb';
 import { ADAPTER_REGISTRY } from './registry';
+import { SANDBOX_LIMITS } from '../sandbox/limits';
 import {
   fieldToNumericSpec,
   isValidResidueSelectorToken,
@@ -794,6 +795,78 @@ export function validateNodeParams(
         const check = validateUniProtId(safeStr(p.uniprotId));
         if (check.status === 'error') {
           errs.push(`"${label}": ${check.message}`);
+        }
+      }
+    }
+  }
+
+  if (node.adapterId === 'code-transform') {
+    if (p.code !== undefined && p.code !== null && typeof p.code !== 'string') {
+      errs.push(`"${label}": code must be a string.`);
+    }
+    if (
+      p.expectedScriptSha256 !== undefined &&
+      p.expectedScriptSha256 !== null &&
+      typeof p.expectedScriptSha256 !== 'string'
+    ) {
+      errs.push(`"${label}": expectedScriptSha256 must be a string.`);
+    }
+
+    const rawCode = typeof p.code === 'string' ? p.code : '';
+    const missingScript = Boolean(p.missingScript);
+    const expectedShaRaw = safeStr(p.expectedScriptSha256).trim();
+    const expectedSha = expectedShaRaw.toLowerCase();
+
+    if (expectedSha && !isValidSha256Hex(expectedSha)) {
+      errs.push(
+        `"${label}": Invalid expectedScriptSha256 digest "${expectedShaRaw}" (expected a 64-character SHA-256 hex digest).`,
+      );
+    } else if (!rawCode.trim()) {
+      if (missingScript || expectedSha) {
+        const digestNote = expectedSha ? ` (expected SHA-256 ${expectedSha.slice(0, 12)}…)` : '';
+        errs.push(
+          `"${label}": Script was omitted from this shared link${digestNote}. Paste the matching source before running.`,
+        );
+      } else {
+        errs.push(`"${label}": Script cannot be empty.`);
+      }
+    } else {
+      let hasLoneSurrogate = false;
+      for (let i = 0; i < rawCode.length; i++) {
+        const cu = rawCode.charCodeAt(i);
+        if (cu >= 0xd800 && cu <= 0xdbff) {
+          const next = i + 1 < rawCode.length ? rawCode.charCodeAt(i + 1) : 0;
+          if (next < 0xdc00 || next > 0xdfff) {
+            hasLoneSurrogate = true;
+            break;
+          }
+          i++;
+        } else if (cu >= 0xdc00 && cu <= 0xdfff) {
+          hasLoneSurrogate = true;
+          break;
+        }
+      }
+      if (rawCode.includes('\0') || hasLoneSurrogate) {
+        errs.push(`"${label}": Script contains illegal NUL bytes or lone UTF-16 surrogates.`);
+      }
+      const scriptBytes = new TextEncoder().encode(rawCode).byteLength;
+      if (scriptBytes > SANDBOX_LIMITS.maxScriptBytes) {
+        errs.push(
+          `"${label}": Script size (${scriptBytes} bytes) exceeds maximum limit of ${SANDBOX_LIMITS.maxScriptBytes} bytes.`,
+        );
+      }
+      const scriptLines = rawCode.split(/\r?\n/).length;
+      if (scriptLines > SANDBOX_LIMITS.maxScriptLines) {
+        errs.push(
+          `"${label}": Script has ${scriptLines} lines, exceeding maximum limit of ${SANDBOX_LIMITS.maxScriptLines} lines.`,
+        );
+      }
+      if (expectedSha) {
+        const actualSha = computeUploadDigest(rawCode);
+        if (actualSha !== expectedSha) {
+          errs.push(
+            `"${label}": Script digest (${actualSha.slice(0, 12)}…) does not match expected SHA-256 (${expectedSha.slice(0, 12)}…). Paste the matching script or clear expectedScriptSha256.`,
+          );
         }
       }
     }

@@ -37,9 +37,16 @@ import {
   sequenceInputPlugin,
 } from '$lib/plugins/sequence-input';
 import { topKFilterPlugin } from '$lib/plugins/top-k-filter';
+import { codeTransformPlugin } from '$lib/plugins/code-transform';
 import { structureComparePlugin } from '$lib/plugins/structure-compare';
 import { designabilityScorerPlugin } from '$lib/plugins/designability-scorer';
 import { pulchraPlugin } from '$lib/plugins/pulchra';
+import {
+  ScriptTrustStore,
+  UntrustedScriptError,
+  computeScriptSha256,
+  type UntrustedScriptNodeInfo,
+} from '$lib/sandbox/trust-store';
 import type {
   AdapterManifest,
   ArtifactRef,
@@ -58,13 +65,16 @@ export {
   materializePdbInputNode,
   deriveSequenceSetFromStructure,
   materializeSequenceInputNode,
+  ScriptTrustStore,
+  UntrustedScriptError,
 };
-export type { CheckpointStorageAdapter };
+export type { CheckpointStorageAdapter, UntrustedScriptNodeInfo };
 
 const BUILTIN_CPU_PLUGINS: Readonly<Record<string, ModelPlugin>> = {
   'pdb-input': pdbInputPlugin,
   'sequence-input': sequenceInputPlugin,
   'top-k-filter': topKFilterPlugin,
+  'code-transform': codeTransformPlugin,
   'structure-compare': structureComparePlugin,
   'designability-scorer': designabilityScorerPlugin,
   pulchra: pulchraPlugin,
@@ -182,6 +192,8 @@ export interface ExecutionSchedulerOptions {
   gpuIdleReleaseMs?: number;
   /** Optional Layer 1 PluginRegistry for plugin-driven worker spawning, isolation keys, and cooperative abort. */
   pluginRegistry?: PluginRegistry;
+  /** Authoritative hash-keyed trust store gating `code-transform` script execution (never exposed on RunOptions or window.__denovo). */
+  scriptTrustStore?: ScriptTrustStore;
 }
 
 export interface RunResult {
@@ -550,6 +562,7 @@ export type ExecutionProvenanceResolver = (node: WorkflowNode) => string;
 export class ExecutionScheduler {
   private activeGpu: ActiveGpuSlot | null = null;
   private pluginRegistry: PluginRegistry | null = null;
+  private readonly scriptTrustStore: ScriptTrustStore;
   private remoteGpuExecutor: RemoteGpuExecutor | null = null;
   private foldLimitResolver: FoldLimitResolver | null = null;
   private executionProvenanceResolver: ExecutionProvenanceResolver | null = null;
@@ -604,6 +617,7 @@ export class ExecutionScheduler {
         : DEFAULT_MAX_RUN_HISTORY;
     this.checkpointStore = opts.checkpointStore;
     this.pluginRegistry = opts.pluginRegistry ?? null;
+    this.scriptTrustStore = opts.scriptTrustStore ?? new ScriptTrustStore({ enableStorage: false });
     this.gpuIdleReleaseMs =
       typeof opts.gpuIdleReleaseMs === 'number' && opts.gpuIdleReleaseMs >= 0
         ? opts.gpuIdleReleaseMs
@@ -954,6 +968,41 @@ export class ExecutionScheduler {
     nodeSet.add(nodeId);
   }
 
+  private resolvePluginForCache(adapterId: string): ModelPlugin | undefined {
+    return (
+      this.pluginRegistry?.getPlugin(adapterId) ??
+      getActivePluginRegistry()?.getPlugin(adapterId) ??
+      BUILTIN_CPU_PLUGINS[adapterId]
+    );
+  }
+
+  private computeNodeCacheKey(
+    node: WorkflowNode,
+    inputIds: Record<string, string | string[]>,
+    backend: string | undefined,
+  ): string {
+    const plugin = this.resolvePluginForCache(node.adapterId);
+    const params = node.params ?? {};
+    const rawVersion = plugin?.execution.computeVersion;
+    const computeVersion =
+      typeof rawVersion === 'function'
+        ? rawVersion(params)
+        : typeof rawVersion === 'string'
+          ? rawVersion
+          : undefined;
+    const suffix = plugin?.execution.cacheKeySuffix?.(params) ?? '';
+    const baseKey = fnv1a(
+      canonicalJsonStringify({
+        adapter: node.adapterId,
+        params: normalizeParamsForComputation(node.adapterId, params, this.pluginRegistry),
+        inputIds,
+        ...(computeVersion ? { computeVersion } : {}),
+        ...(backend && backend !== 'local' ? { backend } : {}),
+      }),
+    );
+    return suffix ? `${baseKey}${suffix}` : baseKey;
+  }
+
   private computeNodeInputKeyParts(
     graph: WorkflowGraph,
     node: WorkflowNode,
@@ -1009,14 +1058,7 @@ export class ExecutionScheduler {
           : ownProv
         : 'local';
 
-    const cacheKey = fnv1a(
-      canonicalJsonStringify({
-        adapter: node.adapterId,
-        params: normalizeParamsForComputation(node.adapterId, node.params, this.pluginRegistry),
-        inputIds,
-        ...(effectiveProv !== 'local' ? { backend: effectiveProv } : {}),
-      }),
-    );
+    const cacheKey = this.computeNodeCacheKey(node, inputIds, effectiveProv);
 
     return { inputs, multiInputs, cacheKey, effectiveProv, missingRequiredUpstream };
   }
@@ -1043,6 +1085,12 @@ export class ExecutionScheduler {
       const manifest = resolveManifestForAdapter(node.adapterId, this.pluginRegistry);
       const rawOuts = outputsByNode[node.id];
       if (!manifest || !rawOuts) continue;
+
+      // Security (F4): NEVER seed memo from hydrated `code-transform` outputs so forged session
+      // results can never masquerade as cached output of a script that never ran.
+      if (node.adapterId === 'code-transform') {
+        continue;
+      }
 
       const { cacheKey, effectiveProv, missingRequiredUpstream } = this.computeNodeInputKeyParts(
         graph,
@@ -1216,6 +1264,8 @@ export class ExecutionScheduler {
     }
     this.latestCheckpoint = ckpt;
     for (const entry of validatedEntries) {
+      // Never memoize `code-transform` entries from imported checkpoints (always re-verify/re-run)
+      if (entry.adapterId === 'code-transform') continue;
       if (entry.cacheKey && entry.outputs) {
         this.setMemoEntry(entry.cacheKey, entry.outputs);
         this.recordNodeMemoKey(entry.nodeId, entry.cacheKey);
@@ -1743,14 +1793,7 @@ export class ExecutionScheduler {
                 }
                 if (missingUpstreamMatch) continue;
                 const ckptProv = this.executionProvenanceResolver?.(node);
-                const cacheKey = fnv1a(
-                  canonicalJsonStringify({
-                    adapter: node.adapterId,
-                    params: normalizeParamsForComputation(node.adapterId, node.params, this.pluginRegistry),
-                    inputIds,
-                    ...(ckptProv && ckptProv !== 'local' ? { backend: ckptProv } : {}),
-                  }),
-                );
+                const cacheKey = this.computeNodeCacheKey(node, inputIds, ckptProv);
                 if (entry.cacheKey === cacheKey) {
                   matched[node.id] = entry.outputs;
                 }
@@ -1780,6 +1823,26 @@ export class ExecutionScheduler {
     }
     if (errors.length) throw new Error(errors.join('\n'));
     order ??= topoSort(graph);
+
+    // Authoritative pre-lease script trust gate (F2): fires BEFORE lease acquisition,
+    // checkpoint import, memo lookup, or worker spawn, for ALL sources ('canvas', 'api', WebMCP).
+    const untrustedScripts: UntrustedScriptNodeInfo[] = [];
+    for (const node of order) {
+      if (node.adapterId !== 'code-transform') continue;
+      const code = typeof node.params?.code === 'string' ? node.params.code : '';
+      const scriptSha256 = computeScriptSha256(code);
+      if (!this.scriptTrustStore.isTrusted(scriptSha256)) {
+        untrustedScripts.push({
+          nodeId: node.id,
+          ...(node.label ? { label: node.label } : {}),
+          scriptSha256,
+        });
+      }
+    }
+    if (untrustedScripts.length > 0) {
+      throw new UntrustedScriptError(untrustedScripts);
+    }
+
     this.clearGpuIdleTimer();
 
     if (opts.resumeCheckpoint) {

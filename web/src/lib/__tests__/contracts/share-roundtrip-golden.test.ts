@@ -38,6 +38,7 @@ const IMMUTABLE_SHORT_CODES: Record<string, string> = {
   dyna1: 'dy',
   gnina: 'gn',
   'top-k-filter': 'tk',
+  'code-transform': 'ct',
   'designability-scorer': 's',
   'structure-compare': 'c',
   pulchra: 'pu',

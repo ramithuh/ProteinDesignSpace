@@ -82,6 +82,7 @@ export const ADAPTER_TO_SHORT: Record<string, string> = {
   dyna1: 'dy',
   gnina: 'gn',
   'top-k-filter': 'tk',
+  'code-transform': 'ct',
   'designability-scorer': 's',
   'structure-compare': 'c',
   pulchra: 'pu',
@@ -239,6 +240,10 @@ export const FLOW_MODEL_ALIASES: Record<string, FlowAliasResolution> = {
   topk: { adapterId: 'top-k-filter' },
   'top-k': { adapterId: 'top-k-filter' },
   topkfilter: { adapterId: 'top-k-filter' },
+  code: { adapterId: 'code-transform' },
+  script: { adapterId: 'code-transform' },
+  'code-transform': { adapterId: 'code-transform' },
+  codetransform: { adapterId: 'code-transform' },
   scorer: { adapterId: 'designability-scorer' },
   scrmsd: { adapterId: 'designability-scorer' },
   sctm: { adapterId: 'designability-scorer' },
@@ -350,7 +355,60 @@ export interface FlowEncodeResult {
   query: string;
   length: number;
   strippedPdb: boolean;
+  strippedScript?: boolean;
   warnings: string[];
+}
+
+const FLOW_MAX_INLINE_SCRIPT_BYTES = 2_048;
+const FLOW_MAX_SCRIPT_BYTES = 16_384;
+const FLOW_MAX_CODE_B64_CHARS = 22_000;
+const BASE64URL_RE = /^[A-Za-z0-9_-]*$/;
+
+function encodeBase64UrlUtf8Edge(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) {
+    bin += String.fromCharCode(bytes[i]);
+  }
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function decodeBase64UrlUtf8Edge(
+  raw: string,
+): { ok: true; text: string } | { ok: false; reason: string } {
+  if (raw.length > FLOW_MAX_CODE_B64_CHARS) {
+    return {
+      ok: false,
+      reason: `code_b64 exceeds maximum encoded length (${FLOW_MAX_CODE_B64_CHARS} chars).`,
+    };
+  }
+  if (!BASE64URL_RE.test(raw) || raw.length % 4 === 1) {
+    return { ok: false, reason: 'code_b64 is not valid base64url.' };
+  }
+  const padded = raw.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((raw.length + 3) % 4);
+  let bin: string;
+  try {
+    bin = atob(padded);
+  } catch {
+    return { ok: false, reason: 'code_b64 failed base64url decoding.' };
+  }
+  if (bin.length > FLOW_MAX_INLINE_SCRIPT_BYTES) {
+    return {
+      ok: false,
+      reason: `Decoded code_b64 (${bin.length} bytes) exceeds maximum inline flow script size (${FLOW_MAX_INLINE_SCRIPT_BYTES} bytes).`,
+    };
+  }
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  try {
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    if (text.includes('\0')) {
+      return { ok: false, reason: 'Decoded code_b64 contains an illegal NUL byte.' };
+    }
+    return { ok: true, text };
+  } catch {
+    return { ok: false, reason: 'Decoded code_b64 is not valid UTF-8.' };
+  }
 }
 
 const PORT_TYPE_LABELS: Record<PortType, string> = {
@@ -1973,6 +2031,50 @@ function buildParamsAndLabel(
       continue;
     }
 
+    if (manifest.id === 'code-transform' && rawKey === 'code_b64') {
+      const decoded = decodeBase64UrlUtf8Edge(rawVal);
+      if (!decoded.ok) {
+        errors.push({
+          code: 'INVALID_PARAM',
+          message: `Invalid code_b64 parameter on code-transform: ${decoded.reason}`,
+          token: rawKey,
+        });
+      } else {
+        params.code = decoded.text;
+        delete params.missingScript;
+        delete params.expectedScriptSha256;
+        explicitKeys.add('code');
+      }
+      continue;
+    }
+
+    if (manifest.id === 'code-transform' && rawKey === 'code') {
+      errors.push({
+        code: 'INVALID_PARAM',
+        message:
+          'Plain "code=" parameter is not allowed on code-transform in Flow DSL; use "code_b64=" (<= 2048 B) or "code_sha=".',
+        token: rawKey,
+      });
+      continue;
+    }
+
+    if (manifest.id === 'code-transform' && rawKey === 'code_sha') {
+      const sha = rawVal.trim().toLowerCase();
+      if (!SHA256_HEX_RE.test(sha)) {
+        errors.push({
+          code: 'INVALID_PARAM',
+          message: `Invalid code_sha digest "${rawVal}" (expected 64-character SHA-256 hex).`,
+          token: rawKey,
+        });
+      } else {
+        params.code = '';
+        params.missingScript = true;
+        params.expectedScriptSha256 = sha;
+        explicitKeys.add('code');
+      }
+      continue;
+    }
+
     let key = rawKey;
     if (manifest.id === 'localfold-af2' && (rawKey === 'foldModel' || rawKey === 'checkpoint')) {
       key = 'model';
@@ -2148,9 +2250,42 @@ function resolveFlowEdgePorts(
     };
   }
 
-  // Build ordered candidate pairs honoring semantic preferences
-  const outKeys = explicitFromPort ? [explicitFromPort] : Object.keys(fromManifest.outputs);
-  const inKeys = explicitToPort ? [explicitToPort] : Object.keys(toManifest.inputs);
+  // Build ordered candidate pairs honoring semantic preferences and active mode ports
+  let outKeys = explicitFromPort ? [explicitFromPort] : Object.keys(fromManifest.outputs);
+  let inKeys = explicitToPort ? [explicitToPort] : Object.keys(toManifest.inputs);
+
+  if (!explicitFromPort && fromManifest.modeParamKey && fromManifest.modes?.length) {
+    const rawFromMode = fromNode.params?.[fromManifest.modeParamKey];
+    const fromDefault = fromManifest.paramSchema?.find(
+      (f) => f.key === fromManifest.modeParamKey,
+    )?.defaultValue;
+    const fromModeId =
+      typeof rawFromMode === 'string' && rawFromMode.trim()
+        ? rawFromMode.trim()
+        : typeof fromDefault === 'string'
+          ? fromDefault
+          : fromManifest.modes[0]?.id;
+    const fromModeSpec = fromManifest.modes.find((m) => m.id === fromModeId);
+    if (fromModeSpec?.activeOutputs?.length) {
+      outKeys = outKeys.filter((k) => fromModeSpec.activeOutputs!.includes(k));
+    }
+  }
+  if (!explicitToPort && toNode.adapterId === 'code-transform' && toManifest.modeParamKey && toManifest.modes?.length) {
+    const rawToMode = toNode.params?.[toManifest.modeParamKey];
+    const toDefault = toManifest.paramSchema?.find(
+      (f) => f.key === toManifest.modeParamKey,
+    )?.defaultValue;
+    const toModeId =
+      typeof rawToMode === 'string' && rawToMode.trim()
+        ? rawToMode.trim()
+        : typeof toDefault === 'string'
+          ? toDefault
+          : toManifest.modes[0]?.id;
+    const toModeSpec = toManifest.modes.find((m) => m.id === toModeId);
+    if (toModeSpec?.requiredInputs?.length) {
+      inKeys = inKeys.filter((k) => toModeSpec.requiredInputs!.includes(k));
+    }
+  }
 
   const preferredPairs: Array<[string, string]> = [];
   if (!explicitFromPort && !explicitToPort) {
@@ -2858,6 +2993,7 @@ export function encodeGraphToFlow(
   const stripLarge = opts.stripLargeUploads !== false;
   const warnings: string[] = [];
   let strippedPdb = false;
+  let strippedScript = false;
 
   if (graph.nodes.length === 0) {
     warnings.push('Workflow contains no nodes.');
@@ -2914,7 +3050,39 @@ export function encodeGraphToFlow(
     }
     for (const [k, v] of Object.entries(diff)) {
       if (v === undefined) continue;
+      if (node.adapterId === 'code-transform') {
+        if (k === 'missingScript' || k === 'expectedScriptSha256') continue;
+        if (k === 'code' && typeof v === 'string') {
+          const codeBytes = new TextEncoder().encode(v).byteLength;
+          if (codeBytes === 0 && typeof node.params.expectedScriptSha256 === 'string') {
+            const sha = node.params.expectedScriptSha256.trim().toLowerCase();
+            if (SHA256_HEX_RE.test(sha)) {
+              kvParts.push(`code_sha=${sha}`);
+              strippedScript = true;
+            }
+            continue;
+          }
+          if (codeBytes <= FLOW_MAX_INLINE_SCRIPT_BYTES) {
+            kvParts.push(`code_b64=${encodeBase64UrlUtf8Edge(v)}`);
+          } else {
+            const sha = computeUploadDigestEdge(v);
+            kvParts.push(`code_sha=${sha}`);
+            strippedScript = true;
+          }
+          continue;
+        }
+      }
       kvParts.push(`${k}=${formatDslParamValue(v)}`);
+    }
+    if (
+      node.adapterId === 'code-transform' &&
+      diff.code === undefined &&
+      Boolean(node.params.missingScript) &&
+      typeof node.params.expectedScriptSha256 === 'string' &&
+      SHA256_HEX_RE.test(node.params.expectedScriptSha256.trim())
+    ) {
+      kvParts.push(`code_sha=${node.params.expectedScriptSha256.trim().toLowerCase()}`);
+      strippedScript = true;
     }
 
     const nid = safeStr(node.id);
@@ -3066,6 +3234,11 @@ export function encodeGraphToFlow(
   if (strippedPdb) {
     warnings.push('Large inline PDB (>1500 chars) omitted; SHA-256 digest metadata preserved.');
   }
+  if (strippedScript) {
+    warnings.push(
+      `Script exceeds ${FLOW_MAX_INLINE_SCRIPT_BYTES}-byte ?flow= inline limit; emitted code_sha digest instead (use #g= or encrypted snapshot for full script).`,
+    );
+  }
 
   const dsl = statements.join(';');
   const flow = encodeFlowQueryValue(dsl);
@@ -3076,6 +3249,7 @@ export function encodeGraphToFlow(
     query,
     length: query.length,
     strippedPdb,
+    ...(strippedScript ? { strippedScript: true } : {}),
     warnings,
   };
 }

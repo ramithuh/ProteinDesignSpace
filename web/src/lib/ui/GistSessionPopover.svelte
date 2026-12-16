@@ -24,6 +24,7 @@
     url: string;
     mode: string;
     strippedPdb: boolean;
+    strippedScript?: boolean;
   }
 
   interface Props {
@@ -31,6 +32,7 @@
     cloudEnabled: boolean;
     isRunning: boolean;
     hasComputedResults?: boolean;
+    scriptBlockCount?: number;
     initialTab?: 'pipeline' | 'results' | 'load';
     onPrepareRecipeShare?: () => Promise<RecipeShareLinkData>;
     onOpenRecipeDrawer?: () => void;
@@ -48,6 +50,7 @@
     cloudEnabled,
     isRunning,
     hasComputedResults = false,
+    scriptBlockCount = 0,
     initialTab = undefined,
     onPrepareRecipeShare = undefined,
     onOpenRecipeDrawer = undefined,
@@ -496,6 +499,11 @@
           Uploaded local PDB coordinates were omitted to keep the URL compact; recipients will need to re-attach that file.
         </p>
       {/if}
+      {#if recipeData?.strippedScript}
+        <p class="gp-warn">
+          A script exceeded the 2,048-byte ?flow= inline limit; its SHA-256 digest was preserved. Use an encrypted snapshot or #g= link to include full script source.
+        </p>
+      {/if}
       {#if recipeError}
         <p class="gp-err" role="alert">{recipeError}</p>
       {:else if recipeData?.url}
@@ -758,6 +766,11 @@
             <p class="gp-note">
               Hosted on your own GitHub account (up to 15 MiB). Secret Gists are unlisted — anyone with the link can view them.
             </p>
+            {#if scriptBlockCount > 0}
+              <p class="gp-warn">
+                This session contains {scriptBlockCount} script block{scriptBlockCount === 1 ? '' : 's'}; the source will be readable by anyone with the Gist link.
+              </p>
+            {/if}
 
             <div class="gp-step">
               <div class="gp-step-lbl">

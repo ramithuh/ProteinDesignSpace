@@ -63,6 +63,16 @@ export interface ArtifactProvenance {
   templateMatchedResidues?: number;
   templateTotalResidues?: number;
   templateSpanChains?: boolean;
+  /** Content-addressed provenance for artifacts emitted by a sandboxed `code-transform` script. */
+  script?: {
+    sha256: string;
+    runtime: 'quickjs-v1' | 'quickjs-ng-v1' | 'micropython-v1' | 'pyodide-v1';
+    runtimePackage: string;
+    helperLib: string;
+    inputSha256: string;
+    seed: number;
+    fuelUsed: number;
+  };
 }
 
 export interface ResidueTrackArtifact {
@@ -87,6 +97,7 @@ export interface ResidueTrackArtifact {
     fractionAboveThreshold?: number;
     pseudoPerplexity?: number;
   };
+  provenance?: ArtifactProvenance;
 }
 
 export interface TargetedMutationScore {
@@ -509,6 +520,7 @@ export interface SequenceSet {
   itemOutcomes?: CollectionItemOutcome[];
   /** Metadata describing the Top-K filter policy applied to produce this SequenceSet. */
   filterMetadata?: SequenceFilterMetadata;
+  provenance?: ArtifactProvenance;
   candidates: SequenceCandidate[];
 }
 
@@ -574,6 +586,7 @@ export interface FoldedStructure {
   excludedCandidates?: ExcludedCandidateRecord[];
   itemOutcomes?: CollectionItemOutcome[];
   representativeSelection?: RepresentativeSelection;
+  provenance?: ArtifactProvenance;
   folds: FoldedCandidate[];
 }
 
@@ -678,6 +691,7 @@ export interface DesignabilityMetrics {
   evaluatedDesignCount?: number;
   /** Fraction of evaluated backbones with at least one passing sequence (`null` when 0 evaluated). */
   designHitRate?: number | null;
+  provenance?: ArtifactProvenance;
 }
 
 export interface CanonicalConditionIntent {
@@ -785,6 +799,8 @@ export interface AdapterModeSpec {
   description: string;
   /** Input port names that are strictly required when this mode is selected. */
   requiredInputs?: string[];
+  /** Output port names emitted when this mode is selected (edges from other output ports fail validation). */
+  activeOutputs?: string[];
 }
 
 export interface AdapterManifest {

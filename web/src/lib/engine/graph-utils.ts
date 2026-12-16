@@ -416,6 +416,25 @@ export function validateGraph(graph: WorkflowGraph, { requireRunnable = true } =
         );
         edgePortsOk = false;
       }
+      if (outSpec && srcManifest.modeParamKey && srcManifest.modes?.length) {
+        const rawMode = src.params?.[srcManifest.modeParamKey];
+        const schemaDefault = srcManifest.paramSchema?.find(
+          (f) => f.key === srcManifest.modeParamKey,
+        )?.defaultValue;
+        const activeModeId =
+          typeof rawMode === 'string' && rawMode.trim()
+            ? rawMode.trim()
+            : typeof schemaDefault === 'string'
+              ? schemaDefault
+              : srcManifest.modes[0]?.id;
+        const modeSpec = srcManifest.modes.find((m) => m.id === activeModeId);
+        if (modeSpec?.activeOutputs && !modeSpec.activeOutputs.includes(e.fromPort)) {
+          errors.push(
+            `Inactive output port on connection ${src.label ?? src.id}.${e.fromPort} → ${dst.label ?? dst.id}.${e.toPort}: mode "${modeSpec.id}" only emits ${modeSpec.activeOutputs.join(', ')}.`,
+          );
+          edgePortsOk = false;
+        }
+      }
     }
 
     const exactKey = `${e.fromNode}:${e.fromPort}->${e.toNode}:${e.toPort}`;

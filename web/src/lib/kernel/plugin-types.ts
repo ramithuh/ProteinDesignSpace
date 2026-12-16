@@ -243,6 +243,10 @@ export interface PluginExecutionSpec<
   postProcessOutputs?: (ctx: PostProcessContext<TParams, TInputs, TOutputs>) => TOutputs;
   /** Optional live input materialization hook for source nodes. */
   materializePreview?: (params: TParams) => Promise<TOutputs>;
+  /** Optional version string mixed into content-addressed cache keys (e.g. runtime + helper lib version). */
+  computeVersion?: string | ((params: TParams) => string);
+  /** Optional cryptographic suffix appended to FNV-1a cache keys (e.g. `:<script_sha256>`). */
+  cacheKeySuffix?: (params: TParams) => string | undefined;
 }
 
 export interface PluginShareSpec<TParams extends Record<string, unknown> = Record<string, unknown>> {

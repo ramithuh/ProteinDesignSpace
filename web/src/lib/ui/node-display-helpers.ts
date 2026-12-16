@@ -547,6 +547,19 @@ export function formatNodeParamSummary(
       const maxTotal = num(p.maxTotal, 8);
       return `Top-${topK} (${mode === 'global' ? 'Global' : 'Per-backbone'}) · max ${maxTotal}`;
     }
+    case 'code-transform': {
+      const mode = String(p.mode ?? 'filter-sequences');
+      const code = typeof p.code === 'string' ? p.code : '';
+      const lines = code ? code.split(/\r?\n/).length : 0;
+      const modeLabel: Record<string, string> = {
+        'filter-sequences': 'Filter seqs',
+        'transform-sequences': 'Transform seqs',
+        'filter-folds': 'Filter folds',
+        'filter-metrics': 'Filter metrics',
+        'score-residues': 'Score residues',
+      };
+      return `${modeLabel[mode] ?? mode} · ${lines}L`;
+    }
     case 'structure-compare': {
       const layout = String(p.layout ?? 'overlay');
       const align = p.alignKabsch !== false;

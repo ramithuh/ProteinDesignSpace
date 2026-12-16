@@ -1,13 +1,14 @@
-// Layer 3 Model Plugins Barrel — Single Registration Entrypoint (ALL 32 ADAPTERS NATIVE!).
-// Adding model #33 = 1 cohesive folder under `src/lib/plugins/<id>/` + 1 entry in `NATIVE_PLUGINS`.
+// Layer 3 Model Plugins Barrel — Single Registration Entrypoint (ALL 33 ADAPTERS NATIVE!).
+// Adding model #34 = 1 cohesive folder under `src/lib/plugins/<id>/` + 1 entry in `NATIVE_PLUGINS`.
 
 import { PluginRegistry, setActivePluginRegistry, type DomainPack, type ModelPlugin } from '$lib/kernel';
 import { proteinBiopolymerDomainPack } from '$lib/domains/protein-biopolymer';
 
-// Batch 3A: cpu-ts utilities (6)
+// Batch 3A: cpu-ts utilities (7)
 import { pdbInputPlugin } from './pdb-input';
 import { sequenceInputPlugin } from './sequence-input';
 import { topKFilterPlugin } from './top-k-filter';
+import { codeTransformPlugin } from './code-transform';
 import { structureComparePlugin } from './structure-compare';
 import { designabilityScorerPlugin } from './designability-scorer';
 import { pulchraPlugin } from './pulchra';
@@ -51,13 +52,14 @@ import { genie3Plugin } from './genie3';
 import { localfoldAf2Plugin } from './localfold-af2';
 
 /**
- * All 32 native Layer 3 ModelPlugins (zero legacy-bridged adapters remain!).
+ * All 33 native Layer 3 ModelPlugins (zero legacy-bridged adapters remain!).
  */
 export const NATIVE_PLUGINS: readonly ModelPlugin[] = [
-  // 6 cpu-ts utilities
+  // 7 cpu-ts utilities
   pdbInputPlugin,
   sequenceInputPlugin,
   topKFilterPlugin,
+  codeTransformPlugin,
   structureComparePlugin,
   designabilityScorerPlugin,
   pulchraPlugin,

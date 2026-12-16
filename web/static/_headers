@@ -16,6 +16,9 @@
 /_app/immutable/*
   Cache-Control: public, max-age=31536000, immutable
 
+/_app/immutable/workers/sandbox.worker-*.js
+  Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'none'
+
 /vendor/*
   Cache-Control: public, max-age=0, must-revalidate
 

@@ -702,11 +702,16 @@ function sendRequestError(res, err, fallbackStatus, fallbackMessage) {
   sendJson(res, fallbackStatus, { ok: false, error: fallbackMessage });
 }
 
-function setSecurityHeaders(res, isHtml) {
+function setSecurityHeaders(res, isHtml, isSandboxWorker = false) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'no-referrer');
-  if (isHtml) {
+  if (isSandboxWorker) {
+    res.setHeader(
+      'Content-Security-Policy',
+      "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'none'",
+    );
+  } else if (isHtml) {
     res.setHeader('Content-Security-Policy', "frame-ancestors 'none'; base-uri 'self'; object-src 'none'");
   }
 }
@@ -1537,7 +1542,8 @@ export function createSelfhostServer(options = {}) {
         stream.destroy();
         return;
       }
-      setSecurityHeaders(res, isHtml);
+      const isSandboxWorker = path.basename(target).startsWith('sandbox.worker');
+      setSecurityHeaders(res, isHtml, isSandboxWorker);
       res.writeHead(200, {
         'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
         'Cache-Control': target.includes(`${path.sep}_app${path.sep}immutable${path.sep}`)

@@ -93,7 +93,7 @@ export const CATALOG_STAGE_GROUPS: { title: string; ids: string[] }[] = [
   { title: 'Structure Prediction', ids: ['localfold-af2'] },
   { title: 'Refinement / Backmapping', ids: ['pulchra', 'cg2all'] },
   { title: 'Property Prediction', ids: ['thermompnn', 'esmc', 'dyna1', 'gnina'] },
-  { title: 'Evaluation', ids: ['top-k-filter', 'designability-scorer', 'structure-compare'] },
+  { title: 'Evaluation', ids: ['top-k-filter', 'code-transform', 'designability-scorer', 'structure-compare'] },
 ];
 
 export const CONCISE_BLOCK_ROLES: Record<string, string> = {
@@ -125,6 +125,7 @@ export const CONCISE_BLOCK_ROLES: Record<string, string> = {
   dyna1: 'Millisecond conformational exchange & flexibility prediction (ESM-3 + Dyna-1)',
   gnina: '3D CNN protein–ligand docking score, pocket attribution & pose minimization (GNINA 1.3)',
   'top-k-filter': 'Rank and filter top-K sequences per backbone or globally before folding',
+  'code-transform': 'Filter, mutate, or score candidates with a sandboxed QuickJS-WASM script',
   'designability-scorer': 'Kabsch alignment, scRMSD, scTM & pLDDT pass rate',
   'structure-compare': 'Multi-model 3D Kabsch / motif overlay & pairwise RMSD',
   pulchra: 'Cα / backbone trace → all-atom model (PULCHRA 3.06 backbone, rotamers & H-bonds)',
@@ -1201,6 +1202,7 @@ export const CATALOG_CATEGORIES: CatalogCategory[] = [
     const sc = ADAPTER_REGISTRY['designability-scorer'];
     const cmp = ADAPTER_REGISTRY['structure-compare'];
     const tk = ADAPTER_REGISTRY['top-k-filter'];
+    const ct = ADAPTER_REGISTRY['code-transform'];
     const items: CatalogSubItem[] = [
       {
         key: 'top-k-filter',
@@ -1208,6 +1210,13 @@ export const CATALOG_CATEGORIES: CatalogCategory[] = [
         subtitle: CONCISE_BLOCK_ROLES['top-k-filter'],
         insert: { adapterId: 'top-k-filter' },
         searchBlob: `${tk.id} ${tk.shortName} ${tk.displayName} ${CONCISE_BLOCK_ROLES['top-k-filter']} topk top-k filter ranker rank sequence batch multi-design`.toLowerCase(),
+      },
+      {
+        key: 'code-transform',
+        label: ct.displayName,
+        subtitle: CONCISE_BLOCK_ROLES['code-transform'],
+        insert: { adapterId: 'code-transform' },
+        searchBlob: `${ct.id} ${ct.shortName} ${ct.displayName} ${CONCISE_BLOCK_ROLES['code-transform']} code script transform quickjs wasm filter score custom`.toLowerCase(),
       },
       {
         key: 'designability-scorer',

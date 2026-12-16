@@ -99,6 +99,12 @@
     syncTaskToSiblingGenerators,
   } from '$lib/ui/workbench-controller';
   import NodeInspector from '$lib/ui/NodeInspector.svelte';
+  import ScriptReviewPanel, { type ScriptReviewItem } from '$lib/ui/ScriptReviewPanel.svelte';
+  import {
+    ScriptTrustStore,
+    UntrustedScriptError,
+    computeScriptSha256,
+  } from '$lib/sandbox/trust-store';
   import NodeStudioPopover from '$lib/ui/NodeStudioPopover.svelte';
   import type { StudioBrushOption } from '$lib/ui/AnnotatedFastaView.svelte';
   import { hasInvalidNumericInputs } from '$lib/ui/NumericInput.svelte';
@@ -162,10 +168,92 @@
 
   setCachePluginRegistry(defaultPluginRegistry);
 
+  const scriptTrustStore = new ScriptTrustStore();
+  let scriptTrustVersion = $state(0);
+  scriptTrustStore.subscribe(() => {
+    scriptTrustVersion += 1;
+  });
+
+  let pendingScriptReview = $state<{
+    items: ScriptReviewItem[];
+    resumeRun?: { bypassCache: boolean; upToNodeId?: string; confirmed: boolean };
+  } | null>(null);
+
   const scheduler = new ExecutionScheduler({
     checkpointStore: createIndexedDbCheckpointStore(),
     pluginRegistry: defaultPluginRegistry,
+    scriptTrustStore,
   });
+
+  function getNodeScriptTrustScope(node: { adapterId: string; params?: Record<string, unknown> }): 'untrusted' | 'session' | 'device' {
+    void scriptTrustVersion;
+    if (node.adapterId !== 'code-transform') return 'untrusted';
+    const code = typeof node.params?.code === 'string' ? node.params.code : '';
+    return scriptTrustStore.getTrustScope(computeScriptSha256(code));
+  }
+
+  function buildScriptReviewItems(targetNodes: WorkflowGraph['nodes']): ScriptReviewItem[] {
+    const enc = new TextEncoder();
+    const items: ScriptReviewItem[] = [];
+    for (const n of targetNodes) {
+      if (n.adapterId !== 'code-transform') continue;
+      const code = typeof n.params?.code === 'string' ? n.params.code : '';
+      const scriptSha256 = computeScriptSha256(code);
+      if (scriptTrustStore.isTrusted(scriptSha256)) continue;
+      items.push({
+        nodeId: n.id,
+        label: n.label || 'Code',
+        code,
+        scriptSha256,
+        bytes: enc.encode(code).byteLength,
+        lines: code ? code.split(/\r?\n/).length : 0,
+        previousTrustedCode: scriptTrustStore.getLastTrustedSource(n.id),
+      });
+    }
+    return items;
+  }
+
+  function openScriptReviewForNode(nodeId: string) {
+    const plainGraph = $state.snapshot(graph) as WorkflowGraph;
+    const node = plainGraph.nodes.find((n) => n.id === nodeId);
+    if (!node || node.adapterId !== 'code-transform') return;
+    const enc = new TextEncoder();
+    const code = typeof node.params?.code === 'string' ? node.params.code : '';
+    const scriptSha256 = computeScriptSha256(code);
+    pendingScriptReview = {
+      items: [
+        {
+          nodeId: node.id,
+          label: node.label || 'Code',
+          code,
+          scriptSha256,
+          bytes: enc.encode(code).byteLength,
+          lines: code ? code.split(/\r?\n/).length : 0,
+          previousTrustedCode: scriptTrustStore.getLastTrustedSource(node.id),
+        },
+      ],
+    };
+  }
+
+  function handleTrustScripts(items: ScriptReviewItem[], rememberOnDevice: boolean) {
+    const resume = pendingScriptReview?.resumeRun;
+    pendingScriptReview = null;
+    for (const item of items) {
+      if (rememberOnDevice) {
+        scriptTrustStore.trustDevice(item.scriptSha256, { nodeId: item.nodeId, code: item.code });
+      } else {
+        scriptTrustStore.trustSession(item.scriptSha256, { nodeId: item.nodeId, code: item.code });
+      }
+    }
+    if (resume) {
+      void runWorkflow(resume.bypassCache, resume.upToNodeId, resume.confirmed);
+    } else {
+      showToastMessage(
+        rememberOnDevice ? 'Trusted script hash on this device.' : 'Trusted script hash for this session.',
+        2400,
+      );
+    }
+  }
 
   let rightPanelTab = $state<'params' | 'peek'>('params');
   let expandedPane = $state<'none' | 'viewer' | 'inspector' | 'studio'>('none');
@@ -2679,7 +2767,19 @@
     const activeRemoteOrigin = routesAnyRemote
       ? resolveRemoteBackendOrigin(computeBackend.serverUrl)
       : null;
-    const preflightForGate = estimateRunRequirements(targetGraph);
+    const preflightForGate = estimateRunRequirements(targetGraph, {
+      isScriptTrusted: (sha) => scriptTrustStore.isTrusted(sha),
+    });
+    if ((preflightForGate.untrustedScripts?.length ?? 0) > 0) {
+      const reviewItems = buildScriptReviewItems(targetGraph.nodes);
+      if (reviewItems.length > 0) {
+        pendingScriptReview = {
+          items: reviewItems,
+          resumeRun: { bypassCache, upToNodeId, confirmed },
+        };
+        return;
+      }
+    }
     const batchNoticeSig = [
       preflightForGate.hasHighWorkRisk ? `high:${preflightForGate.plannedFolds ?? 0}` : '',
       ...(preflightForGate.truncationNotices ?? [])
@@ -2795,6 +2895,17 @@
       void refreshCacheStats();
     } catch (err) {
       flushPendingProgress();
+      if (err instanceof UntrustedScriptError) {
+        const reviewItems = buildScriptReviewItems(targetGraph.nodes);
+        if (reviewItems.length > 0) {
+          pendingScriptReview = {
+            items: reviewItems,
+            resumeRun: { bypassCache, upToNodeId, confirmed },
+          };
+        }
+        runError = err.message;
+        return;
+      }
       if (err instanceof RunCancellationError) {
         if (Object.keys(err.outputsByNode).length > 0) {
           outputsByNode = { ...outputsByNode, ...err.outputsByNode };
@@ -4566,6 +4677,7 @@
           cloudEnabled={cloudSessionsEnabled}
           {isRunning}
           hasComputedResults={Object.keys(outputsByNode).length > 0}
+          scriptBlockCount={graph.nodes.filter((n) => n.adapterId === 'code-transform').length}
           initialTab={sharePopoverInitialTab}
           onPrepareRecipeShare={prepareRecipeShareForPopover}
           onOpenRecipeDrawer={() => (showRecipe = true)}
@@ -5540,6 +5652,11 @@
                 onSyncTaskToSiblings={handleSyncTaskToSiblings}
                 onRunUpTo={(id) => runWorkflow(false, id)}
                 onNotify={(msg, tone) => showToastMessage(msg, tone === 'error' ? 3600 : 2200, tone ?? 'ok')}
+                scriptTrustScope={getNodeScriptTrustScope(selectedNode)}
+                onTrustLocalScriptEdit={(nid, src) => {
+                  scriptTrustStore.trustCodeForSession(src, nid);
+                }}
+                onOpenScriptReview={openScriptReviewForNode}
               />
             {/snippet}
             {#snippet outputSlot()}
@@ -5684,6 +5801,11 @@
                 onRunUpTo={(id) => runWorkflow(false, id)}
                 onOpenStudio={() => openStudioForNode(selectedNode.id)}
                 onNotify={(msg, tone) => showToastMessage(msg, tone === 'error' ? 3600 : 2200, tone ?? 'ok')}
+                scriptTrustScope={getNodeScriptTrustScope(selectedNode)}
+                onTrustLocalScriptEdit={(nid, src) => {
+                  scriptTrustStore.trustCodeForSession(src, nid);
+                }}
+                onOpenScriptReview={openScriptReviewForNode}
               />
             {:else}
               <div class="empty-inspector">
@@ -5770,6 +5892,15 @@
       </div>
     </section>
   </div>
+
+{#if pendingScriptReview}
+  <ScriptReviewPanel
+    items={pendingScriptReview.items}
+    willRunAfterTrust={Boolean(pendingScriptReview.resumeRun)}
+    onTrust={handleTrustScripts}
+    onCancel={() => (pendingScriptReview = null)}
+  />
+{/if}
 
 {#if pendingRun}
   <FirstRunModal

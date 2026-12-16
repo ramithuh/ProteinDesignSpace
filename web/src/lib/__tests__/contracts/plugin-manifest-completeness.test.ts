@@ -32,17 +32,18 @@ const EXPECTED_ADAPTER_IDS = [
   'dyna1',
   'gnina',
   'top-k-filter',
+  'code-transform',
   'designability-scorer',
   'structure-compare',
   'pulchra',
   'cg2all',
 ] as const;
 
-describe('Phase 0 contract: plugin manifest & model-card completeness (32 adapters)', () => {
-  it('registers all 32 baseline adapters with valid manifests and default params', () => {
+describe('Phase 0 contract: plugin manifest & model-card completeness (33 adapters)', () => {
+  it('registers all 33 baseline adapters with valid manifests and default params', () => {
     const keys = Object.keys(ADAPTER_REGISTRY).sort();
     expect(keys).toEqual([...EXPECTED_ADAPTER_IDS].sort());
-    expect(keys).toHaveLength(32);
+    expect(keys).toHaveLength(33);
 
     let cpuCount = 0;
     let ortCount = 0;
@@ -69,17 +70,17 @@ describe('Phase 0 contract: plugin manifest & model-card completeness (32 adapte
       else if (m.runtime === 'wgsl-custom') wgslCount++;
     }
 
-    expect(cpuCount).toBe(6);
+    expect(cpuCount).toBe(7);
     expect(ortCount).toBe(1);
     expect(wgslCount).toBe(25);
   });
 
-  it('provides model cards for all 26 ML adapters and none for the 6 pure CPU utilities', () => {
+  it('provides model cards for all 26 ML adapters and none for the 7 pure CPU utilities', () => {
     const mlAdapters = EXPECTED_ADAPTER_IDS.filter((id) => ADAPTER_REGISTRY[id].runtime !== 'cpu-ts');
     const cpuAdapters = EXPECTED_ADAPTER_IDS.filter((id) => ADAPTER_REGISTRY[id].runtime === 'cpu-ts');
 
     expect(mlAdapters).toHaveLength(26);
-    expect(cpuAdapters).toHaveLength(6);
+    expect(cpuAdapters).toHaveLength(7);
 
     for (const id of mlAdapters) {
       const card = getModelCardForAdapter(id, defaultParamsForAdapter(id));

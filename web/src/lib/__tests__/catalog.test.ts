@@ -61,7 +61,7 @@ describe('engine/catalog & biologist terminology', () => {
     const groupedIds = CATALOG_STAGE_GROUPS.flatMap((g) => g.ids);
     expect(new Set(groupedIds)).toEqual(new Set(Object.keys(ADAPTER_REGISTRY)));
     expect(CATALOG_ITEMS).toHaveLength(Object.keys(ADAPTER_REGISTRY).length);
-    expect(CATALOG_ITEMS).toHaveLength(32);
+    expect(CATALOG_ITEMS).toHaveLength(33);
     expect(ADAPTER_REGISTRY['structure-compare']).toBeDefined();
     expect(ADAPTER_REGISTRY.rfdiffusion).toBeDefined();
     expect(ADAPTER_REGISTRY.rfd3).toBeDefined();
@@ -231,6 +231,7 @@ describe('engine/catalog & biologist terminology', () => {
     const evalCat = CATALOG_CATEGORIES.find((c) => c.id === 'evaluation')!;
     expect(evalCat.subGroups.flatMap((g) => g.items).map((i) => i.key)).toEqual([
       'top-k-filter',
+      'code-transform',
       'designability-scorer',
       'structure-compare',
     ]);
