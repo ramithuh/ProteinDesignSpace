@@ -24,6 +24,8 @@ for (const req of [
   '_routes.json',
   'og-default.png',
   'llms.txt',
+  'skill.md',
+  'denovo-mcp.mjs',
   'vendor/ort/ort-wasm-simd-threaded.jspi.mjs',
   'vendor/ort/ort-wasm-simd-threaded.jspi.wasm',
   'vendor/ort/ort-wasm-simd-threaded.mjs',
@@ -48,6 +50,30 @@ for (const req of [
 const llmsTxtSize = statSync(resolve(buildDir, 'llms.txt')).size;
 if (llmsTxtSize <= 500) {
   console.error(`[check:deploy] FAIL: web/build/llms.txt is too small (${llmsTxtSize} bytes <= 500).`);
+  process.exit(1);
+}
+
+const skillMdSize = statSync(resolve(buildDir, 'skill.md')).size;
+if (skillMdSize <= 500) {
+  console.error(`[check:deploy] FAIL: web/build/skill.md is too small (${skillMdSize} bytes <= 500).`);
+  process.exit(1);
+}
+
+// Verify single-source-of-truth parity between server/denovo-mcp.mjs, web/static/denovo-mcp.mjs, and web/build/denovo-mcp.mjs
+const repoRootDir = resolve(__dirname, '..');
+const serverMcpBytes = readFileSync(resolve(repoRootDir, 'server/denovo-mcp.mjs'));
+const staticMcpBytes = readFileSync(resolve(repoRootDir, 'web/static/denovo-mcp.mjs'));
+const buildMcpBytes = readFileSync(resolve(buildDir, 'denovo-mcp.mjs'));
+if (!serverMcpBytes.equals(staticMcpBytes)) {
+  console.error(
+    '[check:deploy] FAIL: web/static/denovo-mcp.mjs drifted from server/denovo-mcp.mjs. Run `cp server/denovo-mcp.mjs web/static/denovo-mcp.mjs`.',
+  );
+  process.exit(1);
+}
+if (!serverMcpBytes.equals(buildMcpBytes)) {
+  console.error(
+    '[check:deploy] FAIL: web/build/denovo-mcp.mjs does not match server/denovo-mcp.mjs. Run `npm --prefix web run build`.',
+  );
   process.exit(1);
 }
 

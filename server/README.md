@@ -130,3 +130,17 @@ If your daily browser lacks hardware WebGPU (e.g., Safari, Firefox, or Linux Chr
 - `POST /api/run-node` — executes one validated GPU workflow node (`Content-Type: application/json`, returns `text/event-stream` starting with `event: started` containing `{ jobId, cancelToken }`)
 - `POST /api/cancel` — cancels a queued or running job using its owner `{ jobId, cancelToken }`
 - `POST /api/release-gpu` — frees idle host GPU VRAM
+
+---
+
+## Connect Your Agent (MCP — Beta)
+
+> **Beta / Experimental — Chrome or Edge desktop only.** (Safari blocks HTTPS→loopback bridges; Brave shields localhost by default.)
+
+Pair Antigravity, Claude Code, Cursor, or Codex with your live `denovo.run` browser canvas using the single-file, zero-dependency stdio MCP bridge (`server/denovo-mcp.mjs`, also served at `https://denovo.run/denovo-mcp.mjs`, Node 20+):
+
+```bash
+curl -qfsS -o denovo-mcp.mjs https://denovo.run/denovo-mcp.mjs
+```
+
+See the full agent setup guide, copy-paste MCP client configs, security guardrails, and all 11 tool schemas at **[`https://denovo.run/skill.md`](https://denovo.run/skill.md)** (source: [`web/static/skill.md`](../web/static/skill.md)).

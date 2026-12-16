@@ -65,6 +65,20 @@ See [**server/README.md**](server/README.md) for Tailscale HTTPS setup, weight c
 
 ---
 
+## Connect Your Agent (MCP — Beta)
+
+> **Beta / Experimental — Chrome or Edge desktop only.**
+
+Let Antigravity, Claude Code, Cursor, or Codex build, surgically patch, run, and inspect workflows live on your `denovo.run` browser canvas via the single-file, zero-dependency stdio MCP server (`Node 20+`):
+
+```bash
+curl -qfsS -o denovo-mcp.mjs https://denovo.run/denovo-mcp.mjs
+```
+
+Full setup instructions, MCP client configs, human-in-the-loop consent guardrails, and tool docs live at **[`https://denovo.run/skill.md`](https://denovo.run/skill.md)** (source: [`web/static/skill.md`](web/static/skill.md)).
+
+---
+
 ## Development
 
 ```bash

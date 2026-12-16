@@ -41,8 +41,14 @@
     type SessionMetadataEstimate,
   } from '$lib/engine/gist-session';
   import {
+    applyMcpGraphPatch,
+    computeGraphRev,
     connectMcpLiveBridge,
+    inspectArtifactForMcp,
+    loadMcpLiveBridgeConfig,
     parseMcpLiveBridgeConfig,
+    saveMcpLiveBridgeConfig,
+    stripMcpLiveParamsFromUrl,
     summarizeWorkflowResultsForMcp,
     type McpLiveBridgeHandle,
   } from '$lib/engine/mcp-live-bridge';
@@ -52,6 +58,7 @@
     extractCloudSessionFromLocation,
     loadCloudSession,
     prepareEncryptedCloudSession,
+    uploadCloudSession,
     type CloudSessionReference,
     type LoadedCloudSession,
     type PreparedCloudSession,
@@ -482,6 +489,8 @@
   let mcpLiveBridge: McpLiveBridgeHandle | null = null;
   let mcpLiveStatus = $state<'off' | 'connecting' | 'connected' | 'disconnected'>('off');
   let mcpLiveOrigin = $state('');
+  let activeMcpRunId: string | null = null;
+  let lastMcpProgressPushMs = 0;
   let sharePopoverInitialTab = $state<'pipeline' | 'results' | 'load' | undefined>(undefined);
   let sessionMeta = $state<SessionMetadataEstimate | null>(null);
   const cloudSessionsEnabled =
@@ -1636,19 +1645,30 @@
     const { webMcpRegistered } = attachProgrammaticApi(scheduler, handleProgress);
     webMcpReady = webMcpRegistered;
 
-    // Optional opt-in local MCP live bridge (`?live=http://127.0.0.1:<port>#tok=<token>`)
-    const initialMcpLiveConfig = parseMcpLiveBridgeConfig(
+    // Optional opt-in local MCP live bridge (`?live=http://127.0.0.1:<port>#tok=<token>`,
+    // persisted in sessionStorage so page reloads stay paired in the same tab).
+    const urlMcpLiveConfig = parseMcpLiveBridgeConfig(
       window.location.search,
       window.location.hash,
     );
+    if (urlMcpLiveConfig) {
+      // Strip ONLY `#tok=` and `?live=` so copying the URL never leaks the token while preserving other hash/query state
+      const cleanUrl = stripMcpLiveParamsFromUrl(
+        window.location.pathname,
+        window.location.search,
+        window.location.hash,
+      );
+      window.history.replaceState(null, '', cleanUrl);
+      saveMcpLiveBridgeConfig(urlMcpLiveConfig);
+    }
+    const initialMcpLiveConfig = urlMcpLiveConfig ?? loadMcpLiveBridgeConfig();
     if (initialMcpLiveConfig) {
-      // Strip `#tok=` and `?live=` from the address bar immediately so copying URL never leaks local token
-      const cleanSp = new URLSearchParams(window.location.search);
-      cleanSp.delete('live');
-      const nextSearch = cleanSp.toString() ? `?${cleanSp.toString()}` : '';
-      window.history.replaceState(null, '', `${window.location.pathname}${nextSearch}`);
       mcpLiveOrigin = initialMcpLiveConfig.bridgeOrigin;
-      const buildMcpSnapshot = () => {
+      const buildMcpSnapshot = (opts?: {
+        nodeId?: string;
+        port?: string;
+        maxBytes?: number;
+      }): Record<string, unknown> => {
         const plainGraph = $state.snapshot(graph) as WorkflowGraph;
         const plainOutputs = $state.snapshot(outputsByNode) as Record<
           string,
@@ -1665,8 +1685,163 @@
           isRunning,
           runError,
           flow: encodedFlow,
-          awaitingScriptReview: Boolean(pendingScriptReview),
-          ...summarizeWorkflowResultsForMcp(plainGraph, plainOutputs, plainStates),
+          awaitingUserScriptReview: Boolean(pendingScriptReview),
+          awaitingUserConsent: Boolean(pendingRun),
+          ...summarizeWorkflowResultsForMcp(plainGraph, plainOutputs, plainStates, opts),
+        };
+      };
+
+      const executeAgentRun = async (opts: {
+        runId?: string;
+        bypassCache?: boolean;
+        upToNodeId?: string;
+        waitMs?: number;
+      }): Promise<Record<string, unknown>> => {
+        if (isRunning) {
+          return {
+            ok: false,
+            code: 'RUN_ACTIVE',
+            error: 'A workflow run is already active.',
+          };
+        }
+        const runId = opts.runId || `run_${Date.now().toString(36)}`;
+        activeMcpRunId = runId;
+        runError = null;
+        // CRITICAL (P0-1): NEVER pass confirmed=true on agent-triggered runs!
+        const runPromise = runWorkflow(Boolean(opts.bypassCache), opts.upToNodeId, false, {
+          fromAgent: true,
+          runId,
+        });
+        runPromise.finally(() => {
+          if (activeMcpRunId === runId) activeMcpRunId = null;
+        });
+
+        const rawWait = typeof opts.waitMs === 'number' && Number.isFinite(opts.waitMs)
+          ? opts.waitMs
+          : 20000;
+        // Always yield at least 25ms so synchronous preflight gates (script review, consent, validation) settle immediately.
+        const effectiveWaitMs = Math.max(25, Math.min(120000, rawWait));
+
+        const raceOutcome = await new Promise<
+          { kind: 'settled'; outcome: RunWorkflowOutcome } | { kind: 'still_running' }
+        >((resolveRace) => {
+          let settled = false;
+          const timer = setTimeout(() => {
+            if (!settled) {
+              settled = true;
+              resolveRace({ kind: 'still_running' });
+            }
+          }, effectiveWaitMs);
+          runPromise.then(
+            (outcome) => {
+              if (!settled) {
+                settled = true;
+                clearTimeout(timer);
+                resolveRace({ kind: 'settled', outcome });
+              }
+            },
+            (err) => {
+              if (!settled) {
+                settled = true;
+                clearTimeout(timer);
+                resolveRace({
+                  kind: 'settled',
+                  outcome: {
+                    status: 'failed',
+                    error: err instanceof Error ? err.message : String(err),
+                  },
+                });
+              }
+            },
+          );
+        });
+
+        const snap = buildMcpSnapshot();
+        if (raceOutcome.kind === 'still_running') {
+          return {
+            ok: true,
+            status: 'running',
+            runId,
+            graphRev: snap.graphRev,
+            isRunning: true,
+            message: 'Still running — poll denovo_get_workflow or call denovo_cancel_run.',
+            nodes: (snap.nodes as Array<Record<string, unknown>> | undefined)?.map((n) => ({
+              id: n.id,
+              adapterId: n.adapterId,
+              status: n.status,
+              ...(n.detail ? { detail: n.detail } : {}),
+            })),
+          };
+        }
+
+        const out = raceOutcome.outcome;
+        if (out.status === 'completed') {
+          return { ok: true, status: 'completed', runId, ...snap };
+        }
+        if (out.status === 'awaiting_script_review') {
+          return {
+            ok: false,
+            status: 'awaiting_user',
+            code: 'AWAITING_SCRIPT_REVIEW',
+            runId,
+            awaitingUserScriptReview: true,
+            untrustedNodes: out.items.map((it) => ({
+              nodeId: it.nodeId,
+              label: it.label,
+              scriptSha256: it.scriptSha256,
+              lines: it.lines,
+              bytes: it.bytes,
+            })),
+            error:
+              'Workflow contains an untrusted code-transform script. Waiting for the user to inspect and click Trust & Run in the browser.',
+            graphRev: snap.graphRev,
+          };
+        }
+        if (out.status === 'awaiting_user_consent') {
+          return {
+            ok: false,
+            status: 'awaiting_user',
+            code: 'AWAITING_USER_CONSENT',
+            runId,
+            reasons: out.reasons,
+            error:
+              'Run paused for user confirmation in the browser (remote MSA, remote GPU backend, batch size, or first-run download).',
+            graphRev: snap.graphRev,
+          };
+        }
+        if (out.status === 'validation_failed') {
+          return {
+            ok: false,
+            code: 'VALIDATION_FAILED',
+            runId,
+            errors: out.errors,
+            error: out.errors.join('; ') || 'Workflow validation failed.',
+            graphRev: snap.graphRev,
+          };
+        }
+        if (out.status === 'cancelled') {
+          return {
+            ok: false,
+            code: 'RUN_CANCELLED',
+            runId,
+            error: 'Workflow run was cancelled.',
+            ...snap,
+          };
+        }
+        if (out.status === 'already_running') {
+          return {
+            ok: false,
+            code: 'RUN_ACTIVE',
+            error: 'A workflow run is already active.',
+            graphRev: snap.graphRev,
+          };
+        }
+        return {
+          ok: false,
+          code: 'RUN_FAILED',
+          runId,
+          error: out.error || runError || 'Workflow execution failed.',
+          ...snap,
         };
       };
 
@@ -1676,9 +1851,18 @@
             mcpLiveStatus = 'off';
             mcpLiveBridge = null;
             showToastMessage(
-              detail || 'Safari blocks local HTTP bridges — open this link in Chrome instead.',
+              detail || 'Safari blocks local HTTP bridges — open this link in Chrome or Edge instead.',
               7000,
               'error',
+            );
+            return;
+          }
+          if (status === 'superseded') {
+            mcpLiveStatus = 'off';
+            mcpLiveBridge = null;
+            showToastMessage(
+              detail || 'Another browser tab took over the denovo-mcp live bridge.',
+              5000,
             );
             return;
           }
@@ -1690,11 +1874,19 @@
         },
         onSetWorkflow: async ({ flow, name }) => {
           if (isRunning) {
-            throw new Error('Cannot replace workflow while a run is active — cancel the run first.');
+            return {
+              ok: false,
+              code: 'RUN_ACTIVE',
+              error: 'Cannot replace workflow while a run is active — cancel the run first.',
+            };
           }
           const decoded = await decodeHashToGraph(`?flow=${encodeURIComponent(flow)}`);
           if (!decoded || decoded.nodes.length === 0) {
-            throw new Error('Could not decode Flow DSL workflow.');
+            return {
+              ok: false,
+              code: 'VALIDATION_FAILED',
+              error: 'Could not decode Flow DSL workflow.',
+            };
           }
           if (name && name.trim()) {
             decoded.name = name.trim();
@@ -1704,39 +1896,263 @@
           loadFullWorkflowGraph(decoded, { clearOutputs: true, preserveHash: true });
           canvasFitViewTrigger += 1;
           showToastMessage(`MCP loaded workflow (${decoded.nodes.length} blocks)`, 2600, 'ok');
-          return buildMcpSnapshot();
+          return { ok: true, ...buildMcpSnapshot() };
         },
-        onGetWorkflow: async () => buildMcpSnapshot(),
-        onRunWorkflow: async ({ flow, bypassCache, upToNodeId }) => {
+        onGetWorkflow: async (opts) => ({ ok: true, ...buildMcpSnapshot(opts) }),
+        onRunWorkflow: async ({ runId, flow, bypassCache, upToNodeId, waitMs }) => {
           if (isRunning) {
-            throw new Error('A workflow run is already active.');
+            return {
+              ok: false,
+              code: 'RUN_ACTIVE',
+              error: 'A workflow run is already active.',
+            };
           }
           if (flow && flow.trim()) {
             const decoded = await decodeHashToGraph(`?flow=${encodeURIComponent(flow.trim())}`);
             if (!decoded || decoded.nodes.length === 0) {
-              throw new Error('Could not decode Flow DSL workflow before running.');
+              return {
+                ok: false,
+                code: 'VALIDATION_FAILED',
+                error: 'Could not decode Flow DSL workflow before running.',
+              };
             }
             hashError = null;
             showOnboarding = false;
             loadFullWorkflowGraph(decoded, { clearOutputs: true, preserveHash: true });
             canvasFitViewTrigger += 1;
           }
-          runError = null;
-          await runWorkflow(Boolean(bypassCache), upToNodeId, true);
-          const snap = buildMcpSnapshot();
-          if (pendingScriptReview) {
-            return {
-              ...snap,
-              awaitingUserScriptReview: true,
-              message:
-                'Workflow contains an untrusted code-transform script. Waiting for the user to inspect and click Trust & Run in the browser.',
-            };
-          }
-          return snap;
+          return executeAgentRun({ runId, bypassCache, upToNodeId, waitMs });
         },
         onCancelRun: async () => {
           const cancelled = scheduler.cancelActiveRun('Cancelled via denovo-mcp');
-          return { cancelled };
+          return { ok: true, cancelled };
+        },
+        onPatchNode: async (cmd) => {
+          if (isRunning) {
+            return {
+              ok: false,
+              code: 'RUN_ACTIVE',
+              error: 'Cannot patch workflow while a run is active — cancel the run first.',
+            };
+          }
+          const plainGraph = $state.snapshot(graph) as WorkflowGraph;
+          // CRITICAL (P1-6): applyMcpGraphPatch mutates ONLY graph data; NEVER touches ScriptTrustStore!
+          const patched = applyMcpGraphPatch(plainGraph, cmd);
+          if (!patched.ok) {
+            return patched;
+          }
+          pushGraphUndo(plainGraph);
+          hashError = null;
+          showOnboarding = false;
+          graph = patched.nextGraph;
+          invalidateNodes(new Set(patched.invalidated));
+          if (patched.op === 'add_node' && patched.nodeId) {
+            canvasFitViewTrigger += 1;
+          }
+
+          const baseReply: Record<string, unknown> = {
+            ok: true,
+            op: patched.op,
+            ...(patched.nodeId ? { nodeId: patched.nodeId } : {}),
+            ...(patched.edge ? { edge: patched.edge } : {}),
+            changed: patched.changed,
+            invalidated: patched.invalidated,
+            graphRev: patched.graphRev,
+            validation: patched.validation,
+          };
+
+          const rerun = cmd.rerun ?? 'none';
+          if (rerun !== 'none') {
+            if (patched.validation.length > 0) {
+              return {
+                ...baseReply,
+                ok: false,
+                code: 'VALIDATION_FAILED',
+                errors: patched.validation,
+                error: `Patched graph failed validation before rerun: ${patched.validation.join('; ')}`,
+              };
+            }
+            const runRes = await executeAgentRun({
+              runId: cmd.runId,
+              bypassCache: false,
+              upToNodeId: rerun === 'node' ? patched.nodeId : undefined,
+              waitMs: cmd.waitMs,
+            });
+            if (runRes.ok === false) {
+              return {
+                ...baseReply,
+                ok: false,
+                code: runRes.code,
+                ...(runRes.status ? { status: runRes.status } : {}),
+                ...(runRes.reasons ? { reasons: runRes.reasons } : {}),
+                ...(runRes.awaitingUserScriptReview ? { awaitingUserScriptReview: true } : {}),
+                ...(runRes.untrustedNodes ? { untrustedNodes: runRes.untrustedNodes } : {}),
+                error: runRes.error,
+              };
+            }
+            return { ...baseReply, run: runRes };
+          }
+          return baseReply;
+        },
+        onInspectOutput: async (cmd) => {
+          const plainGraph = $state.snapshot(graph) as WorkflowGraph;
+          const plainOutputs = $state.snapshot(outputsByNode) as Record<
+            string,
+            Record<string, CanonicalArtifact>
+          >;
+          const node = plainGraph.nodes.find((n) => n.id === cmd.nodeId);
+          if (!node) {
+            return {
+              ok: false,
+              code: 'NODE_NOT_FOUND',
+              error: `Node "${cmd.nodeId}" not found in workflow.`,
+              graphRev: computeGraphRev(plainGraph),
+            };
+          }
+          const outs = plainOutputs[node.id];
+          const availablePorts = outs ? Object.keys(outs) : [];
+          if (!outs || availablePorts.length === 0) {
+            return {
+              ok: false,
+              code: 'NO_OUTPUTS',
+              error: `Node "${node.id}" has no computed outputs yet. Run the workflow first.`,
+              nodeId: node.id,
+              graphRev: computeGraphRev(plainGraph),
+            };
+          }
+          let chosenPort = cmd.port?.trim() || '';
+          if (chosenPort) {
+            if (!Object.hasOwn(outs, chosenPort)) {
+              return {
+                ok: false,
+                code: 'PORT_NOT_FOUND',
+                error: `Node "${node.id}" has no output port "${chosenPort}". Available ports: ${availablePorts.join(', ')}.`,
+                nodeId: node.id,
+                availablePorts,
+                graphRev: computeGraphRev(plainGraph),
+              };
+            }
+          } else {
+            chosenPort = availablePorts[0];
+          }
+          const inspected = inspectArtifactForMcp(outs[chosenPort], cmd);
+          return {
+            ok: true,
+            nodeId: node.id,
+            adapterId: node.adapterId,
+            port: chosenPort,
+            availablePorts,
+            graphRev: computeGraphRev(plainGraph),
+            output: inspected,
+          };
+        },
+        onFocusView: async (cmd) => {
+          const plainGraph = $state.snapshot(graph) as WorkflowGraph;
+          const nodeId = cmd.nodeId?.trim();
+          if (nodeId) {
+            const exists = plainGraph.nodes.some((n) => n.id === nodeId);
+            if (!exists) {
+              return {
+                ok: false,
+                code: 'NODE_NOT_FOUND',
+                error: `Node "${nodeId}" not found in workflow.`,
+              };
+            }
+            if (cmd.port && cmd.port.trim()) {
+              handlePeekPort(nodeId, cmd.direction ?? 'out', cmd.port.trim());
+            } else {
+              handleSelectNode(nodeId);
+              if (cmd.panel === 'inspector') {
+                rightPanelTab = 'params';
+              } else if (cmd.panel === 'peek') {
+                rightPanelTab = 'peek';
+              }
+            }
+          }
+          const fitted = cmd.fit !== false;
+          if (fitted) {
+            canvasFitViewTrigger += 1;
+          }
+          return {
+            ok: true,
+            focusedNodeId: nodeId ?? null,
+            port: cmd.port?.trim() || null,
+            panel: rightPanelTab,
+            fitted,
+          };
+        },
+        onSaveSnapshot: async (cmd) => {
+          const plainGraph = $state.snapshot(graph) as WorkflowGraph;
+          const plainOutputs = $state.snapshot(outputsByNode) as Record<
+            string,
+            Record<string, CanonicalArtifact>
+          >;
+          const graphRev = computeGraphRev(plainGraph);
+          const mode = cmd.mode ?? 'cloud';
+          if (mode === 'recipe') {
+            const recipe = await prepareRecipeShareForPopover();
+            let flowUrl = '';
+            try {
+              const encoded = encodeGraphToFlow(plainGraph);
+              if (encoded.flow) {
+                flowUrl = `${window.location.origin}${window.location.pathname}?flow=${encodeURIComponent(encoded.flow)}`;
+              }
+            } catch {
+              flowUrl = '';
+            }
+            return {
+              ok: true,
+              mode: 'recipe',
+              shareUrl: recipe.url,
+              ...(flowUrl ? { flowUrl } : {}),
+              strippedPdb: recipe.strippedPdb,
+              graphRev,
+            };
+          }
+
+          const ttlDays = cmd.ttlDays ?? 30;
+          const prepared = await prepareEncryptedCloudSession(plainGraph, plainOutputs);
+          if (prepared.exceedsLimit) {
+            return {
+              ok: false,
+              code: 'SNAPSHOT_TOO_LARGE',
+              bytes: prepared.bytes,
+              error: `Encrypted snapshot (${(prepared.bytes / 1024 / 1024).toFixed(2)} MiB) exceeds the 4.0 MiB quick cloud limit. Retry with mode: "recipe".`,
+            };
+          }
+          try {
+            const uploaded = await uploadCloudSession(prepared, { ttlDays });
+            const includeKey = Boolean(cmd.includeKey);
+            const shareUrl = includeKey ? uploaded.shareUrl : uploaded.shareUrl.split('#')[0];
+            if (!includeKey) {
+              showToastMessage(
+                'Encrypted snapshot saved via MCP — decryption key kept in browser tab.',
+                3600,
+                'ok',
+              );
+            }
+            return {
+              ok: true,
+              mode: 'cloud',
+              id: uploaded.id,
+              digest: uploaded.digest,
+              bytes: uploaded.bytes,
+              ttlDays: uploaded.ttlDays,
+              expiresAt: uploaded.expiresAt,
+              shareUrl,
+              keyDelivery: includeKey ? 'inline' : 'shown-in-tab',
+              graphRev,
+            };
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            return {
+              ok: false,
+              code: /exceeds|4\.0 MiB|too large/i.test(msg)
+                ? 'SNAPSHOT_TOO_LARGE'
+                : 'SESSIONS_UNAVAILABLE',
+              error: msg,
+            };
+          }
         },
       });
     }
@@ -1868,6 +2284,27 @@
     const prev = pendingProgressEvents[ev.nodeId] ?? nodeStates[ev.nodeId];
     const statusChanged = !prev || prev.status !== ev.status;
     pendingProgressEvents[ev.nodeId] = ev;
+    if (mcpLiveBridge && mcpLiveStatus === 'connected' && activeMcpRunId) {
+      const nowMs = Date.now();
+      if (statusChanged || nowMs - lastMcpProgressPushMs >= 400) {
+        lastMcpProgressPushMs = nowMs;
+        const totalNodes = runTargetIds.length || graph.nodes.length;
+        let completedNodes = 0;
+        for (const id of runTargetIds.length ? runTargetIds : graph.nodes.map((n) => n.id)) {
+          const st = id === ev.nodeId ? ev.status : (pendingProgressEvents[id] ?? nodeStates[id])?.status;
+          if (st === 'done' || st === 'cached') completedNodes += 1;
+        }
+        void mcpLiveBridge.pushProgress({
+          runId: activeMcpRunId,
+          nodeId: ev.nodeId,
+          status: ev.status,
+          progress: ev.progress,
+          detail: ev.detail,
+          completedNodes,
+          totalNodes,
+        });
+      }
+    }
     if (statusChanged) {
       flushPendingProgress();
       return;
@@ -2852,11 +3289,25 @@
     }
   }
 
-  async function runWorkflow(bypassCache = false, upToNodeId?: string, confirmed = false) {
-    if (isRunning) return;
+  type RunWorkflowOutcome =
+    | { status: 'completed' }
+    | { status: 'already_running' }
+    | { status: 'validation_failed'; errors: string[] }
+    | { status: 'awaiting_script_review'; items: ScriptReviewItem[] }
+    | { status: 'awaiting_user_consent'; reasons: string[] }
+    | { status: 'cancelled' }
+    | { status: 'failed'; error: string };
+
+  async function runWorkflow(
+    bypassCache = false,
+    upToNodeId?: string,
+    confirmed = false,
+    opts?: { fromAgent?: boolean; runId?: string },
+  ): Promise<RunWorkflowOutcome> {
+    if (isRunning) return { status: 'already_running' };
     if (hasAnyInvalidNumericInput()) {
       runError = 'Fix invalid numeric parameter(s) before running.';
-      return;
+      return { status: 'validation_failed', errors: [runError] };
     }
     moreMenuOpen = false;
     const plainGraph = $state.snapshot(graph) as WorkflowGraph;
@@ -2864,7 +3315,7 @@
     const errs = validateGraph(targetGraph);
     if (errs.length > 0) {
       runError = errs.join('\n');
-      return;
+      return { status: 'validation_failed', errors: errs };
     }
     const targetBioErrors = validateBioCapabilities(
       targetGraph,
@@ -2872,8 +3323,9 @@
       bioFoldLimitOpts,
     ).filter((i) => i.severity === 'error');
     if (targetBioErrors.length > 0) {
-      runError = targetBioErrors.map((i) => i.message).join('\n');
-      return;
+      const bioMsgs = targetBioErrors.map((i) => i.message);
+      runError = bioMsgs.join('\n');
+      return { status: 'validation_failed', errors: bioMsgs };
     }
     const routesAnyRemote = targetGraph.nodes.some((n) =>
       shouldRouteNodeToRemote(n, computeBackend, {
@@ -2892,9 +3344,13 @@
       if (reviewItems.length > 0) {
         pendingScriptReview = {
           items: reviewItems,
-          resumeRun: { bypassCache, upToNodeId, confirmed },
+          resumeRun: {
+            bypassCache,
+            upToNodeId,
+            confirmed: opts?.fromAgent ? false : confirmed,
+          },
         };
-        return;
+        return { status: 'awaiting_script_review', items: reviewItems };
       }
     }
     const batchNoticeSig = [
@@ -2905,23 +3361,40 @@
     ]
       .filter(Boolean)
       .join('|');
-    if (!confirmed) {
+    const effectiveConfirmed = opts?.fromAgent ? false : confirmed;
+    if (!effectiveConfirmed) {
       const preflight = preflightForGate;
       const hasRemoteMsa = (preflight.remoteMsaTransfers?.length ?? 0) > 0;
       const needsRemoteConsent = Boolean(
         activeRemoteOrigin && !acknowledgedRemoteOrigins.has(activeRemoteOrigin),
       );
       const needsBatchConsent = Boolean(batchNoticeSig && !acknowledgedBatchSigs.has(batchNoticeSig));
-      if (
-        hasRemoteMsa ||
-        needsRemoteConsent ||
-        needsBatchConsent ||
-        (!firstRunAck && (preflight.usesWebGpu || preflight.totalDownloadMB > 0))
-      ) {
+      const needsFirstRunAck = Boolean(
+        !firstRunAck && (preflight.usesWebGpu || preflight.totalDownloadMB > 0),
+      );
+      if (hasRemoteMsa || needsRemoteConsent || needsBatchConsent || needsFirstRunAck) {
+        const reasons: string[] = [];
+        if (hasRemoteMsa) {
+          const dests = [
+            ...new Set((preflight.remoteMsaTransfers ?? []).map((t) => t.destination)),
+          ].join(', ');
+          reasons.push(`Remote MSA sequence transfer to ${dests || 'api.colabfold.com'} requires user consent.`);
+        }
+        if (needsRemoteConsent && activeRemoteOrigin) {
+          reasons.push(`Remote GPU backend (${activeRemoteOrigin}) requires user consent.`);
+        }
+        if (needsBatchConsent) {
+          reasons.push('Large batch / truncation notice requires user confirmation.');
+        }
+        if (needsFirstRunAck) {
+          reasons.push(
+            `First-run WebGPU / model download (~${Math.round(preflight.totalDownloadMB)} MB) requires user acknowledgement.`,
+          );
+        }
         pendingRun = { bypassCache, upToNodeId, preflight };
-        return;
+        return { status: 'awaiting_user_consent', reasons };
       }
-    } else {
+    } else if (!opts?.fromAgent) {
       if (activeRemoteOrigin) {
         acknowledgedRemoteOrigins = new Set([...acknowledgedRemoteOrigins, activeRemoteOrigin]);
       }
@@ -3010,6 +3483,7 @@
       }
 
       void refreshCacheStats();
+      return { status: 'completed' };
     } catch (err) {
       flushPendingProgress();
       if (err instanceof UntrustedScriptError) {
@@ -3017,11 +3491,15 @@
         if (reviewItems.length > 0) {
           pendingScriptReview = {
             items: reviewItems,
-            resumeRun: { bypassCache, upToNodeId, confirmed },
+            resumeRun: {
+              bypassCache,
+              upToNodeId,
+              confirmed: opts?.fromAgent ? false : confirmed,
+            },
           };
         }
         runError = err.message;
-        return;
+        return { status: 'awaiting_script_review', items: reviewItems };
       }
       if (err instanceof RunCancellationError) {
         if (Object.keys(err.outputsByNode).length > 0) {
@@ -3043,8 +3521,10 @@
         nodeStates = cleanedStates;
         runError = null;
         showToastMessage('Run cancelled — completed steps preserved.', 3200);
+        return { status: 'cancelled' };
       } else {
         runError = err instanceof Error ? err.message : String(err);
+        return { status: 'failed', error: runError };
       }
     } finally {
       flushPendingProgress();
@@ -4776,7 +5256,7 @@
         class:connected={mcpLiveStatus === 'connected'}
         title={`Local MCP live bridge (${mcpLiveOrigin}) — click to disconnect`}
         onclick={() => {
-          mcpLiveBridge?.disconnect();
+          mcpLiveBridge?.disconnect({ clearPairing: true });
           mcpLiveBridge = null;
           mcpLiveStatus = 'off';
           showToastMessage('Disconnected local MCP live bridge', 2200, 'ok');
