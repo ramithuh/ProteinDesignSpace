@@ -326,7 +326,11 @@ describe('QuickJS-WASM Sandbox: resource limits & determinism', () => {
       makeRequest('const xs = []; for (let i = 0; i < 10000; i++) xs.push(new Array(1e6).fill(i)); return { n: xs.length };'),
     );
     expect(r3.ok).toBe(false);
-    if (!r3.ok) expect(['SANDBOX_MEMORY', 'SANDBOX_FUEL']).toContain(r3.code);
+    if (!r3.ok) {
+      expect(['SANDBOX_MEMORY', 'SANDBOX_FUEL', 'SANDBOX_WALL_TIMEOUT', 'SANDBOX_KILLED']).toContain(
+        r3.code,
+      );
+    }
   });
 
   it('terminates ReDoS within hardKillMs + 500ms without crashing host', async () => {

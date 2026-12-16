@@ -228,6 +228,8 @@ async function runSuiteForBrowser(browserName, baseUrl) {
     await flowPage.close();
 
     // 5. Unsafe ?flow= URL degrades gracefully without crashing
+    // Note: returning visitors in this shared BrowserContext intentionally fall back to a
+    // clean blank canvas + dismissible Shared link error banner rather than flashing starter nodes.
     console.log(`[e2e] (${browserName}) 5/9 unsafe ?flow= graceful handling...`);
     const badFlowPage = await context.newPage();
     badFlowPage.setDefaultTimeout(15000);
@@ -236,7 +238,13 @@ async function runSuiteForBrowser(browserName, baseUrl) {
       waitUntil: 'domcontentloaded',
       timeout: 20000,
     });
-    await badFlowPage.waitForSelector('.svelte-flow__node', { timeout: 15000 });
+    await badFlowPage.waitForSelector('.svelte-flow', { timeout: 15000 });
+    await badFlowPage.waitForSelector('.error-banner', { timeout: 15000 });
+    const badFlowBanner = await badFlowPage.locator('.error-banner').first().textContent();
+    assert(
+      Boolean(badFlowBanner?.includes('Shared link error')),
+      `[${browserName}] Expected Shared link error banner for invalid ?flow=, got: ${badFlowBanner}`,
+    );
     await badFlowPage.waitForTimeout(300);
     await badFlowPage.close();
 
@@ -268,6 +276,10 @@ async function runSuiteForBrowser(browserName, baseUrl) {
         '/vendor/localfold/fold/esmfold2/model.js',
         '/vendor/localfold/webgpu/esmfold2/fold.js',
         '/vendor/localfold/fold/rfd4p/index.js',
+        '/vendor/admet-ai/webgpu/index.js',
+        '/vendor/stab-ddg/webgpu/index.js',
+        '/vendor/palm/webgpu/index.js',
+        '/vendor/ablang2/webgpu/index.js',
       ];
       const results = [];
       for (const ep of entrypoints) {
