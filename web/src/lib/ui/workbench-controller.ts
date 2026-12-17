@@ -48,6 +48,22 @@ export function buildNodePreviewSignature(
     if (raw.length < 5) return null;
     return `seq|${raw.length}|${computeUploadDigest(raw).slice(0, 16)}|${String(p.label ?? '')}`;
   }
+  if (node.adapterId === 'molecule-input') {
+    const mode = String(p.mode ?? 'ccd').trim().toLowerCase();
+    if (mode === 'ccd') {
+      const ccd = String(p.ccdCode ?? '').trim().toUpperCase();
+      if (!/^[A-Z0-9]{1,5}$/.test(ccd)) return null;
+      return `mol-ccd|${ccd}`;
+    }
+    if (mode === 'smiles') {
+      const sm = String(p.smiles ?? '').trim();
+      if (!sm) return null;
+      return `mol-smiles|${sm.length}|${computeUploadDigest(sm).slice(0, 16)}`;
+    }
+    const mt = String(p.molText ?? '').trim();
+    if (!mt) return null;
+    return `mol-3d|${mt.length}|${computeUploadDigest(mt).slice(0, 16)}`;
+  }
   return null;
 }
 

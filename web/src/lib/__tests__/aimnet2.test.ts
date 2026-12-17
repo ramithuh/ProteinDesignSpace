@@ -8,7 +8,9 @@ import { ADAPTER_REGISTRY } from '$lib/engine/registry';
 import { estimateRunRequirements } from '$lib/engine/run-preflight';
 import { defaultPluginRegistry } from '$lib/plugins';
 import { ADMET_AI_DEFAULT_SMILES, ADMET_AI_MANIFEST } from '$lib/plugins/admet-ai/manifest';
+import { smallMoleculeItemToPdbText } from '$lib/plugins/molecule-input';
 import { STAB_DDG_MANIFEST } from '$lib/plugins/stab-ddg/manifest';
+import { buildNodePreviewSignature } from '$lib/ui/workbench-controller';
 import {
   AIMNET2_HF_COMMIT,
   AIMNET2_MANIFEST,
@@ -364,5 +366,19 @@ describe('aimnet2 Layer 3 plugin wiring, helpers & vendored runtime', () => {
       edges: [{ fromNode: 'mi', fromPort: 'ligands', toNode: 'ad', toPort: 'ligands' }],
     });
     expect(sdfToAdmet.some((i) => i.code === 'admet-missing-smiles' && i.severity === 'error')).toBe(true);
+
+    // Auto-preview signature & 3D PDB conversion for Molecule Input
+    expect(buildNodePreviewSignature({ adapterId: 'molecule-input', params: { mode: 'ccd', ccdCode: 'sti' } })).toBe('mol-ccd|STI');
+    expect(buildNodePreviewSignature({ adapterId: 'molecule-input', params: { mode: 'ccd', ccdCode: '' } })).toBeNull();
+    const pdbPreview = smallMoleculeItemToPdbText({
+      id: 'asp-1',
+      name: 'Aspirin',
+      ccdCode: 'AIN',
+      sdfText: AIMNET2_DEFAULT_SDF.split('$$$$')[0],
+    });
+    expect(pdbPreview).not.toBeNull();
+    expect(pdbPreview!).toContain('HETATM    1');
+    expect(pdbPreview!).toContain(' AIN L   1');
+    expect(pdbPreview!).toContain('CONECT    1');
   });
 });

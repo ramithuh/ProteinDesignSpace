@@ -9,7 +9,11 @@ import { materializeMoleculeInputNode } from './cpu-runner';
 import { MOLECULE_INPUT_DEFAULT_CCD, MOLECULE_INPUT_MANIFEST } from './manifest';
 
 export { MOLECULE_INPUT_DEFAULT_CCD, MOLECULE_INPUT_MANIFEST } from './manifest';
-export { fetchRcsbCcdMolecule, materializeMoleculeInputNode } from './cpu-runner';
+export {
+  fetchRcsbCcdMolecule,
+  materializeMoleculeInputNode,
+  smallMoleculeItemToPdbText,
+} from './cpu-runner';
 
 const manifest = ((ADAPTER_REGISTRY as Record<string, unknown>)['molecule-input'] ??
   MOLECULE_INPUT_MANIFEST) as unknown as KernelAdapterManifest;

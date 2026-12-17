@@ -9,6 +9,10 @@
     materializeSequenceInputNode,
     type ActiveRunState,
   } from '$lib/engine/scheduler';
+  import {
+    materializeMoleculeInputNode,
+    smallMoleculeItemToPdbText,
+  } from '$lib/plugins/molecule-input';
   import { clearRcsbCache, isValidPdbId, normalizePdbId } from '$lib/protein-ops/rcsb';
   import { clearAlphaFoldDbCache, normalizeUniProtId } from '$lib/protein-ops/alphafold-db';
   import { ADAPTER_REGISTRY, WORKFLOW_PRESETS } from '$lib/engine/registry';
@@ -90,6 +94,7 @@
     FoldedStructure,
     NodeProgressEvent,
     SequenceSet,
+    SmallMoleculeArtifact,
     StructureArtifact,
     WorkflowEdge,
     WorkflowGraph,
@@ -2512,7 +2517,12 @@
   function isComputeNodeFinished(nodeId: string | null | undefined): boolean {
     if (!nodeId) return false;
     const node = graph.nodes.find((n) => n.id === nodeId);
-    if (!node || node.adapterId === 'pdb-input' || node.adapterId === 'sequence-input') {
+    if (
+      !node ||
+      node.adapterId === 'pdb-input' ||
+      node.adapterId === 'sequence-input' ||
+      node.adapterId === 'molecule-input'
+    ) {
       return false;
     }
     const st = nodeStates[nodeId]?.status;
@@ -3063,7 +3073,13 @@
     }
 
     for (const node of nodes) {
-      if (node.adapterId !== 'pdb-input' && node.adapterId !== 'sequence-input') continue;
+      if (
+        node.adapterId !== 'pdb-input' &&
+        node.adapterId !== 'sequence-input' &&
+        node.adapterId !== 'molecule-input'
+      ) {
+        continue;
+      }
       const sig = computeInputPreviewSig(node);
       if (!sig) {
         const isCustomEmptyPdb =
@@ -3124,6 +3140,59 @@
           failedInputSigs.set(node.id, sig);
           invalidateNodes(getDownstreamNodeIds(graph, [node.id]));
         }
+        continue;
+      }
+
+      if (node.adapterId === 'molecule-input') {
+        inFlightInputSigs.set(node.id, sig);
+        const molMode = String(nodeSnap.params.mode ?? 'ccd').trim().toLowerCase();
+        if (molMode === 'ccd') {
+          const ccd = String(nodeSnap.params.ccdCode ?? '').trim().toUpperCase();
+          nodeStates = {
+            ...nodeStates,
+            [node.id]: {
+              nodeId: node.id,
+              status: 'loading',
+              phase: 'fetch',
+              progress: 0.25,
+              detail: `Fetching ${ccd} from RCSB CCD...`,
+            },
+          };
+        }
+        void materializeMoleculeInputNode(nodeSnap)
+          .then((ligands) => {
+            if (inFlightInputSigs.get(node.id) === sig) inFlightInputSigs.delete(node.id);
+            if (previewedInputSigs.get(node.id) !== sig) return;
+            if (!graph.nodes.some((n) => n.id === node.id)) return;
+            failedInputSigs.delete(node.id);
+            if (prevSig && prevSig !== sig) {
+              invalidateNodes(getDownstreamNodeIds(graph, [node.id]), { keepSeedIds: new Set([node.id]) });
+            }
+            outputsByNode = { ...outputsByNode, [node.id]: { ligands } };
+            nodeStates = {
+              ...nodeStates,
+              [node.id]: {
+                nodeId: node.id,
+                status: 'done',
+                detail: ligands.label || `${ligands.items.length} molecule(s)`,
+              },
+            };
+          })
+          .catch((err) => {
+            if (inFlightInputSigs.get(node.id) === sig) inFlightInputSigs.delete(node.id);
+            if (previewedInputSigs.get(node.id) !== sig) return;
+            if (!graph.nodes.some((n) => n.id === node.id)) return;
+            failedInputSigs.set(node.id, sig);
+            invalidateNodes(getDownstreamNodeIds(graph, [node.id]), { keepStateIds: new Set([node.id]) });
+            nodeStates = {
+              ...nodeStates,
+              [node.id]: {
+                nodeId: node.id,
+                status: 'error',
+                error: err instanceof Error ? err.message : String(err),
+              },
+            };
+          });
         continue;
       }
 
@@ -4430,6 +4499,17 @@
   let peekSequences = $derived<SequenceSet | null>(
     activeArtifact?.kind === 'SequenceSet' ? activeArtifact : null,
   );
+  let peekLigands = $derived<SmallMoleculeArtifact | null>(
+    activeArtifact?.kind === 'SmallMoleculeArtifact' ? activeArtifact : null,
+  );
+  let peekLigands3dPdb = $derived.by((): string | null => {
+    if (!peekLigands) return null;
+    for (const item of peekLigands.items) {
+      const pdb = smallMoleculeItemToPdbText(item);
+      if (pdb) return pdb;
+    }
+    return null;
+  });
   let peekPerResidue = $derived(
     activeArtifact?.kind === 'MutationMatrix' || activeArtifact?.kind === 'ResidueTrack'
       ? activeArtifact
@@ -4534,6 +4614,7 @@
   let viewerDesignedPdb = $derived.by((): string | null => {
     if (peekMetrics) return activeRow?.designedPdb || contextStructure?.cifText || contextStructure?.pdbText || null;
     if (activePeekStructure) return activePeekStructure.cifText || activePeekStructure.pdbText || null;
+    if (peekLigands3dPdb) return peekLigands3dPdb;
     if (perResidueDisplayStructure) {
       return perResidueDisplayStructure.cifText || perResidueDisplayStructure.pdbText || null;
     }
@@ -4617,6 +4698,10 @@
       const seqNote = n > 0 ? `${n} sequence${n === 1 ? '' : 's'}${len > 0 ? ` · ${len} aa` : ''}` : 'sequences';
       return `Sequence-only connection (${seqNote}) — no 3D coordinates flow on this wire.`;
     }
+    if (peekLigands && !peekLigands3dPdb) {
+      const names = peekLigands.items.slice(0, 3).map((it) => it.name).join(', ');
+      return `2D SMILES input (${names || `${peekLigands.items.length} molecules`}) — no 3D coordinates to display.`;
+    }
     return undefined;
   });
 
@@ -4638,6 +4723,10 @@
           ? activeFold.meanPlddt.toFixed(1)
           : 'N/A';
       return `${dirTag} · ${activeFold.sequenceId} · pLDDT ${plddtTxt}`;
+    }
+    if (peekLigands && peekLigands3dPdb) {
+      const first = peekLigands.items[0];
+      return `${dirTag} · ${first?.name || peekLigands.label || 'Small Molecule'}`;
     }
     if (activePeekStructure) {
       const fromTag = activePeekSlot?.peerNodeLabel ? ` ← ${activePeekSlot.peerNodeLabel}` : '';

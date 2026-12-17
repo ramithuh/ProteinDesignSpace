@@ -255,3 +255,89 @@ export async function materializeMoleculeInputNode(
     items,
   };
 }
+
+/**
+ * Convert a 3D SmallMoleculeItem (`sdfText` V2000 or `xyzText`) into a lightweight PDB HETATM+CONECT
+ * string so Mol* can preview the small molecule immediately in 3D ball-and-stick.
+ */
+export function smallMoleculeItemToPdbText(item: SmallMoleculeItem): string | null {
+  const resCode = (item.ccdCode || 'LIG').replace(/[^A-Za-z0-9]/g, '').slice(0, 3).toUpperCase().padStart(3, ' ');
+  const atoms: Array<{ x: number; y: number; z: number; el: string }> = [];
+  const bonds: Array<[number, number]> = [];
+
+  if (item.sdfText && item.sdfText.trim()) {
+    const lines = item.sdfText.split(/\r?\n/);
+    const counts = lines[3] ?? '';
+    const nAtoms = parseInt(counts.slice(0, 3).trim(), 10);
+    const nBonds = parseInt(counts.slice(3, 6).trim(), 10);
+    if (!Number.isFinite(nAtoms) || nAtoms <= 0) return null;
+    for (let i = 0; i < nAtoms && 4 + i < lines.length; i++) {
+      const l = lines[4 + i];
+      const x = Number(l.slice(0, 10));
+      const y = Number(l.slice(10, 20));
+      const z = Number(l.slice(20, 30));
+      const el = l.slice(31, 34).trim().toUpperCase() || 'C';
+      if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return null;
+      atoms.push({ x, y, z, el });
+    }
+    if (Number.isFinite(nBonds) && nBonds > 0) {
+      for (let b = 0; b < nBonds && 4 + nAtoms + b < lines.length; b++) {
+        const l = lines[4 + nAtoms + b];
+        const a1 = parseInt(l.slice(0, 3).trim(), 10);
+        const a2 = parseInt(l.slice(3, 6).trim(), 10);
+        if (a1 >= 1 && a1 <= atoms.length && a2 >= 1 && a2 <= atoms.length && a1 !== a2) {
+          bonds.push([a1, a2]);
+        }
+      }
+    }
+  } else if (item.xyzText && item.xyzText.trim()) {
+    const lines = item.xyzText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const nAtoms = parseInt(lines[0] ?? '', 10);
+    if (!Number.isFinite(nAtoms) || nAtoms <= 0) return null;
+    for (let i = 0; i < nAtoms && 2 + i < lines.length; i++) {
+      const parts = lines[2 + i].split(/\s+/);
+      if (parts.length < 4) continue;
+      const el = parts[0].toUpperCase();
+      const x = Number(parts[1]);
+      const y = Number(parts[2]);
+      const z = Number(parts[3]);
+      if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
+        atoms.push({ x, y, z, el });
+      }
+    }
+  } else {
+    return null;
+  }
+
+  if (atoms.length === 0) return null;
+  const out: string[] = [`REMARK   1 ${item.name.slice(0, 68)}`];
+  const counts = new Map<string, number>();
+  for (let i = 0; i < atoms.length; i++) {
+    const a = atoms[i];
+    const k = (counts.get(a.el) ?? 0) + 1;
+    counts.set(a.el, k);
+    const rawName = `${a.el}${k}`.slice(0, 4);
+    const atomField = a.el.length === 2 || rawName.length === 4 ? rawName.padEnd(4, ' ') : ` ${rawName.padEnd(3, ' ')}`;
+    out.push(
+      `HETATM${String(i + 1).padStart(5, ' ')} ${atomField} ${resCode} L   1    ` +
+        `${a.x.toFixed(3).padStart(8, ' ')}${a.y.toFixed(3).padStart(8, ' ')}${a.z.toFixed(3).padStart(8, ' ')}  1.00  0.00          ${a.el.slice(0, 2).padStart(2, ' ')}`,
+    );
+  }
+  const adj: number[][] = Array.from({ length: atoms.length + 1 }, () => []);
+  for (const [a1, a2] of bonds) {
+    adj[a1].push(a2);
+    adj[a2].push(a1);
+  }
+  for (let i = 1; i <= atoms.length; i++) {
+    for (let k = 0; k < adj[i].length; k += 4) {
+      out.push(
+        `CONECT${String(i).padStart(5, ' ')}${adj[i]
+          .slice(k, k + 4)
+          .map((j) => String(j).padStart(5, ' '))
+          .join('')}`,
+      );
+    }
+  }
+  out.push('END');
+  return `${out.join('\n')}\n`;
+}
