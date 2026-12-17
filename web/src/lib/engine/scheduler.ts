@@ -36,6 +36,7 @@ import {
   materializeSequenceInputNode,
   sequenceInputPlugin,
 } from '$lib/plugins/sequence-input';
+import { moleculeInputPlugin } from '$lib/plugins/molecule-input';
 import { topKFilterPlugin } from '$lib/plugins/top-k-filter';
 import { codeTransformPlugin } from '$lib/plugins/code-transform';
 import { structureComparePlugin } from '$lib/plugins/structure-compare';
@@ -73,6 +74,7 @@ export type { CheckpointStorageAdapter, UntrustedScriptNodeInfo };
 const BUILTIN_CPU_PLUGINS: Readonly<Record<string, ModelPlugin>> = {
   'pdb-input': pdbInputPlugin,
   'sequence-input': sequenceInputPlugin,
+  'molecule-input': moleculeInputPlugin,
   'top-k-filter': topKFilterPlugin,
   'code-transform': codeTransformPlugin,
   'structure-compare': structureComparePlugin,

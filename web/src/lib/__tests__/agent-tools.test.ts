@@ -17,7 +17,7 @@ describe('engine/agent-tools (query_catalog, inspect_structure, compile_and_vali
     setActivePluginRegistry(defaultPluginRegistry);
     const all = query_catalog();
     expect(all).toHaveLength(Object.keys(ADAPTER_REGISTRY).length);
-    expect(all).toHaveLength(38);
+    expect(all).toHaveLength(39);
 
     const generators = query_catalog({ role: 'generator' });
     expect(generators.map((e) => e.id)).toContain('artios-backbone');

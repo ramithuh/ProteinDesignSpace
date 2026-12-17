@@ -52,9 +52,9 @@ describe('engine/catalog & biologist terminology', () => {
     }
 
     expect(RFD4_BENCHMARK_OPTIONS).toHaveLength(9);
-    expect(WORKFLOW_PRESETS).toHaveLength(8);
+    expect(WORKFLOW_PRESETS).toHaveLength(9);
     expect(WORKFLOW_PRESETS[0].id).toBe('genie3-mpnn-af2');
-    expect(WORKFLOW_PRESETS[WORKFLOW_PRESETS.length - 1].id).toBe('pdb-thermompnn');
+    expect(WORKFLOW_PRESETS[WORKFLOW_PRESETS.length - 1].id).toBe('molecule-dock-qm-admet');
 
     for (const preset of WORKFLOW_PRESETS) {
       expect(validateGraph(preset.graph)).toEqual([]);
@@ -68,7 +68,7 @@ describe('engine/catalog & biologist terminology', () => {
     const groupedIds = CATALOG_STAGE_GROUPS.flatMap((g) => g.ids);
     expect(new Set(groupedIds)).toEqual(new Set(Object.keys(ADAPTER_REGISTRY)));
     expect(CATALOG_ITEMS).toHaveLength(Object.keys(ADAPTER_REGISTRY).length);
-    expect(CATALOG_ITEMS).toHaveLength(38);
+    expect(CATALOG_ITEMS).toHaveLength(39);
     expect(ADAPTER_REGISTRY['structure-compare']).toBeDefined();
     expect(ADAPTER_REGISTRY.rfdiffusion).toBeDefined();
     expect(ADAPTER_REGISTRY.rfd3).toBeDefined();

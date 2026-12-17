@@ -178,6 +178,33 @@ const PROTEIN_PORT_TYPES: PortTypeDescriptor[] = [
     },
   },
   {
+    typeId: 'SmallMoleculeArtifact',
+    domainId: PROTEIN_DOMAIN_ID,
+    label: 'Small Molecules',
+    color: { bg: '#0ea5e9', fg: '#ffffff', border: '#0284c7' },
+    peekPriority: 45,
+    viewerId: 'small-molecule-viewer',
+    summarize: (art) => {
+      const p = payloadOf(art);
+      const items = Array.isArray(p.items) ? p.items : [];
+      return {
+        kind: art.kind,
+        itemCount: items.length,
+        sourceFormat: typeof p.sourceFormat === 'string' ? p.sourceFormat : 'mixed',
+      };
+    },
+    formatNodeFooterKpi: (art) => {
+      const p = payloadOf(art);
+      const items = Array.isArray(p.items) ? p.items : [];
+      if (items.length === 0) return null;
+      const fmt = typeof p.sourceFormat === 'string' ? p.sourceFormat.toUpperCase() : 'LIG';
+      return {
+        text: `${items.length} mol · ${fmt}`,
+        tone: 'neutral',
+      };
+    },
+  },
+  {
     typeId: 'SequenceSet',
     domainId: PROTEIN_DOMAIN_ID,
     label: 'Sequences (AA)',
@@ -395,6 +422,13 @@ export const proteinBiopolymerDomainPack: DomainPack = {
       domainId: PROTEIN_DOMAIN_ID,
       label: 'Property Table Inspector',
       supportedPortTypes: ['PropertyTable'],
+      componentLoader: () => import('$lib/ui/ArtifactPeekPanel.svelte'),
+    },
+    {
+      id: 'small-molecule-viewer',
+      domainId: PROTEIN_DOMAIN_ID,
+      label: 'Small Molecule Inspector',
+      supportedPortTypes: ['SmallMoleculeArtifact'],
       componentLoader: () => import('$lib/ui/ArtifactPeekPanel.svelte'),
     },
   ],

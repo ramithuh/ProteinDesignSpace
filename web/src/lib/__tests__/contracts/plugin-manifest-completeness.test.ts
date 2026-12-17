@@ -6,6 +6,7 @@ import { getModelCardForAdapter } from '$lib/engine/model-cards';
 const EXPECTED_ADAPTER_IDS = [
   'pdb-input',
   'sequence-input',
+  'molecule-input',
   'rfd4-proteina',
   'genie3',
   'protpardelle',
@@ -48,7 +49,7 @@ describe('Phase 0 contract: plugin manifest & model-card completeness (37 adapte
   it('registers all 37 baseline adapters with valid manifests and default params', () => {
     const keys = Object.keys(ADAPTER_REGISTRY).sort();
     expect(keys).toEqual([...EXPECTED_ADAPTER_IDS].sort());
-    expect(keys).toHaveLength(38);
+    expect(keys).toHaveLength(39);
 
     let cpuCount = 0;
     let ortCount = 0;
@@ -75,17 +76,17 @@ describe('Phase 0 contract: plugin manifest & model-card completeness (37 adapte
       else if (m.runtime === 'wgsl-custom') wgslCount++;
     }
 
-    expect(cpuCount).toBe(7);
+    expect(cpuCount).toBe(8);
     expect(ortCount).toBe(1);
     expect(wgslCount).toBe(30);
   });
 
-  it('provides model cards for all 31 ML adapters and none for the 7 pure CPU utilities', () => {
+  it('provides model cards for all 31 ML adapters and none for the 8 pure CPU utilities', () => {
     const mlAdapters = EXPECTED_ADAPTER_IDS.filter((id) => ADAPTER_REGISTRY[id].runtime !== 'cpu-ts');
     const cpuAdapters = EXPECTED_ADAPTER_IDS.filter((id) => ADAPTER_REGISTRY[id].runtime === 'cpu-ts');
 
     expect(mlAdapters).toHaveLength(31);
-    expect(cpuAdapters).toHaveLength(7);
+    expect(cpuAdapters).toHaveLength(8);
 
     for (const id of mlAdapters) {
       const card = getModelCardForAdapter(id, defaultParamsForAdapter(id));

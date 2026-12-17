@@ -38,6 +38,8 @@ import type {
   DockingScoreSummary,
   GninaPoseScoreRow,
   ResidueTrackArtifact,
+  SmallMoleculeArtifact,
+  SmallMoleculeItem,
   StructureArtifact,
 } from '$lib/engine/types';
 
@@ -226,16 +228,64 @@ function formatPerModel(
   return out;
 }
 
+function formatPoseAtomsToSdf(
+  atoms: ReadonlyArray<{ x: number; y: number; z: number; el?: string }>,
+  title: string,
+): string {
+  const n = atoms.length;
+  const lines = [title.slice(0, 60) || 'LIG', '  gnina-webgpu            3D', ''];
+  lines.push(`${String(n).padStart(3)}  0  0  0  0  0  0  0  0  0999 V2000`);
+  for (let i = 0; i < n; i++) {
+    const a = atoms[i];
+    const el = (a.el ?? 'C').trim().slice(0, 3).padEnd(3, ' ');
+    lines.push(
+      `${a.x.toFixed(4).padStart(10)}${a.y.toFixed(4).padStart(10)}${a.z.toFixed(4).padStart(10)} ${el} 0  0  0  0  0  0  0  0  0  0  0  0`,
+    );
+  }
+  lines.push('M  END', '$$$$');
+  return `${lines.join('\n')}\n`;
+}
+
 createWorkerHarness({
   async run(ctx) {
     const p = ctx.params ?? {};
     const precision = normalizePrecision(p.precision);
+    const upstreamLigands = ctx.inputs?.ligands as SmallMoleculeArtifact | undefined;
+    let effectiveLigandSdf = p.ligandSdf;
+    let effectiveDockCcd = p.dockLigandCcd;
+    let upstreamLigandMeta: { smiles?: string; ccdCode?: string; name?: string } | null = null;
+    if (upstreamLigands && upstreamLigands.kind === 'SmallMoleculeArtifact') {
+      const items = upstreamLigands.items ?? [];
+      if (items.length === 0) {
+        throw new Error('Upstream SmallMoleculeArtifact wired to GNINA 1.3 contains zero ligands.');
+      }
+      const sdfBlocks = items
+        .map((it) => it.sdfText?.trim() ?? '')
+        .filter((s) => s.length > 0);
+      const firstItem = items[0];
+      upstreamLigandMeta = {
+        ...(firstItem.smiles ? { smiles: firstItem.smiles } : {}),
+        ...(firstItem.ccdCode ? { ccdCode: firstItem.ccdCode } : {}),
+        ...(firstItem.name ? { name: firstItem.name } : {}),
+      };
+      if (sdfBlocks.length > 0) {
+        effectiveLigandSdf = sdfBlocks.join('\n');
+        effectiveDockCcd = '';
+      } else if (firstItem.ccdCode) {
+        effectiveLigandSdf = '';
+        effectiveDockCcd = firstItem.ccdCode;
+      } else {
+        throw new Error(
+          `GNINA 1.3 requires 3D ligand coordinates (SDF/MOL2 or RCSB CCD), but "${firstItem.name}" has only SMILES. Switch Molecule Input to RCSB CCD or 3D SDF/XYZ.`,
+        );
+      }
+    }
     const { taskMode, ligandCode, ligandSdf, dockLigandCcd, source: ligandSource } =
       resolveGninaLigandSource({
         taskMode: p.taskMode,
         ligandCode: p.ligandCode,
-        ligandSdf: p.ligandSdf,
-        dockLigandCcd: p.dockLigandCcd,
+        ligandSdf: effectiveLigandSdf,
+        dockLigandCcd: effectiveDockCcd,
       });
     const pocketResiduesSpec = String(p.pocketResidues ?? '').trim();
     const autoboxAdd = Math.max(2.0, Math.min(12.0, Number(p.autoboxAdd ?? 4.0)));
@@ -306,6 +356,7 @@ createWorkerHarness({
     const totalItems = preparedItems.length;
     const scoredItems: StructureArtifact[] = [];
     const perItemTracks: Array<ResidueTrackArtifact | undefined> = [];
+    const perItemLigands: Array<SmallMoleculeItem | undefined> = [];
     const transferViews: Array<ArrayBufferView | undefined> = [];
     const rootCtx = ctx;
 
@@ -832,6 +883,47 @@ createWorkerHarness({
 
     scoredItems.push(memberStructure);
     perItemTracks.push(trackArtifact);
+    // Emit SmallMoleculeItem from the top docked/minimized/scored ligand pose (preserving upstream SMILES/CCD)
+    const emittedCcd =
+      upstreamLigandMeta?.ccdCode ||
+      (useRcsbCcd ? dockLigandCcd : !useExternal && prep.selectedLigand ? prep.selectedLigand.compId : undefined);
+    const topPoseLines = outputPdbText
+      .split(/\r?\n/)
+      .filter((l) => l.startsWith('HETATM') && l.length >= 54);
+    const topLigAtoms: Array<{ x: number; y: number; z: number; el: string }> = [];
+    if (topPoseLines.length > 0) {
+      const targetCode = (emittedCcd || 'LIG').slice(0, 3).toUpperCase();
+      for (const l of topPoseLines) {
+        const rn = l.slice(17, 20).trim().toUpperCase();
+        if (rn !== targetCode && !(useExternal && rn === 'LIG')) continue;
+        const x = Number(l.slice(30, 38));
+        const y = Number(l.slice(38, 46));
+        const z = Number(l.slice(46, 54));
+        const el = l.slice(76, 78).trim() || l.slice(12, 16).replace(/[^A-Za-z]/g, '').slice(0, 1) || 'C';
+        if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
+          topLigAtoms.push({ x, y, z, el });
+        }
+      }
+    }
+    if (topLigAtoms.length > 0) {
+      const ligName = upstreamLigandMeta?.name || emittedCcd || selectedLigandName || 'LIG';
+      perItemLigands.push({
+        id: `gnina-lig-${itemIdx + 1}`,
+        name: `${ligName} (GNINA #1)`,
+        ...(upstreamLigandMeta?.smiles ? { smiles: upstreamLigandMeta.smiles } : {}),
+        ...(emittedCcd ? { ccdCode: emittedCcd } : {}),
+        sdfText: formatPoseAtomsToSdf(topLigAtoms, ligName),
+        hasExplicitH: false,
+        sourceRole: taskMode === 'dock' ? 'docked-pose' : 'extracted-hetatm',
+        affinityMeta: {
+          cnnScore: primaryRow.cnnScore,
+          cnnAffinity: primaryRow.cnnAffinity,
+          minimizedAffinity: primaryRow.vinaScore,
+        },
+      });
+    } else {
+      perItemLigands.push(undefined);
+    }
     transferViews.push(caCopy, bbCopy, obsCopy);
     }
 
@@ -846,6 +938,20 @@ createWorkerHarness({
     if (repTrack) {
       outputs.track = repTrack;
       transferViews.push(repTrack.values);
+    }
+    const emittedLigItems = perItemLigands.filter((x): x is SmallMoleculeItem => Boolean(x));
+    if (emittedLigItems.length > 0) {
+      const repLig = perItemLigands[representativeIndex] ?? emittedLigItems[0];
+      const ligArt: SmallMoleculeArtifact = {
+        kind: 'SmallMoleculeArtifact',
+        id: `gnina-ligands-${outStructure.id}`,
+        label: `GNINA ${repLig.name}`,
+        sourceModelId: 'gnina',
+        sourceFormat: 'sdf',
+        items: emittedLigItems,
+        provenance: outStructure.provenance,
+      };
+      outputs.ligands = ligArt;
     }
 
     return {

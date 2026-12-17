@@ -402,7 +402,7 @@ describe('Cloudflare Worker stateless /api/link endpoint', () => {
 
   it('round-trips all 8 WORKFLOW_PRESETS via /api/link shortUrl, rejects oversized inline pdbText, handles text/plain hybrid queries, and enforces GET flow MAX_HASH_CHARS', async () => {
     // 1. All 8 WORKFLOW_PRESETS round-trip identically from /api/link?p=<id> shortUrl through share.ts & og-graph.ts
-    expect(WORKFLOW_PRESETS).toHaveLength(8);
+    expect(WORKFLOW_PRESETS).toHaveLength(9);
     for (const preset of WORKFLOW_PRESETS) {
       const { res, body } = await invokeLink(`https://denovo.run/api/link?p=${preset.id}`);
       expect(res.status, preset.id).toBe(200);

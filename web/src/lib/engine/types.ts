@@ -15,7 +15,8 @@ export type PortType =
   | 'ResidueTrack'
   | 'SequenceEmbedding'
   | 'ConditionSpec'
-  | 'PropertyTable';
+  | 'PropertyTable'
+  | 'SmallMoleculeArtifact';
 
 export type BioEntityKind = 'protein' | 'dna' | 'rna' | 'ligand';
 
@@ -788,6 +789,35 @@ export interface PropertyTableArtifact {
   provenance?: ArtifactProvenance;
 }
 
+export interface SmallMoleculeItem {
+  id: string;
+  name: string;
+  smiles?: string;
+  sdfText?: string;
+  xyzText?: string;
+  ccdCode?: string;
+  netCharge?: number;
+  hasExplicitH?: boolean;
+  sourceRole?: 'input' | 'docked-pose' | 'relaxed-pose' | 'extracted-hetatm';
+  affinityMeta?: {
+    cnnScore?: number;
+    cnnAffinity?: number;
+    minimizedAffinity?: number;
+    energyEv?: number;
+    strainKcalMol?: number;
+  };
+}
+
+export interface SmallMoleculeArtifact {
+  kind: 'SmallMoleculeArtifact';
+  id: string;
+  label?: string;
+  sourceModelId: string;
+  items: SmallMoleculeItem[];
+  sourceFormat: 'smiles' | 'sdf' | 'mol2' | 'xyz' | 'ccd' | 'pdb-hetatm' | 'mixed';
+  provenance?: ArtifactProvenance;
+}
+
 export type CanonicalArtifact =
   | StructureArtifact
   | TrajectoryFramesArtifact
@@ -798,7 +828,8 @@ export type CanonicalArtifact =
   | ResidueTrackArtifact
   | SequenceEmbeddingArtifact
   | ConditionSpecArtifact
-  | PropertyTableArtifact;
+  | PropertyTableArtifact
+  | SmallMoleculeArtifact;
 
 /** Content-addressed lightweight handle suitable for Agents / WebMCP / Campaign logs. */
 export interface ArtifactRef {

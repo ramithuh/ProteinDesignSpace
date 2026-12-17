@@ -12,6 +12,7 @@ import type { WorkflowGraph } from '$lib/engine/types';
 const IMMUTABLE_SHORT_CODES: Record<string, string> = {
   'pdb-input': 'p',
   'sequence-input': 'q',
+  'molecule-input': 'mi',
   'rfd4-proteina': 'r',
   genie3: 'g',
   protpardelle: 'pp',

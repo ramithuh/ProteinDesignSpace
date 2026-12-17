@@ -4,9 +4,10 @@
 import { PluginRegistry, setActivePluginRegistry, type DomainPack, type ModelPlugin } from '$lib/kernel';
 import { proteinBiopolymerDomainPack } from '$lib/domains/protein-biopolymer';
 
-// Batch 3A: cpu-ts utilities (7)
+// Batch 3A: cpu-ts utilities (8)
 import { pdbInputPlugin } from './pdb-input';
 import { sequenceInputPlugin } from './sequence-input';
+import { moleculeInputPlugin } from './molecule-input';
 import { topKFilterPlugin } from './top-k-filter';
 import { codeTransformPlugin } from './code-transform';
 import { structureComparePlugin } from './structure-compare';
@@ -60,9 +61,10 @@ import { localfoldAf2Plugin } from './localfold-af2';
  * All 38 native Layer 3 ModelPlugins (zero legacy-bridged adapters remain!).
  */
 export const NATIVE_PLUGINS: readonly ModelPlugin[] = [
-  // 7 cpu-ts utilities
+  // 8 cpu-ts utilities
   pdbInputPlugin,
   sequenceInputPlugin,
+  moleculeInputPlugin,
   topKFilterPlugin,
   codeTransformPlugin,
   structureComparePlugin,

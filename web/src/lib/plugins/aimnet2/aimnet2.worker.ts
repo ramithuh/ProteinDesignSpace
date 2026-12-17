@@ -8,6 +8,7 @@ import type {
   PropertyTableArtifact,
   PropertyTableColumn,
   PropertyTableRow,
+  SmallMoleculeArtifact,
   StructureArtifact,
 } from '$lib/engine/types';
 import {
@@ -275,11 +276,53 @@ async function parseInputMolecules(
   chargeOverride: number | null,
   addHydrogens: 'auto' | 'never',
 ): Promise<any[]> {
+  const upstreamLigands = inputs.ligands as SmallMoleculeArtifact | undefined;
   const upstreamStruct = inputs.structure as StructureArtifact | undefined;
   const ligandResName = String(params.ligandResName ?? '').trim().toUpperCase() || undefined;
   const mols: any[] = [];
 
-  if (upstreamStruct && upstreamStruct.kind === 'StructureArtifact') {
+  if (upstreamLigands && upstreamLigands.kind === 'SmallMoleculeArtifact') {
+    if (!upstreamLigands.items || upstreamLigands.items.length === 0) {
+      throw new Error('Upstream SmallMoleculeArtifact contains zero molecules.');
+    }
+    for (let idx = 0; idx < upstreamLigands.items.length; idx++) {
+      const item = upstreamLigands.items[idx];
+      let parsedList: any[] = [];
+      if (item.sdfText && item.sdfText.trim()) {
+        parsedList = mod.parseSDFAll(item.sdfText);
+      } else if (item.xyzText && item.xyzText.trim()) {
+        parsedList = splitXyzFrames(item.xyzText).map((f) => mod.parseXYZ(f));
+      } else {
+        throw new Error(
+          `AIMNet2 requires 3D coordinates (SDF/XYZ or RCSB CCD), but "${item.name}" has only SMILES without 3D coordinates. Switch Molecule Input to RCSB CCD or 3D SDF/XYZ.`,
+        );
+      }
+      for (let m of parsedList) {
+        if (!m.title || m.title.startsWith('mol_')) {
+          m.title = item.name || item.ccdCode || `mol_${idx + 1}`;
+        }
+        if (item.ccdCode) m.resName = item.ccdCode.slice(0, 3).toUpperCase();
+        if (typeof item.netCharge === 'number' && Number.isFinite(item.netCharge) && m.charge === 0) {
+          m.charge = item.netCharge;
+        }
+        const preCheck = mod.validateExplicitHydrogens(m);
+        if (!preCheck.ok && addHydrogens === 'auto') {
+          const ccdTpl = item.ccdCode
+            ? await fetchRcsbCcdTemplate(mod, item.ccdCode, ctx.signal)
+            : null;
+          const prot = protonateHeavyLigand(m, ccdTpl, mod.zToSymbol);
+          m = prot.mol;
+          m._needsHydrogenPreRelax = prot.addedHydrogens > 0;
+          m._protonationMethod = prot.method;
+          m.title = `${item.name || item.ccdCode || 'Ligand'} (${prot.method === 'rcsb-ccd' ? 'CCD+H' : '+H'})`;
+        }
+        if (item.smiles) m._sourceSmiles = item.smiles;
+        if (item.ccdCode) m._sourceCcdCode = item.ccdCode;
+        if (chargeOverride !== null) m.charge = chargeOverride;
+        mols.push(m);
+      }
+    }
+  } else if (upstreamStruct && upstreamStruct.kind === 'StructureArtifact') {
     const pdbText = upstreamStruct.pdbText ?? '';
     if (!pdbText.trim()) {
       throw new Error('Upstream StructureArtifact has no PDB coordinate text for AIMNet2.');
@@ -781,13 +824,45 @@ createWorkerHarness({
         provenance,
       };
 
+      const ligands: SmallMoleculeArtifact = {
+        kind: 'SmallMoleculeArtifact',
+        id: `aimnet2-ligands-${runHash}`,
+        label: `AIMNet2 ${taskMode === 'relax' ? 'relaxed' : 'scored'} (${evaluated.length} mol)`,
+        sourceModelId: 'aimnet2',
+        sourceFormat: 'sdf',
+        items: evaluated.map((ev) => ({
+          id: ev.id,
+          name: ev.label,
+          ...(ev.mol._sourceSmiles ? { smiles: String(ev.mol._sourceSmiles) } : {}),
+          ...(ev.mol._sourceCcdCode ? { ccdCode: String(ev.mol._sourceCcdCode) } : {}),
+          sdfText: aimnetMod.writeSDF(
+            { ...ev.mol, coords: ev.finalCoords },
+            {
+              title: ev.label,
+              properties: {
+                AIMNET2_ENERGY_EV: ev.energyEv.toFixed(6),
+                ...(ev.strainKcal !== null ? { AIMNET2_STRAIN_KCAL: ev.strainKcal.toFixed(4) } : {}),
+              },
+            },
+          ),
+          netCharge: ev.charge,
+          hasExplicitH: true,
+          sourceRole: taskMode === 'relax' ? 'relaxed-pose' : 'input',
+          affinityMeta: {
+            energyEv: ev.energyEv,
+            ...(ev.strainKcal !== null ? { strainKcalMol: ev.strainKcal } : {}),
+          },
+        })),
+        provenance,
+      };
+
       ctx.progress(
         'done',
         1,
         `AIMNet2 complete (${rows.length} mol · ${activeBackend.toUpperCase()}).`,
       );
       return {
-        outputs: { table, structure },
+        outputs: { table, structure, ligands },
         transferables: [],
       };
     } finally {

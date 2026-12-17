@@ -238,7 +238,7 @@ describe('aimnet2 Layer 3 plugin wiring, helpers & vendored runtime', () => {
     const am2Mol = AIMNET2_MANIFEST.paramSchema!.find((f) => f.key === 'molText');
     expect(am2Mol?.defaultValue).toBe('');
     expect(am2Mol?.role).toBe('inputFallback');
-    expect(am2Mol?.boundByPort).toBe('structure');
+    expect(am2Mol?.boundByPort).toEqual(['ligands', 'structure']);
     expect(am2Mol?.samplePreset?.value).toBe(AIMNET2_DEFAULT_SDF);
 
     const am2Res = AIMNET2_MANIFEST.paramSchema!.find((f) => f.key === 'ligandResName');
@@ -246,11 +246,12 @@ describe('aimnet2 Layer 3 plugin wiring, helpers & vendored runtime', () => {
     expect(am2Res?.role).toBe('portExtractor');
     expect(am2Res?.boundByPort).toBe('structure');
     expect(am2AddH?.role).toBe('portExtractor');
-    expect(am2AddH?.boundByPort).toBe('structure');
+    expect(am2AddH?.boundByPort).toEqual(['structure', 'ligands']);
 
     const adSmiles = ADMET_AI_MANIFEST.paramSchema!.find((f) => f.key === 'smiles');
     expect(adSmiles?.defaultValue).toBe('');
     expect(adSmiles?.role).toBe('inputFallback');
+    expect(adSmiles?.boundByPort).toBe('ligands');
     expect(adSmiles?.samplePreset?.value).toBe(ADMET_AI_DEFAULT_SMILES);
 
     // Universal Port > Inline schema tagging on foldflow2, evodiff, stab-ddg
@@ -326,5 +327,42 @@ describe('aimnet2 Layer 3 plugin wiring, helpers & vendored runtime', () => {
       edges: [{ fromNode: 'p', fromPort: 'structure', toNode: 'am', toPort: 'structure' }],
     });
     expect(holoIssues.some((i) => i.code === 'aimnet2-apo-structure')).toBe(false);
+
+    // Phase 2: Molecule Input -> AIMNet2 -> ADMET-AI Flow DSL & format-gate checks
+    const molFlow = parseFlowDsl('mi:mode=ccd,ccdCode=STI~am2:taskMode=relax~ad:precision=fp16');
+    expect(molFlow.ok).toBe(true);
+    expect(molFlow.graph!.nodes.map((n) => n.adapterId)).toEqual([
+      'molecule-input',
+      'aimnet2',
+      'admet-ai',
+    ]);
+    expect(molFlow.graph!.edges.map((e) => `${e.fromPort}->${e.toPort}`)).toEqual([
+      'ligands->ligands',
+      'ligands->ligands',
+    ]);
+
+    // Format gate: SMILES-only molecule-input -> AIMNet2 blocked cleanly
+    const smilesToAm2 = validateBioCapabilities({
+      id: 't-smi-am2',
+      name: 'smi-am2',
+      nodes: [
+        { id: 'mi', adapterId: 'molecule-input', params: { mode: 'smiles', smiles: 'CCO' } },
+        { id: 'am', adapterId: 'aimnet2', params: {} },
+      ],
+      edges: [{ fromNode: 'mi', fromPort: 'ligands', toNode: 'am', toPort: 'ligands' }],
+    });
+    expect(smilesToAm2.some((i) => i.code === 'aimnet2-smiles-only-ligands' && i.severity === 'error')).toBe(true);
+
+    // Format gate: 3D-only SDF molecule-input -> ADMET-AI blocked cleanly
+    const sdfToAdmet = validateBioCapabilities({
+      id: 't-sdf-ad',
+      name: 'sdf-ad',
+      nodes: [
+        { id: 'mi', adapterId: 'molecule-input', params: { mode: 'sdf-xyz', molText: AIMNET2_DEFAULT_SDF } },
+        { id: 'ad', adapterId: 'admet-ai', params: {} },
+      ],
+      edges: [{ fromNode: 'mi', fromPort: 'ligands', toNode: 'ad', toPort: 'ligands' }],
+    });
+    expect(sdfToAdmet.some((i) => i.code === 'admet-missing-smiles' && i.severity === 'error')).toBe(true);
   });
 });

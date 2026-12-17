@@ -38,6 +38,7 @@ const PORT_TYPES: readonly PortType[] = [
   'SequenceEmbedding',
   'ConditionSpec',
   'PropertyTable',
+  'SmallMoleculeArtifact',
 ];
 
 const HOST_GPU_ALLOWED_ADAPTERS: readonly string[] = [

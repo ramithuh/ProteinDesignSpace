@@ -29,6 +29,7 @@ import { ARTIOS_POTTS_MANIFEST } from '../plugins/artios-potts/manifest';
 import { PROTON_POTTSMPNN_MANIFEST } from '../plugins/proton-pottsmpnn/manifest';
 import { ADMET_AI_MANIFEST } from '../plugins/admet-ai/manifest';
 import { AIMNET2_MANIFEST } from '../plugins/aimnet2/manifest';
+import { MOLECULE_INPUT_MANIFEST } from '../plugins/molecule-input/manifest';
 import { STAB_DDG_MANIFEST } from '../plugins/stab-ddg/manifest';
 import { PALM_MANIFEST } from '../plugins/palm/manifest';
 import { ABLANG2_MANIFEST } from '../plugins/ablang2/manifest';
@@ -313,6 +314,7 @@ export const ADAPTER_REGISTRY: Record<string, AdapterManifest> = {
       },
     ],
   },
+  'molecule-input': MOLECULE_INPUT_MANIFEST,
   'sequence-input': {
     id: 'sequence-input',
     displayName: 'Sequence Input (FASTA)',
@@ -3752,9 +3754,11 @@ export const ADAPTER_REGISTRY: Record<string, AdapterManifest> = {
       'Pure-WebGPU 3D CNN protein–ligand docking engine & scorer (full 3-model default GNINA 1.3 ensemble: dense_1.3, dense_1.3_PT_KD_3, crossdock_default2018_KD_4 + Vina affinity grids). Supports flexible-ligand Monte Carlo + BFGS docking search with CNN rescoring, fast pose scoring, binding-pocket residue ablation (ΔCNN_VS), and rigid-body pose minimization.',
     inputs: {
       structure: { type: 'StructureArtifact' },
+      ligands: { type: 'SmallMoleculeArtifact', required: false },
     },
     outputs: {
       structure: { type: 'StructureArtifact' },
+      ligands: { type: 'SmallMoleculeArtifact', required: false },
       track: { type: 'ResidueTrack', required: false },
     },
     modeParamKey: 'taskMode',
@@ -3823,6 +3827,8 @@ export const ADAPTER_REGISTRY: Record<string, AdapterManifest> = {
         kind: 'text',
         tier: 'primary',
         modes: ['dock'],
+        role: 'inputFallback',
+        boundByPort: 'ligands',
         defaultValue: '',
         placeholder: 'Auto (redock holo) or e.g. BTN, ATP, I4B, MK1',
         description:
@@ -3905,6 +3911,8 @@ export const ADAPTER_REGISTRY: Record<string, AdapterManifest> = {
         label: 'External Ligand (SDF / MOL2)',
         kind: 'textarea',
         tier: 'advanced',
+        role: 'inputFallback',
+        boundByPort: 'ligands',
         defaultValue: '',
         placeholder: 'Optional V2000/V3000 SDF (single or multi-pose) or MOL2 text to dock or score against the receptor',
         description:
@@ -5009,6 +5017,60 @@ export const WORKFLOW_PRESETS: PresetDefinition[] = [
       ],
       edges: [
         { fromNode: 'src', fromPort: 'structure', toNode: 'thermo', toPort: 'structure' },
+      ],
+    },
+  },
+  {
+    id: 'molecule-dock-qm-admet',
+    name: 'Small-Molecule Dock → QM Strain → ADMET (1IEP + STI)',
+    summary:
+      'Fetch Abl kinase (1IEP) and imatinib (CCD STI with canonical SMILES + 3D coords), dock with GNINA 1.3, relax & score conformational strain with AIMNet2 (ωB97M-D3), and profile 41 ADMET endpoints with ADMET-AI.',
+    badge: 'Small Molecule · ~46 MB',
+    graph: {
+      id: 'preset-molecule-dock-qm-admet',
+      name: 'Small-Molecule Dock → QM Strain → ADMET (1IEP + STI)',
+      nodes: [
+        {
+          id: 'rec',
+          adapterId: 'pdb-input',
+          label: 'Abl Kinase (1IEP)',
+          position: { x: 40, y: 80 },
+          params: { mode: 'pdb-id', pdbId: '1IEP' },
+        },
+        {
+          id: 'mol',
+          adapterId: 'molecule-input',
+          label: 'Imatinib (STI)',
+          position: { x: 40, y: 310 },
+          params: { mode: 'ccd', ccdCode: 'STI' },
+        },
+        {
+          id: 'dock',
+          adapterId: 'gnina',
+          label: 'GNINA 1.3 Dock',
+          position: { x: 360, y: 180 },
+          params: { taskMode: 'dock', exhaustiveness: 4, numModes: 3 },
+        },
+        {
+          id: 'qm',
+          adapterId: 'aimnet2',
+          label: 'AIMNet2 Relax',
+          position: { x: 690, y: 180 },
+          params: { taskMode: 'relax', ensembleMode: 'ensemble', maxForceTol: 0.01, maxSteps: 200 },
+        },
+        {
+          id: 'admet',
+          adapterId: 'admet-ai',
+          label: 'ADMET-AI',
+          position: { x: 1020, y: 180 },
+          params: { precision: 'fp16', categoryFilter: 'all' },
+        },
+      ],
+      edges: [
+        { fromNode: 'rec', fromPort: 'structure', toNode: 'dock', toPort: 'structure' },
+        { fromNode: 'mol', fromPort: 'ligands', toNode: 'dock', toPort: 'ligands' },
+        { fromNode: 'dock', fromPort: 'ligands', toNode: 'qm', toPort: 'ligands' },
+        { fromNode: 'qm', fromPort: 'ligands', toNode: 'admet', toPort: 'ligands' },
       ],
     },
   },

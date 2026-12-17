@@ -20,6 +20,7 @@ import type {
   MutationMatrixArtifact,
   NodeProgressEvent,
   PropertyTableArtifact,
+  SmallMoleculeArtifact,
   ResidueTrackArtifact,
   SequenceEmbeddingArtifact,
   SequenceSet,
@@ -1118,6 +1119,25 @@ export function summarizeArtifactForMcp(artifact: CanonicalArtifact): Record<str
     };
   }
 
+  if (artifact.kind === 'SmallMoleculeArtifact') {
+    const sm = artifact as SmallMoleculeArtifact;
+    return {
+      kind: sm.kind,
+      id: sm.id,
+      label: sm.label,
+      sourceFormat: sm.sourceFormat,
+      itemCount: sm.items.length,
+      items: sm.items.slice(0, 8).map((it) => ({
+        id: it.id,
+        name: it.name,
+        ...(it.ccdCode ? { ccdCode: it.ccdCode } : {}),
+        ...(it.smiles ? { smiles: it.smiles } : {}),
+        has3d: Boolean(it.sdfText || it.xyzText),
+        ...(it.affinityMeta ? { affinityMeta: it.affinityMeta } : {}),
+      })),
+    };
+  }
+
   if (artifact.kind === 'PropertyTable') {
     const pt = artifact as PropertyTableArtifact;
     const categories = [
@@ -1339,6 +1359,25 @@ export function inspectArtifactForMcp(
       res.residueSlice = { start, end, items: sliceItems };
     }
     return enforceMcpByteBudget(res, maxBytes, 'residueSlice.items');
+  }
+
+  if (artifact.kind === 'SmallMoleculeArtifact') {
+    const sm = artifact as SmallMoleculeArtifact;
+    return {
+      kind: sm.kind,
+      id: sm.id,
+      label: sm.label,
+      sourceFormat: sm.sourceFormat,
+      itemCount: sm.items.length,
+      items: sm.items.slice(0, 8).map((it) => ({
+        id: it.id,
+        name: it.name,
+        ...(it.ccdCode ? { ccdCode: it.ccdCode } : {}),
+        ...(it.smiles ? { smiles: it.smiles } : {}),
+        has3d: Boolean(it.sdfText || it.xyzText),
+        ...(it.affinityMeta ? { affinityMeta: it.affinityMeta } : {}),
+      })),
+    };
   }
 
   if (artifact.kind === 'PropertyTable') {

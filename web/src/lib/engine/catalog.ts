@@ -72,7 +72,7 @@ export interface FilteredCatalogEntry {
 }
 
 export const CATALOG_STAGE_GROUPS: { title: string; ids: string[] }[] = [
-  { title: 'Inputs', ids: ['pdb-input', 'sequence-input'] },
+  { title: 'Inputs', ids: ['pdb-input', 'sequence-input', 'molecule-input'] },
   {
     title: 'Structure Generation',
     ids: [
@@ -104,6 +104,7 @@ export const CATALOG_STAGE_GROUPS: { title: string; ids: string[] }[] = [
 export const CONCISE_BLOCK_ROLES: Record<string, string> = {
   'pdb-input': 'Fetch by PDB ID or AlphaFold DB (UniProt), upload/paste PDB & mmCIF, or 3-helix demo',
   'sequence-input': 'Paste amino acid sequences (plain text or FASTA)',
+  'molecule-input': 'Supply small molecules from RCSB CCD (SMILES + 3D), SMILES list, or 3D SDF/XYZ',
   'rfd4-proteina': 'All-atom backbone and sequence co-design',
   rfd3: 'All-atom biomolecular diffusion (168M) for monomers, atomic/tip-atom motifs, binders, ligands, cyclic peptides & Cn symmetry',
   'la-proteina': 'All-atom latent diffusion (LD1–LD7 + AE1/AE3) for de novo co-design & motif scaffolding',
@@ -822,6 +823,7 @@ export const CATALOG_CATEGORIES: CatalogCategory[] = [
   (() => {
     const pdb = ADAPTER_REGISTRY['pdb-input'];
     const seq = ADAPTER_REGISTRY['sequence-input'];
+    const mol = ADAPTER_REGISTRY['molecule-input'];
     const items: CatalogSubItem[] = [
       {
         key: 'pdb-input',
@@ -855,6 +857,13 @@ export const CATALOG_CATEGORIES: CatalogCategory[] = [
         subtitle: CONCISE_BLOCK_ROLES['sequence-input'],
         insert: { adapterId: 'sequence-input' },
         searchBlob: `${seq.id} ${seq.shortName} ${seq.displayName} ${CONCISE_BLOCK_ROLES['sequence-input']} fasta amino acid sequence input`.toLowerCase(),
+      },
+      {
+        key: 'molecule-input',
+        label: mol.shortName,
+        subtitle: CONCISE_BLOCK_ROLES['molecule-input'],
+        insert: { adapterId: 'molecule-input' },
+        searchBlob: `${mol.id} ${mol.shortName} ${mol.displayName} ${CONCISE_BLOCK_ROLES['molecule-input']} smiles sdf xyz ccd ligand drug compound small molecule input`.toLowerCase(),
       },
     ];
     const makeBenchmarkItem = (b: (typeof BENCHMARK_TARGETS)[number], extraTokens: string): CatalogSubItem => ({

@@ -25,11 +25,13 @@ export const AIMNET2_MANIFEST: AdapterManifest = {
   description:
     'DFT-accurate (ωB97M-D3) neural network potential for neutral & charged organic and elemental-organic molecules (14 elements: H, B, C, N, O, F, Si, P, S, Cl, As, Se, Br, I). Computes WebGPU energies, analytic forces, partial charges, 4-member ensemble uncertainty (σ_E), ligand strain, and L-BFGS/FIRE geometry optimization.',
   inputs: {
+    ligands: { type: 'SmallMoleculeArtifact', required: false },
     structure: { type: 'StructureArtifact', required: false },
   },
   outputs: {
     table: { type: 'PropertyTable' },
     structure: { type: 'StructureArtifact' },
+    ligands: { type: 'SmallMoleculeArtifact' },
   },
   paramSchema: [
     {
@@ -64,7 +66,7 @@ export const AIMNET2_MANIFEST: AdapterManifest = {
       kind: 'textarea',
       tier: 'primary',
       role: 'inputFallback',
-      boundByPort: 'structure',
+      boundByPort: ['ligands', 'structure'],
       defaultValue: '',
       samplePreset: {
         label: 'Load 3-mol sample (Aspirin, Acetate⁻, Pyridinium⁺)',
@@ -134,11 +136,11 @@ export const AIMNET2_MANIFEST: AdapterManifest = {
     },
     {
       key: 'addHydrogens',
-      label: 'Add Hydrogens (Upstream PDB/GNINA)',
+      label: 'Add Hydrogens (Upstream PDB/GNINA/Ligands)',
       kind: 'select',
       tier: 'advanced',
       role: 'portExtractor',
-      boundByPort: 'structure',
+      boundByPort: ['structure', 'ligands'],
       defaultValue: 'auto',
       options: [
         { value: 'auto', label: 'Auto (RCSB CCD + frozen-heavy H-relax · default)' },

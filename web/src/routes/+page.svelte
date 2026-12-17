@@ -4304,6 +4304,16 @@
           summary = `${art.candidates.length} sequence${art.candidates.length === 1 ? '' : 's'}`;
         } else if (art?.kind === 'FoldedStructure') {
           summary = `${art.folds.length} folded structure${art.folds.length === 1 ? '' : 's'}`;
+        } else if (art?.kind === 'SmallMoleculeArtifact') {
+          const first = art.items[0];
+          const fmts: string[] = [];
+          if (art.items.some((it) => Boolean(it.smiles))) fmts.push('SMILES');
+          if (art.items.some((it) => Boolean(it.sdfText || it.xyzText))) fmts.push('3D');
+          const fmtTag = fmts.length > 0 ? ` (${fmts.join('+')})` : '';
+          summary =
+            art.items.length === 1 && first
+              ? `${first.name}${fmtTag}`
+              : `${art.items.length} molecules${fmtTag}`;
         }
         out[edge.toPort] = {
           portName: edge.toPort,

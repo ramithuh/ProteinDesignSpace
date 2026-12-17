@@ -630,6 +630,21 @@ export function formatNodeParamSummary(
       if (p.preserveLigands === false) parts.push('no ligands');
       return parts.join(' · ');
     }
+    case 'molecule-input': {
+      const mode = String(p.mode ?? 'ccd').trim().toLowerCase();
+      if (mode === 'ccd') {
+        const ccd = String(p.ccdCode ?? 'STI').trim().toUpperCase();
+        return ccd ? `CCD ${ccd} (SMILES + 3D)` : 'RCSB CCD';
+      }
+      if (mode === 'smiles') {
+        const lines = String(p.smiles ?? '')
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter((l) => l.length > 0 && !l.startsWith('#'));
+        return lines.length > 0 ? `${lines.length} SMILES` : 'SMILES Input';
+      }
+      return '3D SDF / XYZ';
+    }
     case 'admet-ai':
       return formatAdmetAiSummary(p);
     case 'aimnet2':

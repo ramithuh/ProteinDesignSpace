@@ -4,7 +4,12 @@
 
 import { evictCachedUrls, fetchCachedBytes } from '$lib/engine/opfs-cache';
 import { createWorkerHarness, fnv1a, type WorkerRunContext } from '$lib/kernel';
-import type { PropertyTableArtifact, PropertyTableColumn, PropertyTableRow } from '$lib/engine/types';
+import type {
+  PropertyTableArtifact,
+  PropertyTableColumn,
+  PropertyTableRow,
+  SmallMoleculeArtifact,
+} from '$lib/engine/types';
 import { parseSmilesInput } from './helpers';
 import { ADMET_AI_WEIGHTS_BASE_URL } from './manifest';
 
@@ -201,7 +206,26 @@ createWorkerHarness({
   async run(ctx) {
     const precision = normalizePrecision(ctx.params.precision);
     const categoryFilter = String(ctx.params.categoryFilter ?? 'all').trim();
-    const entries = parseSmilesInput(String(ctx.params.smiles ?? ''));
+    const upstreamLigands = ctx.inputs?.ligands as SmallMoleculeArtifact | undefined;
+    let entries: Array<{ id: string; label: string; smiles: string }>;
+    if (upstreamLigands && upstreamLigands.kind === 'SmallMoleculeArtifact') {
+      const missingSmiles = upstreamLigands.items.filter((it) => !it.smiles || !it.smiles.trim());
+      if (missingSmiles.length > 0) {
+        throw new Error(
+          `ADMET-AI requires SMILES strings, but "${missingSmiles[0].name}" from upstream ligands has only 3D coordinates without SMILES metadata. Switch Molecule Input to RCSB CCD or SMILES mode.`,
+        );
+      }
+      entries = upstreamLigands.items.map((it, idx) => ({
+        id: it.id || `mol-${idx + 1}`,
+        label: it.name?.trim() || `mol_${idx + 1}`,
+        smiles: it.smiles!.trim(),
+      }));
+      if (entries.length === 0) {
+        throw new Error('Upstream SmallMoleculeArtifact contains zero molecules.');
+      }
+    } else {
+      entries = parseSmilesInput(String(ctx.params.smiles ?? ''));
+    }
     const baseUrl = resolveBaseUrl(ctx.params);
 
     const backend: Backend = webGpuAvailable() ? 'webgpu' : 'cpu';

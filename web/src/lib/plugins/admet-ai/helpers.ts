@@ -74,6 +74,8 @@ export function formatAdmetAiSummary(params: Record<string, unknown>): string {
   }
   const prec = String(params.precision ?? 'fp16').toUpperCase();
   const cat = String(params.categoryFilter ?? 'all');
-  const catSuffix = cat && cat !== 'all' ? ` · ${cat}` : ' · 41 endpoints';
-  return `${count} mol${count === 1 ? '' : 's'}${catSuffix} · ${prec}`;
+  const catLabel = cat && cat !== 'all' ? cat : '41 endpoints';
+  return count > 0
+    ? `${count} mol${count === 1 ? '' : 's'} · ${catLabel} · ${prec}`
+    : `${catLabel} · ${prec}`;
 }

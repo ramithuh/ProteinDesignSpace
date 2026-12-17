@@ -5,6 +5,7 @@
   import DockingScoreCard from './DockingScoreCard.svelte';
   import EmbeddingPeekView from './peek/EmbeddingPeekView.svelte';
   import PropertyTablePeekView from './peek/PropertyTablePeekView.svelte';
+  import SmallMoleculePeekView from './peek/SmallMoleculePeekView.svelte';
   import TrajectoryPeekView from './peek/TrajectoryPeekView.svelte';
   import { mmcifToPdb } from '$lib/protein-ops/pdb';
   import {
@@ -43,6 +44,7 @@
     MsaMode,
     MutationMatrixArtifact,
     PropertyTableArtifact,
+    SmallMoleculeArtifact,
     ReferenceRelation,
     ResidueTrackArtifact,
     SequenceCandidate,
@@ -281,6 +283,9 @@
   let embArt = $derived(artifact?.kind === 'SequenceEmbedding' ? (artifact as SequenceEmbeddingArtifact) : null);
   let trajArt = $derived(artifact?.kind === 'TrajectoryFrames' ? (artifact as TrajectoryFramesArtifact) : null);
   let tableArt = $derived(artifact?.kind === 'PropertyTable' ? (artifact as PropertyTableArtifact) : null);
+  let molArt = $derived(
+    artifact?.kind === 'SmallMoleculeArtifact' ? (artifact as SmallMoleculeArtifact) : null,
+  );
 
   $effect(() => {
     void artifact?.id;
@@ -2039,6 +2044,13 @@
   {:else if tableArt}
     <PropertyTablePeekView
       artifact={tableArt}
+      {formatAdapterName}
+      {safeFilename}
+      {onDownloadText}
+    />
+  {:else if molArt}
+    <SmallMoleculePeekView
+      artifact={molArt}
       {formatAdapterName}
       {safeFilename}
       {onDownloadText}

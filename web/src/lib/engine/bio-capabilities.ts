@@ -4060,10 +4060,22 @@ function validateBioCapabilitiesCore(
       }
     }
 
-    // AIMNet2: when wired to a StructureArtifact (without a ligands port), verify it carries an organic HETATM ligand
+    // AIMNet2: format-gate for ligands port (requires 3D coords) and apo-structure check for structure port
     if (node.adapterId === 'aimnet2') {
       const ligEdge = graph.edges.find((e) => e.toNode === node.id && e.toPort === 'ligands');
       const structEdge = graph.edges.find((e) => e.toNode === node.id && e.toPort === 'structure');
+      if (ligEdge) {
+        const src = graph.nodes.find((n) => n.id === ligEdge.fromNode);
+        if (src?.adapterId === 'molecule-input' && String(src.params.mode ?? 'ccd').trim().toLowerCase() === 'smiles') {
+          issues.push({
+            severity: 'error',
+            code: 'aimnet2-smiles-only-ligands',
+            nodeId: node.id,
+            affectedPorts: ['ligands'],
+            message: `${node.label ?? 'AIMNet2'} requires 3D atomic coordinates (SDF/XYZ or RCSB CCD), but "${src.label ?? src.id}" is in SMILES-only mode. Switch Molecule Input to RCSB CCD or 3D SDF/XYZ.`,
+          });
+        }
+      }
       if (structEdge && !ligEdge) {
         const src = graph.nodes.find((n) => n.id === structEdge.fromNode);
         if (src) {
@@ -4100,6 +4112,26 @@ function validateBioCapabilitiesCore(
                 message: `${node.label ?? 'AIMNet2'} extracts a small-molecule HETATM ligand from the wired structure, but "${src.label ?? src.id}" has no organic ligand (apo protein). Wire a holo PDB/GNINA complex (e.g. 1IEP), or disconnect the edge and paste SDF/XYZ.`,
               });
             }
+          }
+        }
+      }
+    }
+
+    // ADMET-AI: format-gate when wired to SmallMoleculeArtifact without SMILES metadata
+    if (node.adapterId === 'admet-ai') {
+      const ligEdge = graph.edges.find((e) => e.toNode === node.id && e.toPort === 'ligands');
+      if (ligEdge) {
+        const src = graph.nodes.find((n) => n.id === ligEdge.fromNode);
+        if (src?.adapterId === 'molecule-input' && String(src.params.mode ?? 'ccd').trim().toLowerCase() === 'sdf-xyz') {
+          const rawMol = String(src.params.molText ?? '');
+          if (!/^>\s*<(?:SMILES|CANONICAL_SMILES|ISOMERIC_SMILES)>/im.test(rawMol)) {
+            issues.push({
+              severity: 'error',
+              code: 'admet-missing-smiles',
+              nodeId: node.id,
+              affectedPorts: ['ligands'],
+              message: `${node.label ?? 'ADMET-AI'} requires SMILES strings, but "${src.label ?? src.id}" is in 3D SDF/XYZ mode without <SMILES> metadata. Switch Molecule Input to RCSB CCD or SMILES.`,
+            });
           }
         }
       }

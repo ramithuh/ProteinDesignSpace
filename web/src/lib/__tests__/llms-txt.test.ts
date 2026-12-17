@@ -37,7 +37,7 @@ describe('engine/llms-txt', () => {
   it('covers 100% of live ADAPTER_REGISTRY models, short codes, ports, PortTypes, and primary parameters with zero stale IDs', () => {
     const text = generateLlmsTxt();
     const adapterIds = Object.keys(ADAPTER_REGISTRY);
-    expect(adapterIds).toHaveLength(38);
+    expect(adapterIds).toHaveLength(39);
 
     for (const id of adapterIds) {
       expect(text).toContain(id);
@@ -109,7 +109,7 @@ describe('engine/llms-txt', () => {
       expect(text).toContain(variant.id);
     }
 
-    expect(WORKFLOW_PRESETS).toHaveLength(8);
+    expect(WORKFLOW_PRESETS).toHaveLength(9);
     for (const preset of WORKFLOW_PRESETS) {
       expect(text).toContain(preset.id);
     }

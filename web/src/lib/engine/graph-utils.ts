@@ -51,6 +51,7 @@ export const PORT_COLORS: Record<PortType, { bg: string; label: string; short: s
   SequenceEmbedding: { bg: '#6366f1', label: 'Embeddings', short: 'Embeddings' },
   ConditionSpec: { bg: '#f43f5e', label: 'Design Constraints', short: 'Constraints' },
   PropertyTable: { bg: '#22c55e', label: 'Property Table', short: 'Properties' },
+  SmallMoleculeArtifact: { bg: '#0ea5e9', label: 'Small Molecules', short: 'Ligands' },
 };
 
 export const STAGE_COLORS: Record<string, string> = {

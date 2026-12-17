@@ -102,7 +102,7 @@ export const aimnet2Plugin: ModelPlugin = {
       estimatedDownloadMB:
         ensMode === 'single' ? AIMNET2_WEIGHTS_MB.single : AIMNET2_WEIGHTS_MB.ensemble,
       workItems: molCount,
-      outputCardinality: { table: 1, structure: 1 },
+      outputCardinality: { table: 1, structure: 1, ligands: molCount },
       stageBreakdown: { score: molCount },
     };
   },

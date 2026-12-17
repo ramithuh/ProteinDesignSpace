@@ -56,6 +56,7 @@ function sanitizeFlowErrors(errors: FlowValidationError[]): FlowValidationError[
 export const ADAPTER_TO_SHORT: Record<string, string> = {
   'pdb-input': 'p',
   'sequence-input': 'q',
+  'molecule-input': 'mi',
   'rfd4-proteina': 'r',
   genie3: 'g',
   protpardelle: 'pp',
@@ -247,6 +248,12 @@ export const FLOW_MODEL_ALIASES: Record<string, FlowAliasResolution> = {
   'dyna-1': { adapterId: 'dyna1' },
   'gnina1.3': { adapterId: 'gnina' },
   'gnina-1.3': { adapterId: 'gnina' },
+  mol: { adapterId: 'molecule-input' },
+  molecule: { adapterId: 'molecule-input' },
+  ligand: { adapterId: 'molecule-input' },
+  'small-molecule': { adapterId: 'molecule-input' },
+  'smiles-input': { adapterId: 'molecule-input', presetParams: { mode: 'smiles' } },
+  'ccd-input': { adapterId: 'molecule-input', presetParams: { mode: 'ccd' } },
   topk: { adapterId: 'top-k-filter' },
   'top-k': { adapterId: 'top-k-filter' },
   topkfilter: { adapterId: 'top-k-filter' },
@@ -449,6 +456,7 @@ const PORT_TYPE_LABELS: Record<PortType, string> = {
   SequenceEmbedding: 'Embeddings',
   ConditionSpec: 'Design Constraints',
   PropertyTable: 'Property Table',
+  SmallMoleculeArtifact: 'Small Molecules',
 };
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;

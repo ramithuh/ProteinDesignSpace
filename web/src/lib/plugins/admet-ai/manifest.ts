@@ -22,7 +22,9 @@ export const ADMET_AI_MANIFEST: AdapterManifest = {
   licenseNote: 'MIT (swansonk14/admet_ai · WebGPU port ramithuh/admet-ai-webgpu)',
   description:
     'Predicts 41 ADMET small-molecule endpoints (31 classification probabilities + 10 physicochemical/PK regression properties) directly from SMILES using a 10-model Chemprop v2 D-MPNN ensemble in WebGPU.',
-  inputs: {},
+  inputs: {
+    ligands: { type: 'SmallMoleculeArtifact', required: false },
+  },
   outputs: {
     table: { type: 'PropertyTable' },
   },
@@ -33,6 +35,7 @@ export const ADMET_AI_MANIFEST: AdapterManifest = {
       kind: 'textarea',
       tier: 'primary',
       role: 'inputFallback',
+      boundByPort: 'ligands',
       defaultValue: '',
       samplePreset: {
         label: 'Load sample (Aspirin & Caffeine)',

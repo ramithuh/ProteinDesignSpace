@@ -169,6 +169,13 @@
               : 'mol';
         return `${art.rows.length} ${entityUnit} · ${art.columns.length} endpoints`;
       }
+      if (art.kind === 'SmallMoleculeArtifact') {
+        const first = art.items[0];
+        if (art.items.length === 1 && first) {
+          return first.ccdCode ? `${first.ccdCode} · ${art.sourceFormat.toUpperCase()}` : first.name;
+        }
+        return `${art.items.length} mol · ${art.sourceFormat.toUpperCase()}`;
+      }
     }
     return null;
   });

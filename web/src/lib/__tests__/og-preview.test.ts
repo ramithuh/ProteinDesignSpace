@@ -319,7 +319,7 @@ describe('Social media OG preview cards & edge worker', () => {
   });
 
   it('decodes all 8 WORKFLOW_PRESETS in parity with share.ts, infers capMode=fixed on maxSequences override, and blocks prototype keys', async () => {
-    expect(WORKFLOW_PRESETS).toHaveLength(8);
+    expect(WORKFLOW_PRESETS).toHaveLength(9);
 
     for (const preset of WORKFLOW_PRESETS) {
       const query = `?p=${preset.id}`;
