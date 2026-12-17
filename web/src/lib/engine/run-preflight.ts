@@ -759,6 +759,32 @@ export function estimateRunRequirements(
       continue;
     }
 
+    if (plugin?.preflight && node.adapterId === 'aimnet2') {
+      const connectedInputs = new Set(
+        graph.edges.filter((e) => e.toNode === node.id).map((e) => e.toPort),
+      );
+      const est = plugin.preflight({
+        params: node.params,
+        upstreamProfiles: {},
+        connectedInputs,
+      });
+      const ensMode = String(node.params.ensembleMode ?? 'ensemble').toLowerCase();
+      const key = `${manifest.id}:${ensMode === 'single' ? 'single' : 'ensemble'}`;
+      if (!byKey.has(key)) {
+        byKey.set(key, {
+          key,
+          label: `${manifest.displayName} (${ensMode === 'single' ? 'Single m0' : '4× Ensemble'})`,
+          approxMB: est.estimatedDownloadMB,
+          estimatedVramMB: est.estimatedVramMB,
+          runtime: manifest.runtime,
+          ...(manifest.nonCommercial ? { nonCommercial: true } : {}),
+          plannedItems: 0,
+        });
+      }
+      addPlannedItems(key, Math.max(1, est.workItems));
+      continue;
+    }
+
     if (!byKey.has(manifest.id)) {
       byKey.set(manifest.id, {
         key: manifest.id,

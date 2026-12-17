@@ -1,10 +1,14 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { validateBioCapabilities } from '$lib/engine/bio-capabilities';
 import { parseFlowDsl } from '$lib/engine/flow-dsl';
 import { getModelCardForAdapter } from '$lib/engine/model-cards';
 import { ADAPTER_REGISTRY } from '$lib/engine/registry';
+import { estimateRunRequirements } from '$lib/engine/run-preflight';
 import { defaultPluginRegistry } from '$lib/plugins';
+import { ADMET_AI_DEFAULT_SMILES, ADMET_AI_MANIFEST } from '$lib/plugins/admet-ai/manifest';
+import { STAB_DDG_MANIFEST } from '$lib/plugins/stab-ddg/manifest';
 import {
   AIMNET2_HF_COMMIT,
   AIMNET2_MANIFEST,
@@ -43,12 +47,12 @@ describe('aimnet2 Layer 3 plugin wiring, helpers & vendored runtime', () => {
     expect(card!.paperUrl).toBe('https://doi.org/10.1039/D4SC08572H');
     expect(card!.citation).toContain('Anstine');
 
-    const flowRes = parseFlowDsl('am2:taskMode=evaluate,ensembleMode=single');
+    const flowRes = parseFlowDsl('p:pdbId=1IEP~am2:taskMode=evaluate,ensembleMode=single');
     expect(flowRes.ok).toBe(true);
-    expect(flowRes.graph!.nodes[0].adapterId).toBe('aimnet2');
-    expect(flowRes.graph!.nodes[0].params.taskMode).toBe('evaluate');
+    expect(flowRes.graph!.nodes[1].adapterId).toBe('aimnet2');
+    expect(flowRes.graph!.nodes[1].params.taskMode).toBe('evaluate');
 
-    const aliasRes = parseFlowDsl('aimnet2-relax');
+    const aliasRes = parseFlowDsl('aimnet2-relax', { requireRunnable: false });
     expect(aliasRes.ok).toBe(true);
     expect(aliasRes.graph!.nodes[0].adapterId).toBe('aimnet2');
     expect(aliasRes.graph!.nodes[0].params.taskMode).toBe('relax');
@@ -227,5 +231,100 @@ describe('aimnet2 Layer 3 plugin wiring, helpers & vendored runtime', () => {
       'aimnet2',
     ]);
     expect(dag.graph!.edges).toHaveLength(3);
+  });
+
+  it('enforces Phase 1 input-role honesty, opt-in sample presets, wired preflight, and apo-PDB bio-capabilities', () => {
+    // AIMNet2 & ADMET-AI start empty with explicit samplePreset instead of hardcoded default text blobs
+    const am2Mol = AIMNET2_MANIFEST.paramSchema!.find((f) => f.key === 'molText');
+    expect(am2Mol?.defaultValue).toBe('');
+    expect(am2Mol?.role).toBe('inputFallback');
+    expect(am2Mol?.boundByPort).toBe('structure');
+    expect(am2Mol?.samplePreset?.value).toBe(AIMNET2_DEFAULT_SDF);
+
+    const am2Res = AIMNET2_MANIFEST.paramSchema!.find((f) => f.key === 'ligandResName');
+    const am2AddH = AIMNET2_MANIFEST.paramSchema!.find((f) => f.key === 'addHydrogens');
+    expect(am2Res?.role).toBe('portExtractor');
+    expect(am2Res?.boundByPort).toBe('structure');
+    expect(am2AddH?.role).toBe('portExtractor');
+    expect(am2AddH?.boundByPort).toBe('structure');
+
+    const adSmiles = ADMET_AI_MANIFEST.paramSchema!.find((f) => f.key === 'smiles');
+    expect(adSmiles?.defaultValue).toBe('');
+    expect(adSmiles?.role).toBe('inputFallback');
+    expect(adSmiles?.samplePreset?.value).toBe(ADMET_AI_DEFAULT_SMILES);
+
+    // Universal Port > Inline schema tagging on foldflow2, evodiff, stab-ddg
+    const ffLen = ADAPTER_REGISTRY.foldflow2.paramSchema!.find((f) => f.key === 'length');
+    expect(ffLen?.role).toBe('inputFallback');
+    expect(ffLen?.boundByPort).toBe('sequences');
+    const evoFixed = ADAPTER_REGISTRY.evodiff.paramSchema!.find((f) => f.key === 'fixedSequence');
+    expect(evoFixed?.role).toBe('inputFallback');
+    expect(evoFixed?.boundByPort).toBe('sequences');
+    const stabMuts = STAB_DDG_MANIFEST.paramSchema!.find((f) => f.key === 'mutations');
+    expect(stabMuts?.role).toBe('inputFallback');
+    expect(stabMuts?.boundByPort).toBe('sequences');
+
+    // Preflight: wired AIMNet2 ignores saved inline molText count (1 item, not 3) and respects single vs ensemble MB
+    const wiredPre = estimateRunRequirements(
+      {
+        id: 't-wired',
+        name: 'wired',
+        nodes: [
+          { id: 'p', adapterId: 'pdb-input', params: { mode: 'pdb-id', pdbId: '1IEP' } },
+          {
+            id: 'am',
+            adapterId: 'aimnet2',
+            params: { ensembleMode: 'single', molText: AIMNET2_DEFAULT_SDF },
+          },
+        ],
+        edges: [{ fromNode: 'p', fromPort: 'structure', toNode: 'am', toPort: 'structure' }],
+      },
+      { registry: defaultPluginRegistry },
+    );
+    const amEntry = wiredPre.models.find((m) => m.key.startsWith('aimnet2:'));
+    expect(amEntry?.plannedItems).toBe(1);
+    expect(amEntry?.approxMB).toBeCloseTo(8.9, 1);
+
+    const standalonePre = estimateRunRequirements(
+      {
+        id: 't-standalone',
+        name: 'standalone',
+        nodes: [
+          {
+            id: 'am',
+            adapterId: 'aimnet2',
+            params: { ensembleMode: 'ensemble', molText: AIMNET2_DEFAULT_SDF },
+          },
+        ],
+        edges: [],
+      },
+      { registry: defaultPluginRegistry },
+    );
+    const amStandalone = standalonePre.models.find((m) => m.key.startsWith('aimnet2:'));
+    expect(amStandalone?.plannedItems).toBe(3);
+    expect(amStandalone?.approxMB).toBeCloseTo(35.4, 1);
+
+    // Bio-capabilities: wiring apo demo-bundle or alphafold-db into AIMNet2 flags aimnet2-apo-structure error
+    const apoIssues = validateBioCapabilities({
+      id: 't-apo',
+      name: 'apo',
+      nodes: [
+        { id: 'p', adapterId: 'pdb-input', params: { mode: 'demo-bundle' } },
+        { id: 'am', adapterId: 'aimnet2', params: {} },
+      ],
+      edges: [{ fromNode: 'p', fromPort: 'structure', toNode: 'am', toPort: 'structure' }],
+    });
+    expect(apoIssues.some((i) => i.code === 'aimnet2-apo-structure' && i.severity === 'error')).toBe(true);
+
+    const holoIssues = validateBioCapabilities({
+      id: 't-holo',
+      name: 'holo',
+      nodes: [
+        { id: 'p', adapterId: 'pdb-input', params: { mode: 'pdb-id', pdbId: '1IEP' } },
+        { id: 'am', adapterId: 'aimnet2', params: {} },
+      ],
+      edges: [{ fromNode: 'p', fromPort: 'structure', toNode: 'am', toPort: 'structure' }],
+    });
+    expect(holoIssues.some((i) => i.code === 'aimnet2-apo-structure')).toBe(false);
   });
 });

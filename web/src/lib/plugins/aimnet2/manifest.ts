@@ -63,10 +63,17 @@ export const AIMNET2_MANIFEST: AdapterManifest = {
       label: 'Molecules (SDF / MOL V2000 or XYZ, explicit H)',
       kind: 'textarea',
       tier: 'primary',
-      defaultValue: AIMNET2_DEFAULT_SDF,
-      placeholder: 'Paste V2000 SDF/MOL (single or $$$$-delimited multi-conformer) or XYZ with explicit hydrogens',
+      role: 'inputFallback',
+      boundByPort: 'structure',
+      defaultValue: '',
+      samplePreset: {
+        label: 'Load 3-mol sample (Aspirin, Acetate⁻, Pyridinium⁺)',
+        value: AIMNET2_DEFAULT_SDF,
+      },
+      placeholder:
+        'Paste V2000 SDF/MOL or XYZ with explicit H, wire PDB Input / GNINA, or click Load sample',
       description:
-        'Used when no upstream StructureArtifact is wired. Supports neutral and charged molecules (SDF M  CHG or XYZ charge=...); explicit hydrogens are required.',
+        'Optional standalone input when no upstream StructureArtifact is wired. Supports neutral and charged molecules (SDF M  CHG or XYZ charge=...); explicit hydrogens are required.',
     },
     {
       key: 'charge',
@@ -118,6 +125,8 @@ export const AIMNET2_MANIFEST: AdapterManifest = {
       label: 'Upstream Ligand ResName',
       kind: 'text',
       tier: 'advanced',
+      role: 'portExtractor',
+      boundByPort: 'structure',
       defaultValue: '',
       placeholder: 'Auto (largest HETATM ligand)',
       description:
@@ -128,6 +137,8 @@ export const AIMNET2_MANIFEST: AdapterManifest = {
       label: 'Add Hydrogens (Upstream PDB/GNINA)',
       kind: 'select',
       tier: 'advanced',
+      role: 'portExtractor',
+      boundByPort: 'structure',
       defaultValue: 'auto',
       options: [
         { value: 'auto', label: 'Auto (RCSB CCD + frozen-heavy H-relax · default)' },
@@ -147,10 +158,14 @@ export const AIMNET2_MANIFEST: AdapterManifest = {
   ],
   crossValidate: (p, ctx) => {
     const errs: string[] = [];
-    const hasUpstream = Boolean(ctx?.connectedInputs?.has('structure'));
+    const hasUpstream = Boolean(
+      ctx?.connectedInputs?.has('structure') || ctx?.connectedInputs?.has('ligands'),
+    );
     const molText = String(p.molText ?? '').trim();
-    if (!hasUpstream && !molText) {
-      errs.push('AIMNet2 requires either a connected "structure" input or SDF/XYZ text in "molText".');
+    if (ctx?.connectedInputs !== undefined && !hasUpstream && !molText) {
+      errs.push(
+        'AIMNet2 requires a wired structure/ligands input, SDF/XYZ text in "molText", or click "Load sample".',
+      );
     }
     try {
       parseChargeOverride(p.charge);

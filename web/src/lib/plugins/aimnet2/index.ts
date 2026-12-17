@@ -93,7 +93,10 @@ export const aimnet2Plugin: ModelPlugin = {
   },
   preflight: (ctx) => {
     const ensMode = String(ctx.params.ensembleMode ?? 'ensemble').toLowerCase();
-    const molCount = Math.max(1, estimateMoleculeCount(String(ctx.params.molText ?? '')));
+    const hasUpstream = ctx.connectedInputs.has('structure') || ctx.connectedInputs.has('ligands');
+    const molCount = hasUpstream
+      ? 1
+      : Math.max(1, estimateMoleculeCount(String(ctx.params.molText ?? '')));
     return {
       estimatedVramMB: manifest.estimatedVramMB,
       estimatedDownloadMB:

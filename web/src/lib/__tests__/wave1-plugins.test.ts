@@ -78,9 +78,12 @@ describe('Wave 1 WebGPU plugins (admet-ai, stab-ddg, palm, ablang2)', () => {
       presetParams: { variant: 'tcrlang-paired' },
     });
 
-    const adFlow = parseFlowDsl('ad:precision=fp16');
+    const adFlow = parseFlowDsl('ad:precision=fp16', { requireRunnable: false });
     expect(adFlow.ok).toBe(true);
     expect(adFlow.graph?.nodes[0].adapterId).toBe('admet-ai');
+    const adRunnable = parseFlowDsl('ad:precision=fp16,smiles=CCO');
+    expect(adRunnable.ok).toBe(true);
+    expect(adRunnable.graph?.nodes[0].adapterId).toBe('admet-ai');
 
     const sdFlow = parseFlowDsl('src:p:pdbId=1c1y~sd:variant=binding,mutations=KA11M');
     expect(sdFlow.ok).toBe(true);

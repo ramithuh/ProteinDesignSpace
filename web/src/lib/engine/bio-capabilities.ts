@@ -4060,6 +4060,51 @@ function validateBioCapabilitiesCore(
       }
     }
 
+    // AIMNet2: when wired to a StructureArtifact (without a ligands port), verify it carries an organic HETATM ligand
+    if (node.adapterId === 'aimnet2') {
+      const ligEdge = graph.edges.find((e) => e.toNode === node.id && e.toPort === 'ligands');
+      const structEdge = graph.edges.find((e) => e.toNode === node.id && e.toPort === 'structure');
+      if (structEdge && !ligEdge) {
+        const src = graph.nodes.find((n) => n.id === structEdge.fromNode);
+        if (src) {
+          const liveStruct = outputsByNode?.[src.id]?.[structEdge.fromPort] as StructureArtifact | undefined;
+          let ligandNames: string[] | null = null;
+          let knownApo = false;
+          if (liveStruct?.diagnostics) {
+            ligandNames = liveStruct.diagnostics.ligandNames ?? [];
+            knownApo = true;
+          } else if (src.adapterId === 'pdb-input') {
+            const srcMode = String(src.params.mode ?? 'demo-bundle');
+            const rawText = String(src.params.pdbText ?? '').trim();
+            const cropSpec = srcMode === 'demo-bundle' ? '' : String(src.params.cropSegments ?? '').trim();
+            if (srcMode === 'demo-bundle' || srcMode === 'alphafold-db') {
+              ligandNames = [];
+              knownApo = true;
+            } else if (rawText) {
+              try {
+                ligandNames = getCachedStructureBioSummary(rawText, cropSpec).diagnostics.ligandNames;
+                knownApo = true;
+              } catch {
+                ligandNames = null;
+              }
+            }
+          }
+          if (knownApo && ligandNames !== null) {
+            const organic = ligandNames.filter((c) => classifyHetatmCompId(c) === 'organic-ligand');
+            if (organic.length === 0) {
+              issues.push({
+                severity: 'error',
+                code: 'aimnet2-apo-structure',
+                nodeId: node.id,
+                affectedPorts: ['structure'],
+                message: `${node.label ?? 'AIMNet2'} extracts a small-molecule HETATM ligand from the wired structure, but "${src.label ?? src.id}" has no organic ligand (apo protein). Wire a holo PDB/GNINA complex (e.g. 1IEP), or disconnect the edge and paste SDF/XYZ.`,
+              });
+            }
+          }
+        }
+      }
+    }
+
     if (node.adapterId === 'localfold-af2') {
       const modelId = String(node.params.model ?? 'monomer').trim();
       const meta = LOCALFOLD_MODEL_OPTIONS.find((m) => m.id === modelId) ?? LOCALFOLD_MODEL_OPTIONS[0];

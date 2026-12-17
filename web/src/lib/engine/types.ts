@@ -849,6 +849,24 @@ export interface AdapterParamField {
   };
   /** For `residue-list` fields: whether bare chain tokens (e.g. "A", "AA") are valid selectors. */
   allowBareChain?: boolean;
+  /** Semantic role separating model hyperparameters from inline input fallbacks and port extractors. */
+  role?: 'hyperparam' | 'inputFallback' | 'portExtractor';
+  /** Input port name(s) that override (`inputFallback`) or activate (`portExtractor`) this field when wired. */
+  boundByPort?: string | readonly string[];
+  /** Explicit opt-in sample payload offered via a "Load sample" button when an `inputFallback` slot is unwired. */
+  samplePreset?: {
+    label: string;
+    value: unknown;
+  };
+}
+
+/** UI metadata describing an active upstream edge wired into a node's input port. */
+export interface ConnectedInputSourceInfo {
+  portName: string;
+  fromNodeId: string;
+  fromLabel: string;
+  fromPort: string;
+  summary?: string;
 }
 
 export interface AdapterModeSpec {

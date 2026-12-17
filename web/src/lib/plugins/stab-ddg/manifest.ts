@@ -85,10 +85,12 @@ export const STAB_DDG_MANIFEST: AdapterManifest = {
       label: 'Mutations',
       kind: 'textarea',
       tier: 'primary',
+      role: 'inputFallback',
+      boundByPort: 'sequences',
       defaultValue: '',
       placeholder: 'e.g. KB11M;NB10A;KB11M,NB10A (1-based chain index)',
       description:
-        'Mutants in <WT><Chain><1-based-Pos><Mut> format (e.g. "KB11M"). Separate mutants by ";" or newline; join multi-mutants with ",". Leave blank to auto-diff connected SequenceSet input against wild type.',
+        'Mutants in <WT><Chain><1-based-Pos><Mut> format (e.g. "KB11M"). Separate mutants by ";" or newline; join multi-mutants with ",". Connected SequenceSet overrides inline mutations.',
     },
     {
       key: 'precision',

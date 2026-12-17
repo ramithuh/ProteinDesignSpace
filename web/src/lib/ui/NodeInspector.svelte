@@ -73,6 +73,7 @@
   } from './node-display-helpers';
   import type {
     CanonicalArtifact,
+    ConnectedInputSourceInfo,
     MsaMode,
     NodeProgressEvent,
     SequenceSet,
@@ -93,6 +94,8 @@
     flowInfo?: NodeFlowInfo | null;
     downstreamImpacts?: DownstreamImpactNotice[];
     hasStructureInput?: boolean;
+    connectedInputSources?: Record<string, ConnectedInputSourceInfo>;
+    onDisconnectInputPort?: (nodeId: string, portName: string) => void;
     siblingGeneratorIds?: string[];
     onUpdate: (nodeId: string, params: Record<string, unknown>) => void;
     onUpdateLabel?: (nodeId: string, label: string) => void;
@@ -119,6 +122,8 @@
     flowInfo = null,
     downstreamImpacts = [],
     hasStructureInput = false,
+    connectedInputSources = undefined,
+    onDisconnectInputPort = undefined,
     siblingGeneratorIds = [],
     onUpdate,
     onUpdateLabel = undefined,
@@ -2697,12 +2702,31 @@
                   resolveSequenceCapMode(node.adapterId, node.params) === 'fixed',
               )
             : schemaPrimaryFields}
+        {#if node.adapterId === 'evodiff' && (schemaActiveMode?.id ?? 'unconditional') === 'unconditional' && connectedInputSources?.sequences}
+          <div class="full flow-warn-banner" role="status">
+            <span>
+              Wired <code>sequences</code> port (from <b>{connectedInputSources.sequences.fromLabel}</b>) is only used in <b>Masked Sequence Inpainting</b> mode.
+            </span>
+            <button
+              type="button"
+              class="mini-btn"
+              {disabled}
+              onclick={() => setParam('taskMode', 'infill')}
+            >
+              Switch to Infill
+            </button>
+          </div>
+        {/if}
         <SchemaParamFields
           fields={filteredPrimaryFields}
           params={node.params}
           adapterId={node.adapterId}
           activeMode={schemaActiveMode?.id}
           {disabled}
+          {connectedInputSources}
+          onDisconnectPort={onDisconnectInputPort
+            ? (portName) => onDisconnectInputPort(node.id, portName)
+            : undefined}
           onChange={(key, value) => {
             if ((node.adapterId === 'esmc' || node.adapterId === 'dyna1') && key === 'maxSequences') {
               onUpdate(node.id, { ...node.params, capMode: 'fixed', maxSequences: value });
@@ -2771,6 +2795,10 @@
               adapterId={node.adapterId}
               activeMode={schemaActiveMode?.id}
               {disabled}
+              {connectedInputSources}
+              onDisconnectPort={onDisconnectInputPort
+                ? (portName) => onDisconnectInputPort(node.id, portName)
+                : undefined}
               onChange={(key, value) => setParam(key, value)}
             />
           </div>

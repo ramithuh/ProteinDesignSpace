@@ -962,6 +962,7 @@
     {/if}
 
     <div class="a3m-box full">
+      {#if !hasConnectedTemplatePort}
       <div class="a3m-head">
         <label class="mu-upload-btn a3m-upload-btn" class:is-disabled={disabled}>
           <span>↑ Upload .pdb / .cif</span>
@@ -1005,6 +1006,7 @@
         <span class="field-hint err">{templateUploadError}</span>
       {:else if templateUploadSummary}
         <span class="field-hint ok">✓ {templateUploadSummary}</span>
+      {/if}
       {/if}
       {#if templatePreview.kind === 'error'}
         <span class="field-hint err" role="alert">{templatePreview.message}</span>

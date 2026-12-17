@@ -76,6 +76,15 @@ export interface AdapterParamField {
   fieldWidgetId?: string;
   /** Domain-specific field options validated by DomainPack.paramFieldKinds. */
   fieldProps?: Record<string, unknown>;
+  /** Semantic role separating model hyperparameters from inline input fallbacks and port extractors. */
+  role?: 'hyperparam' | 'inputFallback' | 'portExtractor';
+  /** Input port name(s) that override (`inputFallback`) or activate (`portExtractor`) this field when wired. */
+  boundByPort?: string | readonly string[];
+  /** Explicit opt-in sample payload offered via a "Load sample" button when an `inputFallback` slot is unwired. */
+  samplePreset?: {
+    label: string;
+    value: unknown;
+  };
 }
 
 export interface KernelAdapterManifest {

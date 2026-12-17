@@ -10,7 +10,11 @@
     type NumericFieldSpec,
   } from '$lib/engine/param-validation';
   import { resolveStepRule } from '$lib/engine/step-policy';
-  import type { AdapterParamField, AdapterParamOption } from '$lib/engine/types';
+  import type {
+    AdapterParamField,
+    AdapterParamOption,
+    ConnectedInputSourceInfo,
+  } from '$lib/engine/types';
 
   interface Props {
     fields: AdapterParamField[];
@@ -26,6 +30,10 @@
     numericSpecOverrides?: Record<string, Partial<NumericFieldSpec>>;
     /** Optional field keys to force into disabled/muted state. */
     disabledKeys?: readonly string[];
+    /** Active upstream edge metadata keyed by destination input port name. */
+    connectedInputSources?: Record<string, ConnectedInputSourceInfo>;
+    /** Optional callback to disconnect an upstream edge from an input port. */
+    onDisconnectPort?: (portName: string) => void;
     onChange: (key: string, value: unknown) => void;
   }
 
@@ -38,10 +46,33 @@
     optionOverrides = undefined,
     numericSpecOverrides = undefined,
     disabledKeys = [],
+    connectedInputSources = undefined,
+    onDisconnectPort = undefined,
     onChange,
   }: Props = $props();
 
   const VALID_AA_SET = new Set('ACDEFGHIKLMNPQRSTVWYX'.split(''));
+
+  function getBoundPorts(field: AdapterParamField): readonly string[] {
+    if (!field.boundByPort) return [];
+    return typeof field.boundByPort === 'string' ? [field.boundByPort] : field.boundByPort;
+  }
+
+  function resolveBoundSource(field: AdapterParamField): ConnectedInputSourceInfo | null {
+    if (!connectedInputSources) return null;
+    for (const port of getBoundPorts(field)) {
+      const hit = connectedInputSources[port];
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  function shouldRenderField(field: AdapterParamField): boolean {
+    if (field.role === 'portExtractor' && getBoundPorts(field).length > 0) {
+      return resolveBoundSource(field) !== null;
+    }
+    return true;
+  }
 
   function isFieldDisabled(key: string): boolean {
     return disabled || disabledKeys.includes(key);
@@ -192,16 +223,67 @@
   }
 </script>
 
-{#each fields as field (field.key)}
-  {@const fieldDisabled = isFieldDisabled(field.key)}
-  {#if field.kind === 'number' || field.kind === 'integer'}
+{#each fields.filter(shouldRenderField) as field (field.key)}
+  {@const boundSource = resolveBoundSource(field)}
+  {@const isBoundFallback = field.role === 'inputFallback' && boundSource !== null}
+  {@const fieldDisabled = isFieldDisabled(field.key) || isBoundFallback}
+  {#if isBoundFallback && boundSource && (field.kind === 'textarea' || field.kind === 'text')}
+    {@const savedInline = String(params[field.key] ?? '').trim()}
+    <div class="upstream-binding-card full" role="status">
+      <div class="ubc-head">
+        <span class="ubc-dot" aria-hidden="true"></span>
+        <span class="ubc-title">
+          {field.label}
+        </span>
+        <span class="ubc-pill">← {boundSource.portName} · {boundSource.fromLabel}</span>
+      </div>
+      {#if boundSource.summary}
+        <div class="ubc-summary">{boundSource.summary}</div>
+      {/if}
+      <div class="ubc-foot">
+        <span class="field-hint">
+          {#if savedInline}
+            Saved inline text is bypassed while <code>{boundSource.portName}</code> is connected.
+          {:else}
+            Driven by connected <code>{boundSource.portName}</code> port (inline input hidden while wired).
+          {/if}
+        </span>
+        <div class="ubc-actions">
+          {#if savedInline}
+            <button
+              type="button"
+              class="sample-btn"
+              {disabled}
+              onclick={() => onChange(field.key, '')}
+            >
+              Clear saved inline
+            </button>
+          {/if}
+          {#if onDisconnectPort}
+            <button
+              type="button"
+              class="sample-btn"
+              {disabled}
+              onclick={() => onDisconnectPort(boundSource.portName)}
+            >
+              Disconnect
+            </button>
+          {/if}
+        </div>
+      </div>
+    </div>
+  {:else if field.kind === 'number' || field.kind === 'integer'}
     {@const numSpec = resolveNumericSpec(field)}
     {@const curNumVal = Number(params[field.key] ?? field.defaultValue ?? numSpec.defaultValue)}
-    {@const fixAction = resolveNumericFixAction(field, numSpec, curNumVal)}
+    {@const fixAction = isBoundFallback ? null : resolveNumericFixAction(field, numSpec, curNumVal)}
     <label class="schema-field">
       <span class="label-row">
         <span>{labelWithUnit(field)}</span>
-        {#if field.upstreamDefaultHint}
+        {#if isBoundFallback && boundSource}
+          <span class="bound-badge" title={`Overridden by ${boundSource.fromLabel}`}>
+            Derived from ← {boundSource.portName}
+          </span>
+        {:else if field.upstreamDefaultHint}
           <span class="default-badge" title={field.upstreamDefaultHint}>{field.upstreamDefaultHint}</span>
         {/if}
       </span>
@@ -274,13 +356,46 @@
       {/if}
     </label>
   {:else if field.kind === 'textarea'}
-    <label class="schema-field full">
-      <span class="label-row">
-        <span>{field.label}</span>
-        {#if field.upstreamDefaultHint}
-          <span class="default-badge" title={field.upstreamDefaultHint}>{field.upstreamDefaultHint}</span>
+    {@const rawVal = String(params[field.key] ?? field.defaultValue ?? '')}
+    {@const hasText = rawVal.trim().length > 0}
+    {@const sampleVal = field.samplePreset !== undefined ? String(field.samplePreset.value ?? '') : null}
+    {@const isSampleActive = sampleVal !== null && hasText && rawVal.trim() === sampleVal.trim()}
+    <div class="schema-field full">
+      <div class="label-row label-row-between">
+        <label class="label-row" for={`param-${field.key}`}>
+          <span>{field.label}</span>
+          {#if isSampleActive}
+            <span class="sample-active-badge">Sample active</span>
+          {:else if field.upstreamDefaultHint}
+            <span class="default-badge" title={field.upstreamDefaultHint}>{field.upstreamDefaultHint}</span>
+          {/if}
+        </label>
+        {#if field.samplePreset || (field.role === 'inputFallback' && hasText)}
+          <div class="field-actions">
+            {#if field.samplePreset && !isSampleActive}
+              <button
+                type="button"
+                class="sample-btn"
+                title={field.samplePreset.label}
+                disabled={fieldDisabled}
+                onclick={() => onChange(field.key, field.samplePreset!.value)}
+              >
+                Load sample
+              </button>
+            {/if}
+            {#if hasText && field.role === 'inputFallback'}
+              <button
+                type="button"
+                class="sample-btn"
+                disabled={fieldDisabled}
+                onclick={() => onChange(field.key, '')}
+              >
+                Clear
+              </button>
+            {/if}
+          </div>
         {/if}
-      </span>
+      </div>
       <textarea
         id={`param-${field.key}`}
         name={field.key}
@@ -288,13 +403,13 @@
         spellcheck="false"
         disabled={fieldDisabled}
         placeholder={field.placeholder ?? ''}
-        value={String(params[field.key] ?? field.defaultValue ?? '')}
+        value={rawVal}
         oninput={(e) => onChange(field.key, e.currentTarget.value)}
       ></textarea>
       {#if field.description}
         <span class="field-hint">{field.description}</span>
       {/if}
-    </label>
+    </div>
   {:else if field.kind === 'residue-list'}
     {@const tokens = parseResidueTokens(params[field.key])}
     <div class="chip-field full">
@@ -576,5 +691,99 @@
   .warn-fix-btn:disabled {
     opacity: 0.55;
     cursor: not-allowed;
+  }
+  .label-row-between {
+    justify-content: space-between;
+    width: 100%;
+  }
+  .field-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .sample-btn {
+    padding: 2px 7px;
+    font-size: 10px;
+    font-weight: 500;
+    color: var(--accent-soft);
+    background: var(--bg-pill);
+    border: 1px solid var(--border-strong);
+    border-radius: 4px;
+    cursor: pointer;
+    line-height: 1.35;
+  }
+  .sample-btn:hover:not(:disabled) {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+  .sample-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+  .sample-active-badge,
+  .bound-badge {
+    display: inline-block;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
+    font-size: 9.5px;
+    font-weight: 500;
+    background: color-mix(in srgb, var(--accent) 12%, var(--bg-pill));
+    color: var(--accent);
+    border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border));
+    line-height: 1.35;
+  }
+  .upstream-binding-card {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding: 8px 10px;
+    border-radius: 6px;
+    background: color-mix(in srgb, var(--accent) 7%, var(--bg-surface));
+    border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border));
+  }
+  .ubc-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    font-size: 11px;
+  }
+  .ubc-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent);
+    flex-shrink: 0;
+  }
+  .ubc-title {
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+  .ubc-pill {
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
+    font-size: 10px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--bg-pill);
+    color: var(--accent);
+    border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border));
+  }
+  .ubc-summary {
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
+    font-size: 10.5px;
+    color: var(--text-secondary, var(--text-muted));
+  }
+  .ubc-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .ubc-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
   }
 </style>

@@ -32,8 +32,13 @@ export const ADMET_AI_MANIFEST: AdapterManifest = {
       label: 'SMILES list',
       kind: 'textarea',
       tier: 'primary',
-      defaultValue: ADMET_AI_DEFAULT_SMILES,
-      placeholder: 'One SMILES per line (SMILES, name\\tSMILES, or SMILES name)',
+      role: 'inputFallback',
+      defaultValue: '',
+      samplePreset: {
+        label: 'Load sample (Aspirin & Caffeine)',
+        value: ADMET_AI_DEFAULT_SMILES,
+      },
+      placeholder: 'One SMILES per line (SMILES, name\\tSMILES, or SMILES name), or click Load sample',
       description:
         'Small-molecule SMILES strings to profile, one per line. Supports bare SMILES, tab-separated "name\\tSMILES", or space-separated "SMILES name". Lines starting with # are ignored.',
     },
@@ -70,14 +75,15 @@ export const ADMET_AI_MANIFEST: AdapterManifest = {
         'Optionally filter emitted table columns to a single ADMET category (the full ensemble always runs).',
     },
   ],
-  crossValidate: (p) => {
+  crossValidate: (p, ctx) => {
+    const hasUpstream = Boolean(ctx?.connectedInputs?.has('ligands'));
     const raw = String(p.smiles ?? '');
     const nonEmpty = raw
       .split(/\r?\n/)
       .map((l) => l.trim())
       .filter((l) => l.length > 0 && !l.startsWith('#'));
-    if (nonEmpty.length === 0) {
-      return ['ADMET-AI requires at least one non-empty SMILES line.'];
+    if (ctx?.connectedInputs !== undefined && !hasUpstream && nonEmpty.length === 0) {
+      return ['ADMET-AI requires at least one SMILES string — paste SMILES or click "Load sample".'];
     }
     return [];
   },

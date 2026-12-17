@@ -84,6 +84,7 @@
     BfactorSemantics,
     BioCompatibilityIssue,
     CanonicalArtifact,
+    ConnectedInputSourceInfo,
     DesignabilityMetrics,
     DesignabilityRow,
     FoldedStructure,
@@ -4280,6 +4281,54 @@
     return art?.kind === 'SequenceSet' ? art : null;
   });
 
+  // Directly wired input port metadata for wire-aware SchemaParamFields binding cards
+  let selectedConnectedInputSources = $derived.by(
+    (): Record<string, ConnectedInputSourceInfo> => {
+      if (!selectedNode) return {};
+      const out: Record<string, ConnectedInputSourceInfo> = {};
+      for (const edge of graph.edges) {
+        if (edge.toNode !== selectedNode.id) continue;
+        const srcNode = graph.nodes.find((n) => n.id === edge.fromNode);
+        const srcManifest = srcNode ? ADAPTER_REGISTRY[srcNode.adapterId] : undefined;
+        const fromLabel =
+          srcNode?.label?.trim() || srcManifest?.shortName || srcNode?.adapterId || edge.fromNode;
+        const art = outputsByNode[edge.fromNode]?.[edge.fromPort];
+        let summary: string | undefined;
+        if (art?.kind === 'StructureArtifact') {
+          const ligs = art.diagnostics?.ligandNames ?? [];
+          summary =
+            ligs.length > 0
+              ? `Ligand: ${ligs.join(', ')}${art.label ? ` · ${art.label}` : ''}`
+              : art.label || (art.length > 0 ? `${art.length} residues` : undefined);
+        } else if (art?.kind === 'SequenceSet') {
+          summary = `${art.candidates.length} sequence${art.candidates.length === 1 ? '' : 's'}`;
+        } else if (art?.kind === 'FoldedStructure') {
+          summary = `${art.folds.length} folded structure${art.folds.length === 1 ? '' : 's'}`;
+        }
+        out[edge.toPort] = {
+          portName: edge.toPort,
+          fromNodeId: edge.fromNode,
+          fromLabel,
+          fromPort: edge.fromPort,
+          ...(summary ? { summary } : {}),
+        };
+      }
+      return out;
+    },
+  );
+
+  function disconnectInputPort(nodeId: string, portName: string) {
+    if (isRunning) return;
+    const prevGraph = $state.snapshot(graph) as WorkflowGraph;
+    const nextEdges = prevGraph.edges.filter((e) => !(e.toNode === nodeId && e.toPort === portName));
+    if (nextEdges.length === prevGraph.edges.length) return;
+    pushGraphUndo(prevGraph);
+    const nextGraph: WorkflowGraph = { ...prevGraph, edges: nextEdges };
+    graph = nextGraph;
+    scheduler.invalidateEditedGraph(prevGraph, nextGraph);
+    runError = null;
+  }
+
   let plannedFlow = $derived(computePlannedFlowMap(graph, outputsByNode));
   let acknowledgedBatchSigs = $state<Set<string>>(new Set());
 
@@ -6279,6 +6328,8 @@
                 hasStructureInput={graph.edges.some(
                   (e) => e.toNode === selectedNode.id && (e.toPort === 'structure' || e.toPort === 'template'),
                 )}
+                connectedInputSources={selectedConnectedInputSources}
+                onDisconnectInputPort={disconnectInputPort}
                 siblingGeneratorIds={
                   BENCHMARK_SYNC_ADAPTER_IDS.has(selectedNode.adapterId)
                     ? getSiblingGeneratorIds(selectedNode.id)
@@ -6427,6 +6478,8 @@
                 hasStructureInput={graph.edges.some(
                   (e) => e.toNode === selectedNode.id && (e.toPort === 'structure' || e.toPort === 'template'),
                 )}
+                connectedInputSources={selectedConnectedInputSources}
+                onDisconnectInputPort={disconnectInputPort}
                 siblingGeneratorIds={
                   BENCHMARK_SYNC_ADAPTER_IDS.has(selectedNode.adapterId)
                     ? getSiblingGeneratorIds(selectedNode.id)

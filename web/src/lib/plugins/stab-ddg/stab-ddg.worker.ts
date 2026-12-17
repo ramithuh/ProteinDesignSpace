@@ -261,9 +261,8 @@ createWorkerHarness({
 
     const rawMutText = String(ctx.params.mutations ?? '').trim();
     let mutationSpecs: string[];
-    if (rawMutText) {
-      mutationSpecs = parseStabDdgMutationsInput(rawMutText).map((m) => m.label);
-    } else if (seqSet && seqSet.candidates.length > 0) {
+    // Universal Port > Inline precedence: wired SequenceSet diffing overrides inline mutations
+    if (seqSet && seqSet.candidates.length > 0) {
       mutationSpecs = diffSequencesToStabMutations(
         parsedStruct.chainSeqs,
         parsedStruct.chains,
@@ -274,6 +273,8 @@ createWorkerHarness({
           'StaB-ddG found no canonical point differences between connected sequences and the input structure.',
         );
       }
+    } else if (rawMutText) {
+      mutationSpecs = parseStabDdgMutationsInput(rawMutText).map((m) => m.label);
     } else {
       throw new Error(
         'StaB-ddG requires either a "mutations" parameter (e.g. "KA11M") or a connected SequenceSet input.',

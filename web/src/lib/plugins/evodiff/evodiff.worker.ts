@@ -203,8 +203,9 @@ createWorkerHarness({
     const seed = Math.max(0, Math.round(Number(p.seed ?? 42)));
 
     const upstreamSeqs = ctx.inputs?.sequences as SequenceSet | undefined;
+    // Universal Port > Inline precedence: wired SequenceSet overrides inline fixedSequence in infill mode
     const usedUpstreamWire =
-      taskMode === 'infill' && !rawFixedSeq && Boolean(upstreamSeqs?.candidates?.length);
+      taskMode === 'infill' && Boolean(upstreamSeqs?.candidates?.length);
     const upstreamFirst = usedUpstreamWire ? upstreamSeqs!.candidates[0] : undefined;
     let templateSeq = rawFixedSeq;
     if (usedUpstreamWire && upstreamFirst) {
