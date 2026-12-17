@@ -110,15 +110,34 @@ function makeShardFetcher(
       await evictCachedUrls([url]);
     }
 
-    for (let attempt = 0; attempt < 3; attempt++) {
+    let lastErr: unknown = null;
+    for (let attempt = 0; attempt < 5; attempt++) {
       ctx.signal.throwIfAborted();
-      const resp = await fetch(url, { signal: ctx.signal, cache: 'no-store' });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}: ${url}`);
-      const ab = await resp.arrayBuffer();
-      const u8 = new Uint8Array(ab);
-      if (expectedBytes <= 0 || u8.byteLength === expectedBytes) return u8;
+      if (attempt > 0) {
+        await new Promise((r) => setTimeout(r, 250 * attempt));
+      }
+      try {
+        const resp = await fetch(url, { signal: ctx.signal, cache: 'no-store' });
+        if (!resp.ok) {
+          lastErr = new Error(`HTTP ${resp.status}: ${url}`);
+          continue;
+        }
+        const ab = await resp.arrayBuffer();
+        const u8 = new Uint8Array(ab);
+        if (expectedBytes <= 0 || u8.byteLength === expectedBytes) return u8;
+        lastErr = new Error(
+          `Truncated download for ${url} (${u8.byteLength}/${expectedBytes} bytes)`,
+        );
+      } catch (err) {
+        if (ctx.signal.aborted) throw err;
+        lastErr = err;
+      }
     }
-    throw new Error(`Truncated download for ${url} after 3 attempts`);
+    throw (
+      lastErr instanceof Error
+        ? lastErr
+        : new Error(`Truncated download for ${url} after 5 attempts`)
+    );
   };
 }
 

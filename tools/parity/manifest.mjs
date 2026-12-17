@@ -261,6 +261,13 @@ export const MODELS = [
     oracle: { kind: 'frozen PyTorch fixtures (sibling repo)', fixtures: '$SIBLINGS/admet-ai-webgpu/fixtures/', weights: '$SIBLINGS/admet-ai-webgpu/weights/admet-ai', setup: 'run sibling repo parity suite in $SIBLINGS/admet-ai-webgpu' },
   }),
   model({
+    id: 'aimnet2',
+    tier: 'planned',
+    sharedPaths: [],
+    conditions: { modes: ['relax (L-BFGS/FIRE)', 'evaluate (4x wB97M-D3 ensemble)'], precisions: ['fp32'], references: ['pytorch', 'cpu-js'] },
+    oracle: { kind: 'frozen PyTorch fixtures (monorepo/sibling)', fixtures: `${MONO}/aimnet2/test/fixtures/oracle.json`, weights: '$SIBLINGS/aimnet2-webgpu/weights', setup: 'run flock /tmp/denovo-webgpu-gpu.lock npm test in $SIBLINGS/aimnet2-webgpu' },
+  }),
+  model({
     id: 'stab-ddg',
     tier: 'planned',
     sharedPaths: [...ops('bfactor-paint', 'pdb')],

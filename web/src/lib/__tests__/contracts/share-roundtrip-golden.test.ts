@@ -38,6 +38,7 @@ const IMMUTABLE_SHORT_CODES: Record<string, string> = {
   dyna1: 'dy',
   gnina: 'gn',
   'admet-ai': 'ad',
+  aimnet2: 'am2',
   'stab-ddg': 'sd',
   palm: 'pl',
   ablang2: 'a2',
