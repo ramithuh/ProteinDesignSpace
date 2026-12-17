@@ -174,9 +174,13 @@ async function runModelOnce(model, env, state) {
       }
       state.software ||= browser.software;
       const payload = { adapterUrl: `/${model.adapter.replace(/^tools\/parity\//, 'parity/')}`, model: model.id, args: plan.args ?? {}, filter: opts.filter, adapterInfo: browser.adapterInfo };
-      const expr = `import('/parity/page-kit.mjs').then((m) => m.runAdapterPage(${JSON.stringify(payload)})).then((rows) => JSON.stringify(rows))`;
       try {
-        rows.push(...JSON.parse(await browser.evaluate(expr, { timeoutMs: plan.timeoutMs ?? MODEL_TIMEOUT_MS })));
+        const rawRows = await browser.callFunction(
+          'async function(arg) { const m = await import("/parity/page-kit.mjs"); return JSON.stringify(await m.runAdapterPage(arg)); }',
+          [payload],
+          { timeoutMs: plan.timeoutMs ?? MODEL_TIMEOUT_MS },
+        );
+        rows.push(...JSON.parse(rawRows));
       } catch (e) {
         // Keep whatever the adapter measured before it died, then record the crash as a failure.
         try {

@@ -507,9 +507,11 @@ export function createDenovoMcpBridge(options = {}) {
   }
 
   function checkBearerAuth(req) {
-    const auth = req.headers.authorization || '';
-    const m = /^Bearer\s+(.+)$/i.exec(auth.trim());
-    return Boolean(m && constantTimeEquals(m[1].trim(), token));
+    const raw = typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : '';
+    if (raw.length < 7 || raw.slice(0, 6).toLowerCase() !== 'bearer') return false;
+    if (raw[6] !== ' ' && raw[6] !== '\t') return false;
+    const provided = raw.slice(7).trim();
+    return Boolean(provided.length > 0 && constantTimeEquals(provided, token));
   }
 
   function sendToActiveTab(payload) {

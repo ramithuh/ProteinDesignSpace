@@ -1635,13 +1635,15 @@ export function createSelfhostServer(options = {}) {
           }
         } catch (err) {
           if (!res.writableEnded && !res.destroyed) {
-            const msg = err instanceof Error ? err.message : String(err);
-            const status = /not enabled|outside allowed|Invalid|Unsupported|routed to WebGPU/i.test(msg)
-              ? 400
-              : abortCtrl.signal.aborted
-                ? 499
-                : 500;
-            sendJson(res, status, { ok: false, error: msg });
+            console.error('[denovo-selfhost] CUDA fold failed:', err);
+            const msg = err instanceof Error ? err.message : '';
+            if (abortCtrl.signal.aborted) {
+              sendJson(res, 499, { ok: false, error: 'CUDA fold cancelled by client.' });
+            } else if (/not enabled|outside allowed|Invalid|Unsupported|routed to WebGPU/i.test(msg)) {
+              sendJson(res, 400, { ok: false, error: 'Invalid or unsupported CUDA fold request.' });
+            } else {
+              sendJson(res, 500, { ok: false, error: 'Native CUDA fold execution failed.' });
+            }
           }
         } finally {
           req.removeListener('aborted', onDisconnect);

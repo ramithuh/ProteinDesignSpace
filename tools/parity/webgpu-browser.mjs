@@ -371,6 +371,37 @@ export async function launchBrowser({ mounts, allowSoftware = false, chromePath,
       }
     };
 
+    const callFunction = async (functionDeclaration, args = [], { timeoutMs = 30 * 60 * 1000 } = {}) => {
+      let timer;
+      const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`timed out after ${Math.round(timeoutMs / 1000)}s`)), timeoutMs);
+      });
+      try {
+        const exec = async () => {
+          const ctx = await cdp.send('Runtime.evaluate', { expression: 'globalThis', returnByValue: false }, sessionId);
+          if (ctx.exceptionDetails || !ctx.result?.objectId) {
+            throw new Error(ctx.exceptionDetails?.exception?.description ?? 'Failed to acquire globalThis handle');
+          }
+          try {
+            const res = await cdp.send('Runtime.callFunctionOn', {
+              objectId: ctx.result.objectId,
+              functionDeclaration,
+              arguments: args.map((value) => ({ value })),
+              awaitPromise: true,
+              returnByValue: true,
+            }, sessionId);
+            if (res.exceptionDetails) throw new Error(res.exceptionDetails.exception?.description ?? res.exceptionDetails.text);
+            return res.result.value;
+          } finally {
+            await cdp.send('Runtime.releaseObject', { objectId: ctx.result.objectId }, sessionId).catch(() => {});
+          }
+        };
+        return await Promise.race([exec(), timeout]);
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+
     const adapterInfo = await evaluate(PROBE, { timeoutMs: 60000 });
     const verdict = validateAdapterInfo(adapterInfo, { allowSoftware });
     if (!verdict.ok) {
@@ -379,7 +410,7 @@ export async function launchBrowser({ mounts, allowSoftware = false, chromePath,
       err.adapterInfo = adapterInfo;
       throw err;
     }
-    return { url, adapterInfo, software: verdict.software, errors, evaluate, close, stderrTail: () => stderr.split('\n').slice(-30).join('\n') };
+    return { url, adapterInfo, software: verdict.software, errors, evaluate, callFunction, close, stderrTail: () => stderr.split('\n').slice(-30).join('\n') };
   } catch (e) {
     await close();
     if (e.code !== 'PARITY_ADAPTER_REJECTED') e.message += `\n--- browser stderr (tail) ---\n${stderr.split('\n').slice(-20).join('\n')}`;
