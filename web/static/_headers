@@ -6,11 +6,11 @@
   Strict-Transport-Security: max-age=31536000; includeSubDomains
 
 /
-  Cache-Control: public, max-age=0, must-revalidate
+  Cache-Control: no-cache, must-revalidate
   Link: </llms.txt>; rel="llms"
 
 /index.html
-  Cache-Control: public, max-age=0, must-revalidate
+  Cache-Control: no-cache, must-revalidate
   Link: </llms.txt>; rel="llms"
 
 /_app/immutable/*
@@ -20,7 +20,7 @@
   Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'none'
 
 /vendor/*
-  Cache-Control: public, max-age=0, must-revalidate
+  Cache-Control: no-cache, must-revalidate
 
 /llms.txt
   Content-Type: text/plain; charset=utf-8
