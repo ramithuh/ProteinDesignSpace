@@ -5,6 +5,7 @@ import { formatBioemu2LagNs } from '$lib/engine/bioemu2-constants';
 import { parseFixedPositionsAndChains } from '$lib/engine/mpnn-spec';
 import { LOCALFOLD_MODEL_OPTIONS, MPNN_VARIANT_OPTIONS, RFD4_BENCHMARK_OPTIONS } from '$lib/engine/registry';
 import { formatAdmetAiSummary } from '$lib/plugins/admet-ai/helpers';
+import { formatAimnet2Summary } from '$lib/plugins/aimnet2/helpers';
 import { formatStabDdgSummary } from '$lib/plugins/stab-ddg/helpers';
 import { formatPalmSummary } from '$lib/plugins/palm/helpers';
 import { formatAbLang2Summary } from '$lib/plugins/ablang2/helpers';
@@ -631,6 +632,8 @@ export function formatNodeParamSummary(
     }
     case 'admet-ai':
       return formatAdmetAiSummary(p);
+    case 'aimnet2':
+      return formatAimnet2Summary(p);
     case 'stab-ddg':
       return formatStabDdgSummary(p);
     case 'palm':

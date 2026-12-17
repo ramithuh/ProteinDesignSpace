@@ -1913,6 +1913,42 @@ export const MODEL_CARDS: Record<string, ModelCardSpec> = {
     ],
   },
 
+  'aimnet2-webgpu': {
+    id: 'aimnet2-webgpu',
+    adapterId: 'aimnet2',
+    displayName: 'AIMNet2 (wB97M-D3 MLIP)',
+    status: 'live',
+    activePrecisionId: 'fp32',
+    precisions: [
+      {
+        id: 'fp32',
+        label: 'FP32 (4× Ensemble)',
+        quantizationDetail:
+          '4-member AIMNet2 ωB97M-D3 ensemble (4 × 8.82 MB FP32 WGSL shards + 117.8 KB DFT-D3BJ table = 35.4 MB; FP64 energy totals, SAE, and DFT-D3 on CPU; analytic VJP forces in 1 GPU submit)',
+        approxSizeMB: 35.4,
+        parityVsPytorchFp32: {
+          metric: 'WebGPU 4-member ensemble vs live PyTorch FP32 (worst of 10 molecules, all 14 elements, Q ∈ {-1, 0, +1})',
+          value: 'max |ΔE| = 5.51e-6 eV · max |ΔF| = 6.92e-6 eV/Å · max |Δq| = 3.09e-7 e · max |Δσ_E| = 3.07e-6 eV',
+          scope: 'Aspirin, Pyridinium (+1), Acetate (-1), Glycine zwitterion, CFClBrI, Imatinib (N=68), B/Si/P/S/As/Se organoelements; L-BFGS relaxed aspirin |ΔE|=4.13e-6 eV, RMSD=1.32e-3 Å',
+          hardware: 'NVIDIA GB10 (ARM64), Chromium 153 (Dawn Vulkan)',
+        },
+        latencyHint: '~3.3 ms/step (m0) · ~6.6–10.9 ms/step (4× ens) · ~690 ms full 207-step aspirin L-BFGS',
+      },
+    ],
+    upstreamRepo: 'https://github.com/isayevlab/aimnetcentral',
+    upstreamCommit: 'isayevlab/aimnet2-wb97m-d3',
+    weightsRepo: 'https://huggingface.co/ramithuh/aimnet2-webgpu',
+    weightsRevision: 'b94a6f0bb7c1cd6662c2a55e275d2e52ebd45ed9',
+    license: 'MIT (isayevlab/aimnetcentral · WebGPU port ramithuh/denovo-webgpu-models)',
+    paperUrl: 'https://doi.org/10.1039/D4SC08572H',
+    citation:
+      'Anstine, D. M., Zubatyuk, R., & Isayev, O. (2025) AIMNet2: a neural network potential to meet your neutral, charged, organic, and elemental-organic needs, Chemical Science 16, 10228–10244.',
+    limitations: [
+      'Covers 14 elements (H, B, C, N, O, F, Si, P, S, Cl, As, Se, Br, I) across neutral and charged closed-shell molecules; transition metals and open-shell radicals are not supported.',
+      'Requires explicit hydrogens and accurate total net charge (structures missing hydrogens are rejected cleanly rather than returning polyradical energies).',
+    ],
+  },
+
   'stab-ddg-webgpu': {
     id: 'stab-ddg-webgpu',
     adapterId: 'stab-ddg',

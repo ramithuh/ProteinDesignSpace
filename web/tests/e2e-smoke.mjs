@@ -277,6 +277,7 @@ async function runSuiteForBrowser(browserName, baseUrl) {
         '/vendor/localfold/webgpu/esmfold2/fold.js',
         '/vendor/localfold/fold/rfd4p/index.js',
         '/vendor/admet-ai/webgpu/index.js',
+        '/vendor/aimnet2/index.js',
         '/vendor/stab-ddg/webgpu/index.js',
         '/vendor/palm/webgpu/index.js',
         '/vendor/ablang2/webgpu/index.js',

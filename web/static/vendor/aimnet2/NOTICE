@@ -1,0 +1,43 @@
+aimnet2-webgpu
+==============
+
+This project is an independent re-implementation (JavaScript + WGSL) of the
+AIMNet2 neural network potential. It contains no upstream source code, but it
+reproduces the upstream model architecture and consumes the upstream trained
+parameters, both of which are the work of the Isayev Lab.
+
+Model, architecture and reference implementation
+------------------------------------------------
+  AIMNet2 / aimnetcentral
+  https://github.com/isayevlab/aimnetcentral
+  (audited at commit 048d4008d802c57123491f9f24440e6e9d90a27f)
+  MIT License, Copyright (c) 2024, Roman Zubatyuk
+
+Trained weights (not redistributed in this git repository)
+----------------------------------------------------------
+  isayevlab/aimnet2-wb97m-d3 on Hugging Face
+  https://huggingface.co/isayevlab/aimnet2-wb97m-d3
+  revision 9f251a1400101048e2a71f4d28e3c5116bde18eb, license: MIT
+  Authors: Roman Zubatyuk, Olexandr Isayev and co-workers (Isayev Lab,
+  Carnegie Mellon University)
+
+  scripts/export_aimnet2.py converts those files, unmodified in value (FP32
+  network tensors, FP64 self-atomic energies), into the shard format read by
+  this runtime. Anyone redistributing the exported shards must keep the
+  upstream MIT notice with them.
+
+DFT-D3 reference data
+---------------------
+  aimnet/dftd3_data.pt from isayevlab/aimnetcentral (MIT). The C6 reference
+  values, covalent radii and r4/r2 expectation values originate from the
+  DFT-D3 work of S. Grimme, J. Antony, S. Ehrlich and H. Krieg,
+  J. Chem. Phys. 132, 154104 (2010), and the Becke-Johnson damping of
+  S. Grimme, S. Ehrlich and L. Goerigk, J. Comput. Chem. 32, 1456 (2011).
+  The D3 evaluation here follows the conventions of the NVIDIA
+  nvalchemi-toolkit-ops kernel that upstream AIMNet2 calls.
+
+Please cite
+-----------
+  D. Anstine, R. Zubatyuk, O. Isayev, "AIMNet2: A Neural Network Potential to
+  Meet your Neutral, Charged, Organic, and Elemental-Organic Needs",
+  Chemical Science (2025). https://doi.org/10.1039/D4SC08572H

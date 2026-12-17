@@ -57,6 +57,7 @@ export const ALLOWED_GPU_ADAPTER_IDS = new Set([
   'gnina',
   'cg2all',
   'admet-ai',
+  'aimnet2',
   'stab-ddg',
   'palm',
   'ablang2',

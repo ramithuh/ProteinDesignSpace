@@ -35,11 +35,12 @@ import { artiosPottsPlugin } from './artios-potts';
 import { protonPottsMpnnPlugin } from './proton-pottsmpnn';
 import { antifoldEsmif1Plugin } from './antifold-esmif1';
 
-// Batch 3D: scorers & dynamics (7)
+// Batch 3D: scorers & dynamics (8)
 import { thermompnnPlugin } from './thermompnn';
 import { esmcPlugin } from './esmc';
 import { dyna1Plugin } from './dyna1';
 import { admetAiPlugin } from './admet-ai';
+import { aimnet2Plugin } from './aimnet2';
 import { stabDdgPlugin } from './stab-ddg';
 import { palmPlugin } from './palm';
 import { ablang2Plugin } from './ablang2';
@@ -56,7 +57,7 @@ import { genie3Plugin } from './genie3';
 import { localfoldAf2Plugin } from './localfold-af2';
 
 /**
- * All 37 native Layer 3 ModelPlugins (zero legacy-bridged adapters remain!).
+ * All 38 native Layer 3 ModelPlugins (zero legacy-bridged adapters remain!).
  */
 export const NATIVE_PLUGINS: readonly ModelPlugin[] = [
   // 7 cpu-ts utilities
@@ -87,11 +88,12 @@ export const NATIVE_PLUGINS: readonly ModelPlugin[] = [
   artiosPottsPlugin,
   protonPottsMpnnPlugin,
   antifoldEsmif1Plugin,
-  // 7 scorers & dynamics
+  // 8 scorers & dynamics
   thermompnnPlugin,
   esmcPlugin,
   dyna1Plugin,
   admetAiPlugin,
+  aimnet2Plugin,
   stabDdgPlugin,
   palmPlugin,
   ablang2Plugin,

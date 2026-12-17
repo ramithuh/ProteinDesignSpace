@@ -90,6 +90,8 @@ web/static/vendor/artios-backbone/weights/
 web/static/vendor/proton-pottsmpnn/weights/
 !web/static/vendor/admet-ai/
 web/static/vendor/admet-ai/weights/
+!web/static/vendor/aimnet2/
+web/static/vendor/aimnet2/weights/
 !web/static/vendor/stab-ddg/
 web/static/vendor/stab-ddg/weights/
 !web/static/vendor/palm/

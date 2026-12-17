@@ -68,7 +68,7 @@ describe('engine/catalog & biologist terminology', () => {
     const groupedIds = CATALOG_STAGE_GROUPS.flatMap((g) => g.ids);
     expect(new Set(groupedIds)).toEqual(new Set(Object.keys(ADAPTER_REGISTRY)));
     expect(CATALOG_ITEMS).toHaveLength(Object.keys(ADAPTER_REGISTRY).length);
-    expect(CATALOG_ITEMS).toHaveLength(37);
+    expect(CATALOG_ITEMS).toHaveLength(38);
     expect(ADAPTER_REGISTRY['structure-compare']).toBeDefined();
     expect(ADAPTER_REGISTRY.rfdiffusion).toBeDefined();
     expect(ADAPTER_REGISTRY.rfd3).toBeDefined();
@@ -237,6 +237,7 @@ describe('engine/catalog & biologist terminology', () => {
       'dyna1',
       'gnina',
       'admet-ai',
+      'aimnet2',
     ]);
 
     const evalCat = CATALOG_CATEGORIES.find((c) => c.id === 'evaluation')!;

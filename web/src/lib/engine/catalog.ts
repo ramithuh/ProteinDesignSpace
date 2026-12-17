@@ -97,7 +97,7 @@ export const CATALOG_STAGE_GROUPS: { title: string; ids: string[] }[] = [
   },
   { title: 'Structure Prediction', ids: ['localfold-af2'] },
   { title: 'Refinement / Backmapping', ids: ['pulchra', 'cg2all'] },
-  { title: 'Property Prediction', ids: ['thermompnn', 'esmc', 'dyna1', 'gnina', 'admet-ai', 'stab-ddg', 'palm', 'ablang2'] },
+  { title: 'Property Prediction', ids: ['thermompnn', 'esmc', 'dyna1', 'gnina', 'admet-ai', 'aimnet2', 'stab-ddg', 'palm', 'ablang2'] },
   { title: 'Evaluation', ids: ['top-k-filter', 'code-transform', 'designability-scorer', 'structure-compare'] },
 ];
 
@@ -130,6 +130,7 @@ export const CONCISE_BLOCK_ROLES: Record<string, string> = {
   dyna1: 'Millisecond conformational exchange & flexibility prediction (ESM-3 + Dyna-1)',
   gnina: '3D CNN protein–ligand docking score, pocket attribution & pose minimization (GNINA 1.3)',
   'admet-ai': '41-endpoint small-molecule ADMET profiling from SMILES (Chemprop v2 D-MPNN ensemble)',
+  aimnet2: 'DFT-accurate (ωB97M-D3) MLIP energies, forces, partial charges & ligand relaxation (AIMNet2)',
   'stab-ddg': 'Protein–protein binding affinity & monomer folding ΔΔG via Monte Carlo ProteinMPNN',
   palm: 'Sequence & per-residue amyloidogenicity / aggregation propensity (5-fold LightAttention over ESM-2 8M)',
   ablang2: 'Paired antibody (VH|VL) & TCR (α|β) language model: CDR LLR, residue restoration, naturalness & embeddings',
@@ -1190,6 +1191,7 @@ export const CATALOG_CATEGORIES: CatalogCategory[] = [
     const dy = ADAPTER_REGISTRY.dyna1;
     const gn = ADAPTER_REGISTRY.gnina;
     const ad = ADAPTER_REGISTRY['admet-ai'];
+    const am2 = ADAPTER_REGISTRY.aimnet2;
     const sd = ADAPTER_REGISTRY['stab-ddg'];
     const pl = ADAPTER_REGISTRY.palm;
     const a2 = ADAPTER_REGISTRY.ablang2;
@@ -1266,15 +1268,24 @@ export const CATALOG_CATEGORIES: CatalogCategory[] = [
         searchBlob:
           `${ad.id} ${ad.shortName} ${ad.displayName} ${CONCISE_BLOCK_ROLES['admet-ai']} admet admet-ai chemprop dmpnn smiles small molecule toxicity solubility bbb herg pk pharmacokinetics property`.toLowerCase(),
       },
+      {
+        key: 'aimnet2',
+        label: am2.displayName,
+        subtitle: CONCISE_BLOCK_ROLES.aimnet2,
+        meta: `~${am2.approxWeightsMB} MB · MIT`,
+        insert: { adapterId: 'aimnet2', label: 'AIMNet2' },
+        searchBlob:
+          `${am2.id} ${am2.shortName} ${am2.displayName} ${CONCISE_BLOCK_ROLES.aimnet2} aimnet aimnet2 mlip dft wb97m isayev quantum energy forces charges dipole strain relax minimize lbfgs fire conformer sdf xyz ligand small molecule property`.toLowerCase(),
+      },
     ];
-    const subGroups: CatalogSubGroup[] = [{ title: 'Stability, Binding, Fitness, Amyloid, Dynamics, Docking & ADMET', items }];
-    const identityBlob = 'property prediction properties biophysical stability binding fitness antibody amyloid aggregation dynamics flexibility docking ligand affinity admet smiles toxicity ddg llr nmr vina cnn';
+    const subGroups: CatalogSubGroup[] = [{ title: 'Stability, Binding, Fitness, Amyloid, Dynamics, Docking, ADMET & MLIP', items }];
+    const identityBlob = 'property prediction properties biophysical stability binding fitness antibody amyloid aggregation dynamics flexibility docking ligand affinity admet smiles toxicity ddg llr nmr vina cnn aimnet2 mlip dft quantum';
     const searchBlob = `${identityBlob} ${items.map((i) => i.searchBlob).join(' ')}`;
     return {
       id: 'property-prediction',
       title: 'Property Prediction',
       stage: 'score',
-      subtitle: 'ThermoMPNN, StaB-ddG, ESM-C, AbLang2, PALM, Dyna-1, GNINA & ADMET-AI',
+      subtitle: 'ThermoMPNN, StaB-ddG, ESM-C, AbLang2, PALM, Dyna-1, GNINA, ADMET-AI & AIMNet2',
       countLabel: `${items.length}`,
       footnote: 'Runs locally over WebGPU — stability, binding ΔΔG, antibody/PLM fitness, amyloid, dynamics, docking & small-molecule ADMET',
       subGroups,
