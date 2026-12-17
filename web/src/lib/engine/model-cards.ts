@@ -40,6 +40,7 @@ export interface ModelCardSpec {
   upstreamCommit?: string;
   weightsRepo?: string;
   weightsRevision?: string;
+  paperUrl?: string;
   license: string;
   citation: string;
   limitations: string[];
@@ -70,9 +71,21 @@ export const HOSTED_PORT_CARD_IDS = [
 
 interface LocalFoldCheckpointMeta {
   weightsRevision: string;
+  weightsRepo?: string;
   quantizationDetail: string;
   familyNote: string;
+  citation: string;
+  paperUrl?: string;
+  parityVsPytorchFp32?: ParityMeasurement;
+  clearCaveat?: boolean;
 }
+
+const AF2_MONOMER_CITATION =
+  'Jumper, J. et al. (2021) "Highly accurate protein structure prediction with AlphaFold", Nature 596, 583–589. WebGPU runtime: Ovchinnikov, S. (sokrypton/localfold).';
+const AF2_MONOMER_PAPER = 'https://www.nature.com/articles/s41586-021-03819-2';
+const AF2_MULTIMER_CITATION =
+  'Evans, R. et al. (2022) "Protein complex prediction with AlphaFold-Multimer", bioRxiv. WebGPU runtime: Ovchinnikov, S. (sokrypton/localfold).';
+const AF2_MULTIMER_PAPER = 'https://www.biorxiv.org/content/10.1101/2021.10.04.463034v2';
 
 const LOCALFOLD_CHECKPOINT_META: Record<string, LocalFoldCheckpointMeta> = {
   monomer: {
@@ -80,114 +93,163 @@ const LOCALFOLD_CHECKPOINT_META: Record<string, LocalFoldCheckpointMeta> = {
     quantizationDetail: '5-bit (INT5) quantized AlphaFold2 Model 1 (pTM) weights (~97 MB)',
     familyNote:
       'AF2 Monomer Model 1 (CC-BY-4.0): protein-only monomer predictor with template embedder; multi-chain ipTM from monomer weights is an approximation.',
+    citation: AF2_MONOMER_CITATION,
+    paperUrl: AF2_MONOMER_PAPER,
   },
   'monomer-2': {
     weightsRevision: '8a8aa55554b7',
     quantizationDetail: 'INT5 base Model 1 + ~43 MB delta bundle (~140 MB combined; within 0.01 Å of standalone on 5CAJ)',
     familyNote:
       'AF2 Monomer Model 2 (CC-BY-4.0): loaded as a delta on Model 1; protein-only monomer predictor.',
+    citation: AF2_MONOMER_CITATION,
+    paperUrl: AF2_MONOMER_PAPER,
   },
   'monomer-3': {
     weightsRevision: '8a8aa55554b7',
     quantizationDetail: 'INT5 base Model 1 + ~43 MB template-free delta bundle (~140 MB combined)',
     familyNote:
       'AF2 Monomer Model 3 (CC-BY-4.0): template-free checkpoint (67 template embedder tensors absent); protein-only.',
+    citation: AF2_MONOMER_CITATION,
+    paperUrl: AF2_MONOMER_PAPER,
   },
   'monomer-4': {
     weightsRevision: '8a8aa55554b7',
     quantizationDetail: 'INT5 base Model 1 + ~43 MB template-free delta bundle (~140 MB combined)',
     familyNote:
       'AF2 Monomer Model 4 (CC-BY-4.0): template-free checkpoint; LocalFold avoids 2-bit deltas because they cost ~24 pLDDT points in single-sequence mode.',
+    citation: AF2_MONOMER_CITATION,
+    paperUrl: AF2_MONOMER_PAPER,
   },
   'monomer-5': {
     weightsRevision: '8a8aa55554b7',
     quantizationDetail: 'INT5 base Model 1 + ~43 MB template-free delta bundle (~140 MB combined)',
     familyNote:
       'AF2 Monomer Model 5 (CC-BY-4.0): template-free checkpoint; protein-only monomer predictor.',
+    citation: AF2_MONOMER_CITATION,
+    paperUrl: AF2_MONOMER_PAPER,
   },
   multimer: {
     weightsRevision: 'b61b5a3ed564',
     quantizationDetail: '5-bit (INT5) quantized AlphaFold2-Multimer v3 Model 1 weights (~74 MB)',
     familyNote:
       'AF2-Multimer v3 Model 1 (CC-BY-4.0): native protein-protein complex predictor (ipTM + chain-pair pTM); protein chains only (no ligands or nucleic acids).',
+    citation: AF2_MULTIMER_CITATION,
+    paperUrl: AF2_MULTIMER_PAPER,
   },
   'multimer-2': {
     weightsRevision: 'e960ea140c77',
     quantizationDetail: 'INT5 Multimer Model 1 + ~44 MB delta bundle (~118 MB combined)',
     familyNote:
       'AF2-Multimer v3 Model 2 (CC-BY-4.0): protein complex predictor loaded as a delta on Multimer Model 1; no ligand or nucleic acid support.',
+    citation: AF2_MULTIMER_CITATION,
+    paperUrl: AF2_MULTIMER_PAPER,
   },
   'multimer-3': {
     weightsRevision: 'e960ea140c77',
     quantizationDetail: 'INT5 Multimer Model 1 + ~44 MB delta bundle (~118 MB combined)',
     familyNote:
       'AF2-Multimer v3 Model 3 (CC-BY-4.0): protein complex predictor loaded as a delta on Multimer Model 1; no ligand or nucleic acid support.',
+    citation: AF2_MULTIMER_CITATION,
+    paperUrl: AF2_MULTIMER_PAPER,
   },
   'multimer-4': {
     weightsRevision: 'e960ea140c77',
     quantizationDetail: 'INT5 Multimer Model 1 + ~44 MB delta bundle (~118 MB combined)',
     familyNote:
       'AF2-Multimer v3 Model 4 (CC-BY-4.0): protein complex predictor loaded as a delta on Multimer Model 1; no ligand or nucleic acid support.',
+    citation: AF2_MULTIMER_CITATION,
+    paperUrl: AF2_MULTIMER_PAPER,
   },
   'multimer-5': {
     weightsRevision: 'e960ea140c77',
     quantizationDetail: 'INT5 Multimer Model 1 + ~44 MB delta bundle (~118 MB combined)',
     familyNote:
       'AF2-Multimer v3 Model 5 (CC-BY-4.0): protein complex predictor loaded as a delta on Multimer Model 1; no ligand or nucleic acid support.',
+    citation: AF2_MULTIMER_CITATION,
+    paperUrl: AF2_MULTIMER_PAPER,
   },
   rosettafold3: {
     weightsRevision: '5e5d29485700',
     quantizationDetail: '446 tensors at INT5 across 16 shards (~266 MB); AF3-class diffusion trunk + confidence head',
     familyNote:
       'RoseTTAFold3 / RF3 (BSD-3-Clause, Baker Lab / RosettaCommons): all-atom AF3-class diffusion supporting proteins, DNA, RNA, and CCD ligands (upstream 6MRR check: 1.68 Å RMSD, TM 0.911, pLDDT 81.5).',
+    citation:
+      'Corley, N. et al. (2025) "Accelerating biomolecular modeling with atomistic RoseTTAFold3", Baker Lab / RosettaCommons. WebGPU runtime: Ovchinnikov, S. (sokrypton/localfold).',
   },
   boltz2: {
     weightsRevision: '651a25ba8a57',
     quantizationDetail: '442 tensors at INT5 across 8 shards (~364 MB); 384-ch trunk, 768-ch diffusion conditioning, 8-block confidence head',
     familyNote:
       'Boltz-2 (MIT): all-atom AF3-class diffusion supporting proteins, DNA, RNA, and CCD ligands with an 8-block confidence head.',
+    citation:
+      'Passaro, S. et al. (2025) "Boltz-2: Towards Accurate and Efficient Binding Affinity Prediction", bioRxiv. WebGPU runtime: Ovchinnikov, S. (sokrypton/localfold).',
+    paperUrl: 'https://www.biorxiv.org/content/10.1101/2025.06.14.659707v1',
   },
   openbind0: {
     weightsRevision: '71ece3571b80',
     quantizationDetail: 'INT5 quantized OpenBind-0 (OpenFold3 v0.5.0) AF3-class weights (~265 MB)',
     familyNote:
       'OpenBind-0 / OpenFold3 v0.5.0 (Apache-2.0): permissive all-atom AF3-class predictor (protein, DNA, RNA, CCD ligands) without AlphaFold 3 non-commercial restrictions.',
+    citation:
+      'OpenFold Consortium (2025) "OpenFold3 / OpenBind-0 (v0.5.0)", Apache-2.0. WebGPU runtime: Ovchinnikov, S. (sokrypton/localfold).',
   },
   protenix2: {
     weightsRevision: '068c905dfb0f',
     quantizationDetail: '404 tensors at INT5 across 8 shards (~334 MB); concatenated template pair projection',
     familyNote:
       'Protenix-v2 (Apache-2.0, ByteDance): all-atom AF3-class diffusion supporting proteins, nucleic acids, and CCD ligands.',
+    citation:
+      'ByteDance AML AI4Science Team (2025) "Protenix: Advancing Structure Prediction Through a Comprehensive AlphaFold3 Reproduction", bioRxiv. WebGPU runtime: Ovchinnikov, S. (sokrypton/localfold).',
   },
   opendde: {
     weightsRevision: '068c905dfb0f',
     quantizationDetail: '481 tensors (655.8M params) at INT5 across 12 shards (~473 MB); residue trunk + backbone/sidechain diffusion tokens',
     familyNote:
       'OpenDDE (Apache-2.0, Aureka Research): independent AF3-class implementation with two token spaces (upstream 6MRR check: 1.68 Å RMSD, TM 0.865).',
+    citation:
+      'Aureka Research (2026) "OpenDDE", Apache-2.0. WebGPU runtime: Ovchinnikov, S. (sokrypton/localfold).',
   },
   mol1: {
     weightsRevision: '32ffc3c1e4fb',
     quantizationDetail: '441 tensors at INT5 group-32 across 32 shards (~510 MB); trunk single transition2 retained in FP32 to prevent pLDDT collapse',
     familyNote:
       'Mol-1 (Apache-2.0, Molence Bio): 448-channel pair AF3-class model with 8 PairMixer blocks; keeps trunk single transition2 in FP32 for confidence calibration.',
+    citation:
+      'Molence Bio (2026) "Mol-1", Apache-2.0. WebGPU runtime: Ovchinnikov, S. (sokrypton/localfold).',
   },
   nucleo1: {
     weightsRevision: '6afda3104a49',
-    quantizationDetail: '484 tensors (294 INT5 group-32 + 190 FP32 norms/biases) across 16 shards (~278.0 MiB) hosted at ramithuh/nucleo1-webgpu (model-nucleo1-cond-int5)',
+    weightsRepo: 'https://huggingface.co/ramithuh/nucleo1-webgpu',
+    quantizationDetail: '484 tensors (293 INT5 group-32 + 191 FP32 norms/biases/conditioning) across 16 shards (~278.0 MiB) hosted at ramithuh/nucleo1-webgpu (model-nucleo1-cond-int5)',
     familyNote:
       "Nucleo nucleo_post_casp v1.0.3 (Apache-2.0, Stanford Das Lab / HHMI Janelia / NVIDIA; Protenix v1.0.0 backbone by ByteDance): RNA & RNA–protein/DNA/ligand 3D co-folding with US-align RNA ptm_rna confidence, ContactMapModule dot-bracket secondary structure (incl. pseudoknots), and RnaTemplateEmbedder RNA C1' 3D templates.",
+    citation:
+      'Joshi, C. K., Porebski, P. J., Lee, Y., Zouinkhi, M., Anand, R., Gao, S. M., ..., & Das, R. (2026) "Improved global accuracy in RNA structure prediction with Nucleo", bioRxiv (doi:10.64898/2026.12.07.771142). Builds on Protenix (ByteDance) & LocalFold WebGPU runtime (Ovchinnikov, S.).',
+    paperUrl: 'https://www.biorxiv.org/content/10.64898/2026.12.07.771142v1',
+    parityVsPytorchFp32: {
+      metric: 'WebGPU FP32 & INT5-g32 vs PyTorch FP32 (nucleo_post_casp.pt)',
+      value: "4.18e-2 INT5-g32 trunk relRMS (FP32 seams 1e-8–8.8e-6; 14/14 WC pairs, C1' lDDT 0.926–0.996)",
+      scope: "4 core + 6 conditioning targets (hairpin, RNA MSA, homodimer+Mg, protein+RNA, dot-bracket SS, pseudoknot, RNA C1' templates); 10 recycles / 200 steps",
+      hardware: 'NVIDIA GB10 WebGPU (f32 / f16 / int5-g32)',
+    },
+    clearCaveat: true,
   },
   intellifold2: {
     weightsRevision: '6634c1398a78',
     quantizationDetail: '406 tensors at INT5 across 40 shards (~612 MB); 512-ch trunk pair, 256-ch template stack',
     familyNote:
       'IntelliFold-2 (Apache-2.0, intelligenAI): wide-pair (512-ch) all-atom AF3-class model with highest download size (~612 MB).',
+    citation:
+      'IntelliGenAI (2025) "IntelliFold-2", Apache-2.0. WebGPU runtime: Ovchinnikov, S. (sokrypton/localfold).',
   },
   af3: {
     weightsRevision: '71ece3571b80',
     quantizationDetail: 'INT5 quantized AlphaFold 3 trunk, diffusion head & confidence head (~265 MB)',
     familyNote:
       'AlphaFold 3 (Google DeepMind Non-Commercial / Prohibited Use Policy): all-atom diffusion; strictly non-commercial use only (use OpenBind-0 or Boltz-2 for permissive commercial licensing).',
+    citation:
+      'Abramson, J. et al. (2024) "Accurate structure prediction of biomolecular interactions with AlphaFold 3", Nature 630, 493–500. WebGPU runtime: Ovchinnikov, S. (sokrypton/localfold).',
+    paperUrl: 'https://www.nature.com/articles/s41586-024-07487-w',
   },
 };
 
@@ -2095,10 +2157,23 @@ export function getLegacyModelCardForAdapter(
         resolved.precisions[0].approxSizeMB = opt.approxMB;
         if (meta) {
           resolved.precisions[0].quantizationDetail = meta.quantizationDetail;
+          if (meta.parityVsPytorchFp32) {
+            resolved.precisions[0].parityVsPytorchFp32 = { ...meta.parityVsPytorchFp32 };
+          }
+          if (meta.clearCaveat) {
+            delete resolved.precisions[0].caveat;
+          }
         }
       }
       if (meta) {
         resolved.weightsRevision = meta.weightsRevision;
+        if (meta.weightsRepo) {
+          resolved.weightsRepo = meta.weightsRepo;
+        }
+        resolved.citation = meta.citation;
+        if (meta.paperUrl) {
+          resolved.paperUrl = meta.paperUrl;
+        }
         resolved.limitations = [meta.familyNote, ...resolved.limitations];
       }
     }

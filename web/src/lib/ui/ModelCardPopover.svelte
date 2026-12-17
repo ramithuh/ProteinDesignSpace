@@ -419,6 +419,22 @@
                 </span>
               </div>
 
+              {#if card.paperUrl}
+                <div class="mc-prov-row">
+                  <span class="mc-prov-key">Paper</span>
+                  <span class="mc-prov-val">
+                    <a
+                      href={card.paperUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="mc-link"
+                    >
+                      {repoLabel(card.paperUrl)} ↗
+                    </a>
+                  </span>
+                </div>
+              {/if}
+
               <div class="mc-prov-row">
                 <span class="mc-prov-key">Citation</span>
                 <span class="mc-prov-val mc-citation">{card.citation}</span>
