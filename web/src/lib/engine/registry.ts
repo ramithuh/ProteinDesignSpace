@@ -5033,9 +5033,9 @@ export const WORKFLOW_PRESETS: PresetDefinition[] = [
         {
           id: 'rec',
           adapterId: 'pdb-input',
-          label: 'Abl Kinase (1IEP)',
+          label: 'Abl Kinase (1IEP · Chain A)',
           position: { x: 40, y: 80 },
-          params: { mode: 'pdb-id', pdbId: '1IEP' },
+          params: { mode: 'pdb-id', pdbId: '1IEP', cropSegments: 'A, A:STI' },
         },
         {
           id: 'mol',
