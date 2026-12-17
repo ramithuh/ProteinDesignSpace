@@ -2615,6 +2615,7 @@
   }
 
   .placeholder-box {
+    box-sizing: border-box;
     padding: 20px 12px;
     text-align: center;
     font-size: 12px;
