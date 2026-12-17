@@ -281,6 +281,7 @@ async function runSuiteForBrowser(browserName, baseUrl) {
         '/vendor/stab-ddg/webgpu/index.js',
         '/vendor/palm/webgpu/index.js',
         '/vendor/ablang2/webgpu/index.js',
+        '/vendor/idpfold2/src/index.js',
       ];
       const results = [];
       for (const ep of entrypoints) {

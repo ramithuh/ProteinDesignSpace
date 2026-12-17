@@ -61,6 +61,7 @@ export const ALLOWED_GPU_ADAPTER_IDS = new Set([
   'stab-ddg',
   'palm',
   'ablang2',
+  'idpfold2',
 ]);
 
 /**

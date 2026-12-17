@@ -52,13 +52,14 @@ import { gninaPlugin } from './gnina';
 // Batch 3G: structure reconstruction (1)
 import { cg2allPlugin } from './cg2all';
 
-// Batch 3F: conditioned generators & multi-checkpoint folder (3)
+// Batch 3F: conditioned generators & multi-checkpoint folder (4)
 import { rfd4ProteinaPlugin } from './rfd4-proteina';
 import { genie3Plugin } from './genie3';
 import { localfoldAf2Plugin } from './localfold-af2';
+import { idpfold2Plugin } from './idpfold2';
 
 /**
- * All 38 native Layer 3 ModelPlugins (zero legacy-bridged adapters remain!).
+ * All 40 native Layer 3 ModelPlugins (zero legacy-bridged adapters remain!).
  */
 export const NATIVE_PLUGINS: readonly ModelPlugin[] = [
   // 8 cpu-ts utilities
@@ -103,10 +104,11 @@ export const NATIVE_PLUGINS: readonly ModelPlugin[] = [
   gninaPlugin,
   // 1 Cα → all-atom backmapping
   cg2allPlugin,
-  // 3 complex conditioned generators & multi-checkpoint folder
+  // 4 complex conditioned generators & structure/ensemble folders
   rfd4ProteinaPlugin,
   genie3Plugin,
   localfoldAf2Plugin,
+  idpfold2Plugin,
 ];
 
 /**

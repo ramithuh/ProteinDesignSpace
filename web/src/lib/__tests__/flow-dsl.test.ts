@@ -30,9 +30,9 @@ import type { AdapterManifest } from '$lib/engine/types';
 describe('engine/flow-dsl', () => {
   it('resolves all 37 canonical adapter IDs, all 37 immutable short codes, and LLM aliases without collisions', () => {
     const adapterIds = Object.keys(ADAPTER_REGISTRY).sort();
-    expect(adapterIds).toHaveLength(39);
+    expect(adapterIds).toHaveLength(40);
     expect(Object.keys(ADAPTER_TO_SHORT).sort()).toEqual(adapterIds);
-    expect(new Set(Object.values(ADAPTER_TO_SHORT)).size).toBe(39);
+    expect(new Set(Object.values(ADAPTER_TO_SHORT)).size).toBe(40);
 
     for (const adapterId of adapterIds) {
       const short = ADAPTER_TO_SHORT[adapterId];

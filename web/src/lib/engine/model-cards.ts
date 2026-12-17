@@ -1949,6 +1949,43 @@ export const MODEL_CARDS: Record<string, ModelCardSpec> = {
     ],
   },
 
+  'idpfold2-webgpu': {
+    id: 'idpfold2-webgpu',
+    adapterId: 'idpfold2',
+    displayName: 'IDPFold2 (Ensemble)',
+    status: 'live',
+    activePrecisionId: 'int8',
+    precisions: [
+      {
+        id: 'int8',
+        label: 'INT8 (Shared ESM-2 650M + MoE Trunk)',
+        quantizationDetail:
+          'Per-row symmetric INT8 on large 2D linear weights, FP32 norms/biases/router/registers/embeddings/ODE state: shared ramithuh/esm2-650m-webgpu (33 shards, 622.5 MiB) + ramithuh/idpfold2-webgpu (21 shards, 317.9 MiB) = 940.4 MiB total; ESM-2 disposed before trunk load (peak VRAM 624.6 MiB).',
+        approxSizeMB: 940.4,
+        parityVsPytorchFp32: {
+          metric: 'WebGPU INT8 vs PyTorch INT8 / FP32 (Aβ40 L=40 monomer, homodimer L=80, 4mvl L=228 multimer; 200 Euler steps)',
+          value: '1-step relRMS 5.6e-7–3.0e-6 (vs INT8) · 200-step Cα RMSD 1.3e-5–4.0e-4 Å (vs INT8) / 0.040–0.252 Å (vs FP32)',
+          scope: 'ESM-2 abeta40 relRMS 2.3e-6 vs INT8 (8.9e-3 vs FP32); Rg 17.17 Å (abeta40), 12.53 Å (homodimer), 16.55 Å (4mvl); mean Cα–Cα 3.80–3.82 Å; 0 NaNs; 0 B VRAM leaked',
+          hardware: 'NVIDIA GB10 (ARM64), Chromium 153 (Dawn Vulkan)',
+        },
+        latencyHint: 'ESM-2 39 ms (L=40) · 200-step sampling 3.66 s (L=40), 5.72 s (L=80), 16.98 s (L=228) on GB10',
+      },
+    ],
+    upstreamRepo: 'https://github.com/Junjie-Zhu/IDPFold2',
+    upstreamCommit: 'be66d6ea280e',
+    weightsRepo: 'https://huggingface.co/ramithuh/idpfold2-webgpu',
+    weightsRevision: 'e4ebdb238223',
+    license: 'MIT (code: Junjie-Zhu/IDPFold2, Meta ESM-2 650M, ramithuh/denovo-webgpu-models) · CC BY 4.0 (weights: Zenodo 10.5281/zenodo.18239595)',
+    paperUrl: 'https://doi.org/10.1038/s41586-026-11440-4',
+    citation:
+      'Zhu, J., von Bülow, S., Liu, H., Lindorff-Larsen, K., & Chen, H.-F. (2026) Conformational ensemble prediction for multidomain proteins and complexes, Nature. ESM-2 650M: Lin et al. (2023) Science 379, 1123–1130.',
+    limitations: [
+      'Outputs Cα-only conformational ensembles (chain into CG2All or PULCHRA for all-atom reconstruction).',
+      'Supports canonical 20 amino acids only (no X/B/U/Z/O); separate multimer chains with ":" or "/".',
+      'Shared ESM-2 650M encoder shards are fetched from ramithuh/esm2-650m-webgpu@327750502979 and cached in browser OPFS (~622.5 MiB) alongside the 317.9 MiB IDPFold2 trunk.',
+    ],
+  },
+
   'stab-ddg-webgpu': {
     id: 'stab-ddg-webgpu',
     adapterId: 'stab-ddg',

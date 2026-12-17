@@ -33,6 +33,7 @@ import { MOLECULE_INPUT_MANIFEST } from '../plugins/molecule-input/manifest';
 import { STAB_DDG_MANIFEST } from '../plugins/stab-ddg/manifest';
 import { PALM_MANIFEST } from '../plugins/palm/manifest';
 import { ABLANG2_MANIFEST } from '../plugins/ablang2/manifest';
+import { IDPFOLD2_MANIFEST } from '../plugins/idpfold2/manifest';
 
 export interface Rfd4BenchmarkMeta {
   id: string;
@@ -4600,6 +4601,7 @@ export const ADAPTER_REGISTRY: Record<string, AdapterManifest> = {
   'stab-ddg': STAB_DDG_MANIFEST,
   palm: PALM_MANIFEST,
   ablang2: ABLANG2_MANIFEST,
+  idpfold2: IDPFOLD2_MANIFEST,
 };
 
 export interface PresetDefinition {

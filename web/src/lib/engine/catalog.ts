@@ -95,7 +95,7 @@ export const CATALOG_STAGE_GROUPS: { title: string; ids: string[] }[] = [
     title: 'Sequence Design',
     ids: ['web-protein-mpnn', 'ligandmpnn', 'lasermpnn', 'artios-potts', 'proton-pottsmpnn', 'antifold-esmif1', 'evodiff'],
   },
-  { title: 'Structure Prediction', ids: ['localfold-af2'] },
+  { title: 'Structure Prediction', ids: ['localfold-af2', 'idpfold2'] },
   { title: 'Refinement / Backmapping', ids: ['pulchra', 'cg2all'] },
   { title: 'Property Prediction', ids: ['thermompnn', 'esmc', 'dyna1', 'gnina', 'admet-ai', 'aimnet2', 'stab-ddg', 'palm', 'ablang2'] },
   { title: 'Evaluation', ids: ['top-k-filter', 'code-transform', 'designability-scorer', 'structure-compare'] },
@@ -126,6 +126,7 @@ export const CONCISE_BLOCK_ROLES: Record<string, string> = {
   'antifold-esmif1': 'Antibody CDR (AntiFold) & general protein inverse folding (ESM-IF1)',
   evodiff: 'MSA-free discrete sequence diffusion & masked sequence inpainting (OA-DM 38M)',
   'localfold-af2': 'Predict 3D structures (AlphaFold2, RF3, Boltz-2, AlphaFold 3 & more)',
+  idpfold2: 'Cα conformational ensembles of IDPs, multidomain proteins & complexes (ESM-2 650M + MoE flow matching)',
   thermompnn: 'Full L×20 site-saturation ΔΔG stability scan & B-factor painting',
   esmc: 'ESM-C 300M zero-shot L×20 LLR fitness heatmap, naturalness & masked fill',
   dyna1: 'Millisecond conformational exchange & flexibility prediction (ESM-3 + Dyna-1)',
@@ -1179,17 +1180,33 @@ export const CATALOG_CATEGORIES: CatalogCategory[] = [
   })(),
   (() => {
     const lf = buildSubGroupsForAdapter('localfold-af2');
-    const total = lf.subGroups.reduce((a, g) => a + g.items.length, 0);
-    const identityBlob = 'structure prediction folding fold localfold predict';
-    const searchBlob = `${identityBlob} ${lf.subGroups.flatMap((g) => [g.title.toLowerCase(), ...g.items.map((i) => i.searchBlob)]).join(' ')}`;
+    const idp2 = ADAPTER_REGISTRY.idpfold2;
+    const idpSubGroup: CatalogSubGroup = {
+      title: 'IDPFold2 (Disordered & Complex Ensembles)',
+      items: [
+        {
+          key: 'idpfold2',
+          label: idp2.displayName,
+          subtitle: CONCISE_BLOCK_ROLES.idpfold2,
+          meta: `~${idp2.approxWeightsMB} MB · CC BY 4.0 / MIT`,
+          insert: { adapterId: 'idpfold2', label: 'IDPFold2' },
+          searchBlob:
+            `${idp2.id} ${idp2.shortName} ${idp2.displayName} ${CONCISE_BLOCK_ROLES.idpfold2} idpfold idpfold2 idp intrinsically disordered protein conformational ensemble multidomain complex multimer esm2 flow matching moe nature 2026 ca trace`.toLowerCase(),
+        },
+      ],
+    };
+    const subGroups = [...lf.subGroups, idpSubGroup];
+    const total = subGroups.reduce((a, g) => a + g.items.length, 0);
+    const identityBlob = 'structure prediction folding fold localfold idpfold2 idp ensemble predict';
+    const searchBlob = `${identityBlob} ${subGroups.flatMap((g) => [g.title.toLowerCase(), ...g.items.map((i) => i.searchBlob)]).join(' ')}`;
     return {
       id: 'prediction',
       title: 'Structure Prediction',
       stage: 'fold',
-      subtitle: 'AlphaFold2, RoseTTAFold3, Boltz-2, AlphaFold 3…',
+      subtitle: 'AlphaFold2, RoseTTAFold3, Boltz-2, AlphaFold 3, IDPFold2…',
       countLabel: `${total}`,
-      footnote: 'Powered by LocalFold (sokrypton/localfold)',
-      subGroups: lf.subGroups,
+      footnote: 'Powered by LocalFold (sokrypton/localfold) & IDPFold2 (denovo-webgpu-models)',
+      subGroups,
       identityBlob,
       searchBlob,
     };

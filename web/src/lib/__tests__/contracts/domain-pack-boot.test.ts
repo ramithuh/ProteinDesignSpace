@@ -40,13 +40,13 @@ describe('Phase 2 contract: @domain/protein-biopolymer DomainPack & live 26-plug
     }
 
     const plugins = defaultPluginRegistry.listPlugins();
-    expect(plugins).toHaveLength(39);
+    expect(plugins).toHaveLength(40);
     expect(plugins.map((p) => p.id).sort()).toEqual(Object.keys(ADAPTER_REGISTRY).sort());
 
-    // Short codes are bijective across all 39 plugins
+    // Short codes are bijective across all 40 plugins
     const { adapterToShort, shortToAdapter } = defaultPluginRegistry.getShortCodeMaps();
-    expect(Object.keys(adapterToShort)).toHaveLength(39);
-    expect(Object.keys(shortToAdapter)).toHaveLength(39);
+    expect(Object.keys(adapterToShort)).toHaveLength(40);
+    expect(Object.keys(shortToAdapter)).toHaveLength(40);
 
     // LocalFold ESMFold2 worker isolation hook works without scheduler hardcoding
     const lf = defaultPluginRegistry.getPlugin('localfold-af2')!;
@@ -73,6 +73,7 @@ describe('Phase 2 contract: @domain/protein-biopolymer DomainPack & live 26-plug
       'frameflow',
       'genie2',
       'gnina',
+      'idpfold2',
       'la-proteina',
       'lasermpnn',
       'ligandmpnn',
@@ -204,7 +205,7 @@ describe('Phase 2 contract: @domain/protein-biopolymer DomainPack & live 26-plug
       extraPlugins: [admetPlugin],
     });
 
-    expect(multiDomainReg.listPlugins()).toHaveLength(40);
+    expect(multiDomainReg.listPlugins()).toHaveLength(41);
     expect(multiDomainReg.resolveShortCode('ac')).toBe('admet-chemprop');
     expect(multiDomainReg.portTypes.has('AdmetPropertyTable')).toBe(true);
     expect(multiDomainReg.portTypes.has('PropertyTable')).toBe(true);

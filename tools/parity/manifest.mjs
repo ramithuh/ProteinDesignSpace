@@ -268,6 +268,13 @@ export const MODELS = [
     oracle: { kind: 'frozen PyTorch fixtures (monorepo/sibling)', fixtures: `${MONO}/aimnet2/test/fixtures/oracle.json`, weights: '$SIBLINGS/aimnet2-webgpu/weights', setup: 'run flock /tmp/denovo-webgpu-gpu.lock npm test in $SIBLINGS/aimnet2-webgpu' },
   }),
   model({
+    id: 'idpfold2',
+    tier: 'planned',
+    sharedPaths: [...ops('kabsch', 'pdb')],
+    conditions: { modes: ['monomer (abeta40)', 'multimer (homodimer, 4mvl)', '200-step Euler ODE'], precisions: ['int8'], references: ['pytorch', 'cpu-js'] },
+    oracle: { kind: 'frozen PyTorch fixtures (monorepo/sibling)', fixtures: `${MONO}/idpfold2/test/fixtures/index.meta.json`, weights: '$SIBLINGS/idpfold2-webgpu/weights', setup: 'run flock /tmp/denovo-webgpu-gpu.lock npm test && node test/browser/run-chromium.mjs in $SIBLINGS/idpfold2-webgpu' },
+  }),
+  model({
     id: 'stab-ddg',
     tier: 'planned',
     sharedPaths: [...ops('bfactor-paint', 'pdb')],

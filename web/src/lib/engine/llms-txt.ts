@@ -70,6 +70,7 @@ const HOST_GPU_ALLOWED_ADAPTERS: readonly string[] = [
   'cg2all',
   'admet-ai',
   'aimnet2',
+  'idpfold2',
   'stab-ddg',
   'palm',
   'ablang2',

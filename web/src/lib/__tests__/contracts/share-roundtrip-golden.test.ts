@@ -34,6 +34,7 @@ const IMMUTABLE_SHORT_CODES: Record<string, string> = {
   'proton-pottsmpnn': 'pm',
   'antifold-esmif1': 'af',
   'localfold-af2': 'f',
+  idpfold2: 'i2',
   thermompnn: 'tm',
   esmc: 'ec',
   dyna1: 'dy',

@@ -156,7 +156,7 @@ describe('Phase 4 contract: PlannerCatalogIndex & Plugin #27 auto-discovery', ()
     setActivePluginRegistry(reg);
 
     const idx = buildPlannerCatalogIndex(reg);
-    expect(idx.plugins).toHaveLength(41);
+    expect(idx.plugins).toHaveLength(42);
     expect(idx.getGeneratorIds()).toContain('superdiff-27');
     expect(idx.getGeneratorIds()).toContain('artios-backbone');
     expect(idx.getSequenceDesignerIds()).toContain('artios-potts');

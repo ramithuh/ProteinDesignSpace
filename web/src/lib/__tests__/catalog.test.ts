@@ -68,7 +68,7 @@ describe('engine/catalog & biologist terminology', () => {
     const groupedIds = CATALOG_STAGE_GROUPS.flatMap((g) => g.ids);
     expect(new Set(groupedIds)).toEqual(new Set(Object.keys(ADAPTER_REGISTRY)));
     expect(CATALOG_ITEMS).toHaveLength(Object.keys(ADAPTER_REGISTRY).length);
-    expect(CATALOG_ITEMS).toHaveLength(39);
+    expect(CATALOG_ITEMS).toHaveLength(40);
     expect(ADAPTER_REGISTRY['structure-compare']).toBeDefined();
     expect(ADAPTER_REGISTRY.rfdiffusion).toBeDefined();
     expect(ADAPTER_REGISTRY.rfd3).toBeDefined();
@@ -201,7 +201,7 @@ describe('engine/catalog & biologist terminology', () => {
 
     const pred = CATALOG_CATEGORIES.find((c) => c.id === 'prediction')!;
     expect(pred.footnote).toContain('LocalFold');
-    expect(pred.subGroups.flatMap((g) => g.items)).toHaveLength(22);
+    expect(pred.subGroups.flatMap((g) => g.items)).toHaveLength(23);
 
     const boltz = filterCatalogCategories('boltz');
     expect(boltz.map((b) => b.category.id).sort()).toEqual(['generation', 'prediction']);

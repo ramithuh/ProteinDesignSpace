@@ -28,6 +28,7 @@ const EXPECTED_ADAPTER_IDS = [
   'proton-pottsmpnn',
   'antifold-esmif1',
   'localfold-af2',
+  'idpfold2',
   'thermompnn',
   'esmc',
   'dyna1',
@@ -49,7 +50,7 @@ describe('Phase 0 contract: plugin manifest & model-card completeness (37 adapte
   it('registers all 37 baseline adapters with valid manifests and default params', () => {
     const keys = Object.keys(ADAPTER_REGISTRY).sort();
     expect(keys).toEqual([...EXPECTED_ADAPTER_IDS].sort());
-    expect(keys).toHaveLength(39);
+    expect(keys).toHaveLength(40);
 
     let cpuCount = 0;
     let ortCount = 0;
@@ -78,14 +79,14 @@ describe('Phase 0 contract: plugin manifest & model-card completeness (37 adapte
 
     expect(cpuCount).toBe(8);
     expect(ortCount).toBe(1);
-    expect(wgslCount).toBe(30);
+    expect(wgslCount).toBe(31);
   });
 
-  it('provides model cards for all 31 ML adapters and none for the 8 pure CPU utilities', () => {
+  it('provides model cards for all 32 ML adapters and none for the 8 pure CPU utilities', () => {
     const mlAdapters = EXPECTED_ADAPTER_IDS.filter((id) => ADAPTER_REGISTRY[id].runtime !== 'cpu-ts');
     const cpuAdapters = EXPECTED_ADAPTER_IDS.filter((id) => ADAPTER_REGISTRY[id].runtime === 'cpu-ts');
 
-    expect(mlAdapters).toHaveLength(31);
+    expect(mlAdapters).toHaveLength(32);
     expect(cpuAdapters).toHaveLength(8);
 
     for (const id of mlAdapters) {

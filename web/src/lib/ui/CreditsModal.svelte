@@ -229,6 +229,15 @@
       url: 'https://github.com/DreamFold/FoldFlow',
       linkLabel: 'DreamFold/FoldFlow',
     },
+    {
+      name: 'IDPFold2',
+      role: 'Conformational Ensembles for IDPs & Complexes',
+      detail:
+        'ESM-2 650M + 10-layer MoE pair-biased flow matching for Cα conformational ensembles of intrinsically disordered proteins, multidomain proteins, and complexes (Zhu, von Bülow, Liu, Lindorff-Larsen & Chen, Nature 2026), ported to pure WGSL WebGPU.',
+      license: 'MIT (code & ESM-2) · CC BY 4.0 (Zenodo weights)',
+      url: 'https://doi.org/10.1038/s41586-026-11440-4',
+      linkLabel: 'Nature (2026) · Junjie-Zhu/IDPFold2',
+    },
   ];
 
   const TOOL_CREDITS: CreditItem[] = [

@@ -9,6 +9,7 @@ import { formatAimnet2Summary } from '$lib/plugins/aimnet2/helpers';
 import { formatStabDdgSummary } from '$lib/plugins/stab-ddg/helpers';
 import { formatPalmSummary } from '$lib/plugins/palm/helpers';
 import { formatAbLang2Summary } from '$lib/plugins/ablang2/helpers';
+import { formatIdpFold2Summary } from '$lib/plugins/idpfold2/helpers';
 import {
   computeUploadDigest,
   isValidSha256Hex,
@@ -655,6 +656,8 @@ export function formatNodeParamSummary(
       return formatPalmSummary(p);
     case 'ablang2':
       return formatAbLang2Summary(p);
+    case 'idpfold2':
+      return formatIdpFold2Summary(p);
     default:
       return '';
   }
