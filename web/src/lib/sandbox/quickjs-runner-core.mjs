@@ -220,7 +220,7 @@ export function runInQuickJSCore(mod, req, prepared) {
     activeCtx.setProp(activeCtx.global, '__denovoRawInputJson', inputHandle);
     inputHandle.dispose();
 
-    // 1. Evaluate pure bio@1 helper library inside guest
+    // 1. Evaluate pure bio@2 helper library inside guest
     const bioRes = activeCtx.evalCode(prepared.bioLibSource, 'bio-lib.js');
     if (bioRes.error) {
       const err = readErrorDetails(activeCtx, bioRes.error);
