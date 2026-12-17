@@ -104,6 +104,7 @@
   import ComparePeekPanel, { type CompareBranchMeta } from '$lib/ui/ComparePeekPanel.svelte';
   import CreditsModal from '$lib/ui/CreditsModal.svelte';
   import FeedbackPopover from '$lib/ui/FeedbackPopover.svelte';
+  import McpSkillPopover from '$lib/ui/McpSkillPopover.svelte';
   import GistSessionPopover from '$lib/ui/GistSessionPopover.svelte';
   import type { FeedbackCategory } from '$lib/og/feedback-api';
   import ExamplesGalleryModal from '$lib/ui/ExamplesGalleryModal.svelte';
@@ -509,6 +510,7 @@
     import.meta.env.VITE_PUBLIC_CLOUD_SESSIONS === '1' ||
     (Boolean(import.meta.env.DEV) && import.meta.env.VITE_PUBLIC_CLOUD_SESSIONS !== '0');
   let feedbackMenuOpen = $state(false);
+  let mcpMenuOpen = $state(false);
   let feedbackCategory = $state<FeedbackCategory>('idea');
   let feedbackMessage = $state('');
   let feedbackContact = $state('');
@@ -520,6 +522,7 @@
   let moreWrapEl: HTMLDivElement | null = $state(null);
   let gistWrapEl: HTMLDivElement | null = $state(null);
   let feedbackWrapEl: HTMLDivElement | null = $state(null);
+  let mcpWrapEl: HTMLDivElement | null = $state(null);
   let brandBtnEl: HTMLButtonElement | null = $state(null);
   let cacheClearBtnEl: HTMLButtonElement | null = $state(null);
   let brandClearConfirmPending = $state(false);
@@ -1100,6 +1103,9 @@
     if (feedbackMenuOpen && !feedbackWrapEl?.contains(target)) {
       closeFeedbackPopover();
     }
+    if (mcpMenuOpen && !mcpWrapEl?.contains(target)) {
+      mcpMenuOpen = false;
+    }
   }
 
   function isEditableElement(el: EventTarget | null): boolean {
@@ -1165,11 +1171,12 @@
         studioActiveBrush = null;
         return;
       }
-      if (sysMenuOpen || moreMenuOpen || gistMenuOpen || feedbackMenuOpen) {
+      if (sysMenuOpen || moreMenuOpen || gistMenuOpen || feedbackMenuOpen || mcpMenuOpen) {
         ev.preventDefault();
         sysMenuOpen = false;
         moreMenuOpen = false;
         gistMenuOpen = false;
+        mcpMenuOpen = false;
         closeFeedbackPopover();
         cancelCacheClearConfirm();
         return;
@@ -3714,6 +3721,7 @@
     sysMenuOpen = false;
     moreMenuOpen = false;
     gistMenuOpen = false;
+    mcpMenuOpen = false;
     if (opts?.category) {
       feedbackCategory = opts.category;
       if (opts.includeError !== undefined) {
@@ -5641,6 +5649,39 @@
       />
     </div>
 
+    <!-- MCP & Agent Skill Popover -->
+    <div class="pop-wrap" bind:this={mcpWrapEl}>
+      <button
+        type="button"
+        class="hdr-mcp-btn"
+        class:active={mcpMenuOpen}
+        aria-expanded={mcpMenuOpen}
+        aria-label="Connect coding agents via MCP and skill.md"
+        title={mcpMenuOpen ? undefined : 'Connect Claude Code, Antigravity, Cursor, or Codex via denovo-mcp & skill.md'}
+        onclick={() => {
+          sysMenuOpen = false;
+          moreMenuOpen = false;
+          gistMenuOpen = false;
+          closeFeedbackPopover();
+          mcpMenuOpen = !mcpMenuOpen;
+        }}
+      >
+        {#if mcpLiveStatus === 'connected'}
+          <span class="hdr-mcp-dot" aria-hidden="true"></span>
+        {:else}
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="4 17 10 11 4 5" />
+            <line x1="12" y1="19" x2="20" y2="19" />
+          </svg>
+        {/if}
+        <span class="hdr-mcp-label">MCP</span>
+      </button>
+
+      {#if mcpMenuOpen}
+        <McpSkillPopover liveStatus={mcpLiveStatus} onClose={() => (mcpMenuOpen = false)} />
+      {/if}
+    </div>
+
     <!-- GitHub Repository Link -->
     <a
       class="hdr-gh-btn"
@@ -7096,6 +7137,34 @@
     }
   }
 
+  .hdr-mcp-btn {
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    border: 1px solid var(--border-strong);
+    border-radius: 6px;
+    height: 30px;
+    padding: 0 9px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .hdr-mcp-btn:hover,
+  .hdr-mcp-btn.active {
+    background: var(--bg-surface-hover);
+    color: var(--text-primary);
+    border-color: var(--accent);
+  }
+  .hdr-mcp-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    background: #10b981;
+    box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.25);
+  }
   .hdr-gh-btn {
     background: var(--bg-surface);
     color: var(--text-secondary);
@@ -7117,10 +7186,12 @@
     border-color: var(--accent);
   }
   @media (max-width: 1240px) {
-    .hdr-gh-label {
+    .hdr-gh-label,
+    .hdr-mcp-label {
       display: none;
     }
-    .hdr-gh-btn {
+    .hdr-gh-btn,
+    .hdr-mcp-btn {
       padding: 0;
       width: 30px;
       justify-content: center;

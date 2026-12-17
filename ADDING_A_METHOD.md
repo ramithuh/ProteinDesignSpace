@@ -77,3 +77,4 @@ For clean, zero-dependency WebGPU/WGSL implementations and weight-sharding scrip
 1. Fork this repository and create a feature branch.
 2. Confirm `svelte-check`, `vitest run` (including contract & security suites), `npm run build`, and `npm run check:deploy` all pass cleanly.
 3. Include upstream license attribution, original paper citation + URL, pinned HF weight repo/revision, and real hardware WebGPU parity & smoke-test numbers in the PR description.
+4. **Sync the Describe/Draft planner (`planner-worker`):** Whenever you add a new block or `LocalFold` model, also update `../planner-worker/src/{schema.ts,index.ts}`, bump `CACHE_VERSION`, verify `npm test` (including `test/catalog-parity.test.mjs`), and run `npx wrangler deploy` so natural-language drafting on `denovo.run` recognizes the new method immediately.
