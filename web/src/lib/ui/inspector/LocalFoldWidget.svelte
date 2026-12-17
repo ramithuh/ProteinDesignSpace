@@ -606,14 +606,27 @@
       }}
     >
       <option value="single">Single-sequence (100% local)</option>
-      <option value="mmseqs2">MMseqs2 MSA (ColabFold API)</option>
-      <option value="target-only">Target-only MSA (binders — skips de novo chain)</option>
+      <option value="mmseqs2">
+        {lfIsNucleo ? 'MMseqs2 MSA (protein chains only)' : 'MMseqs2 MSA (ColabFold API)'}
+      </option>
+      <option value="target-only">
+        {lfIsNucleo
+          ? 'Target-only MSA (protein chains only)'
+          : 'Target-only MSA (binders — skips de novo chain)'}
+      </option>
       <option value="a3m">Custom .a3m alignment (local)</option>
     </select>
     {#if lfMsaMode === 'mmseqs2' || lfMsaMode === 'target-only'}
-      <span class="field-hint">
-        Queries api.colabfold.com for evolutionary alignments; cached across candidates
-      </span>
+      {#if lfIsNucleo}
+        <span class="field-hint warn">
+          ColabFold MMseqs2 is protein-only: protein chains in protein+RNA complexes are searched,
+          while RNA chains stay single-sequence. Use Custom .a3m for RNA MSAs.
+        </span>
+      {:else}
+        <span class="field-hint">
+          Queries api.colabfold.com for evolutionary alignments; cached across candidates
+        </span>
+      {/if}
     {/if}
   </label>
 

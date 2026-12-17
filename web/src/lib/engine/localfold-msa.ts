@@ -1183,3 +1183,91 @@ export function selectLocalFoldRepresentative(
 
   return selectFoldRepresentative(folds, opts);
 }
+
+function appendUnalignedChainsToA3m(a3m: string, extraSeqs: readonly string[]): string {
+  if (extraSeqs.length === 0) return a3m;
+  const extraQuery = extraSeqs.join('');
+  const extraGaps = '-'.repeat(extraQuery.length);
+  const lines = a3m.replace(/\r\n?/g, '\n').split('\n');
+  const out: string[] = [];
+  let recordIdx = -1;
+  let seqBuf: string[] = [];
+  const flush = () => {
+    if (recordIdx < 0) return;
+    const seq = seqBuf.join('');
+    out.push(seq + (recordIdx === 0 ? extraQuery : extraGaps));
+    seqBuf = [];
+  };
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    if (line.startsWith('>')) {
+      flush();
+      recordIdx += 1;
+      out.push(line);
+    } else if (recordIdx >= 0) {
+      seqBuf.push(line);
+    }
+  }
+  flush();
+  return out.length > 0 ? `${out.join('\n')}\n` : a3m;
+}
+
+/**
+ * Prepare `af3BatchFromA3m` alignment + `msaColumnKinds` for AF3/Nucleo batches.
+ * Upstream `af3BatchFromA3m` defaults to protein-only MSA columns unless `msaColumnKinds`
+ * is provided, which silently drops RNA/DNA homolog rows on custom `.a3m` uploads.
+ * Preserves protein-only / MMseqs2 / single-sequence behavior verbatim.
+ */
+export function prepareAf3AlignmentForBatch(opts: {
+  msaMode: MsaMode;
+  af3Alignment: Af3AlignmentInput;
+  candChainSeqs: readonly string[];
+  candChainKinds: readonly ('protein' | 'dna' | 'rna')[];
+  extraDnaSeqs?: readonly string[];
+  extraRnaSeqs?: readonly string[];
+}): {
+  alignment: Af3AlignmentInput;
+  msaColumnKinds?: Array<'protein' | 'dna' | 'rna'>;
+} {
+  const { msaMode, af3Alignment, candChainSeqs, candChainKinds } = opts;
+  if (af3Alignment === null || msaMode !== 'a3m' || !candChainKinds.some((k) => k !== 'protein')) {
+    return { alignment: af3Alignment };
+  }
+  const extraDnaSeqs = opts.extraDnaSeqs ?? [];
+  const extraRnaSeqs = opts.extraRnaSeqs ?? [];
+  const extraSeqs = [...extraDnaSeqs, ...extraRnaSeqs];
+  const allSeqs = [...candChainSeqs, ...extraSeqs];
+  const allKinds: Array<'protein' | 'dna' | 'rna'> = [
+    ...candChainKinds,
+    ...extraDnaSeqs.map(() => 'dna' as const),
+    ...extraRnaSeqs.map(() => 'rna' as const),
+  ];
+  const msaColumnKinds = allSeqs.flatMap((seq, idx) =>
+    Array<'protein' | 'dna' | 'rna'>(seq.length).fill(allKinds[idx]),
+  );
+
+  if (extraSeqs.length === 0) {
+    return { alignment: af3Alignment, msaColumnKinds };
+  }
+  if (typeof af3Alignment === 'string') {
+    return {
+      alignment: appendUnalignedChainsToA3m(af3Alignment, extraSeqs),
+      msaColumnKinds,
+    };
+  }
+  return {
+    alignment: {
+      paired: af3Alignment.paired ? appendUnalignedChainsToA3m(af3Alignment.paired, extraSeqs) : null,
+      unpaired: af3Alignment.unpaired ? appendUnalignedChainsToA3m(af3Alignment.unpaired, extraSeqs) : null,
+      ...(af3Alignment.unpairedProfile !== undefined
+        ? {
+            unpairedProfile: af3Alignment.unpairedProfile
+              ? appendUnalignedChainsToA3m(af3Alignment.unpairedProfile, extraSeqs)
+              : null,
+          }
+        : {}),
+    },
+    msaColumnKinds,
+  };
+}

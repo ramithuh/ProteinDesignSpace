@@ -9,7 +9,11 @@ import { computeGeometryStats, computeRnaTmD0, kabschAlign } from '$lib/protein-
 import { validateNodeParams, validateSequenceText } from '$lib/engine/param-validation';
 import { materializeSequenceInputNode } from '$lib/plugins/sequence-input/cpu-runner';
 import { runPdbInputCpu } from '$lib/plugins/pdb-input/cpu-runner';
-import { parseCandidatePolymerChains, validateAndParseA3mText } from '$lib/engine/localfold-msa';
+import {
+  parseCandidatePolymerChains,
+  prepareAf3AlignmentForBatch,
+  validateAndParseA3mText,
+} from '$lib/engine/localfold-msa';
 import { LOCALFOLD_MODEL_OPTIONS } from '$lib/engine/registry';
 import { getLegacyModelCardForAdapter } from '$lib/engine/model-cards';
 import { CATALOG_CATEGORIES } from '$lib/engine/catalog';
@@ -473,5 +477,90 @@ describe('Nucleo & first-class RNA support', () => {
         secondaryStructure: '((((....))))',
       }),
     ).toContain('+SS');
+  });
+
+  it('passes msaColumnKinds to af3BatchFromA3m so custom RNA .a3m homolog rows are preserved (not dropped to query copies)', async () => {
+    const q = 'UGAGUUUUCUGCGACUGACGGAUUAUUGCAGAGCACUGCAAGGGAACAGAAAAACUCUUUUUCAGCCGACCGUCUGGGCACACCUG';
+    const hit1 = 'UCAGCGUGUCGUGACUGGCGAACA--GGUGGGCCACCACCGGGGAGCGACGCGUCGGCAUcGAUAGCCGCCCGCCUGGGCUAGAGGC';
+    const hit2 = 'CAGAUUCCCUGCAACUGACGGACACAGGUGGAGCgcaaACCACCGGGGAGCAGGGAGUUCCGUAaucagaugcaccgugaaguguaucuCAAUGCCGACCGUCUGGGCAGUGUCG';
+    const rnaA3m = `>BAAV01000055.1\n${q}\n>BABF01003966.1\n${hit1}\n>BAAY01013765.1\n${hit2}\n`;
+
+    const validated = validateAndParseA3mText(rnaA3m, [q], { preserveUracil: true });
+    const prepared = prepareAf3AlignmentForBatch({
+      msaMode: 'a3m',
+      af3Alignment: validated.a3m,
+      candChainSeqs: [q],
+      candChainKinds: ['rna'],
+    });
+    expect(prepared.msaColumnKinds).toHaveLength(q.length);
+    expect(prepared.msaColumnKinds?.every((k) => k === 'rna')).toBe(true);
+
+    // Protein-only and single-seq paths remain untouched (no msaColumnKinds injected)
+    expect(
+      prepareAf3AlignmentForBatch({
+        msaMode: 'a3m',
+        af3Alignment: '>q\nMKTAYIAK\n',
+        candChainSeqs: ['MKTAYIAK'],
+        candChainKinds: ['protein'],
+      }).msaColumnKinds,
+    ).toBeUndefined();
+    expect(
+      prepareAf3AlignmentForBatch({
+        msaMode: 'single',
+        af3Alignment: null,
+        candChainSeqs: [q],
+        candChainKinds: ['rna'],
+      }).msaColumnKinds,
+    ).toBeUndefined();
+
+    // End-to-end against vendored LocalFold af3BatchFromA3m(NUCLEO1): homolog rows must differ from query
+    const batchModPath = '../../../static/vendor/localfold/shared/af3/featurise/batch.js';
+    const dialectModPath = '../../../static/vendor/localfold/shared/af3/dialect.js';
+    const { af3BatchFromA3m } = await import(/* @vite-ignore */ batchModPath);
+    const { NUCLEO1, featuriserDialect } = await import(/* @vite-ignore */ dialectModPath);
+
+    const { batch } = af3BatchFromA3m(q, prepared.alignment, {
+      ...featuriserDialect(NUCLEO1),
+      chainKinds: ['rna'],
+      msaColumnKinds: prepared.msaColumnKinds,
+      modelName: 'nucleo1',
+    });
+    const T = batch.shape.tokens;
+    expect(T).toBe(q.length);
+    const row0 = Array.from(batch.msa.slice(0, 8));
+    // Nucleo duplicates query in row 0+1 (or row 0..1) then appends real homologs:
+    // find the homolog rows corresponding to hit1 ('UCAGCGUG' -> [25,24,22,23,24,23,25,23])
+    // and hit2 ('CAGAUUCC' -> [24,22,23,22,25,25,24,24]).
+    const rowPrefixes: number[][] = [];
+    for (let r = 0; r < batch.msa.length / T; r += 1) {
+      rowPrefixes.push(Array.from(batch.msa.slice(r * T, r * T + 8)));
+    }
+    expect(row0).toEqual([25, 23, 22, 23, 25, 25, 25, 25]);
+    expect(rowPrefixes).toContainEqual([25, 24, 22, 23, 24, 23, 25, 23]);
+    expect(rowPrefixes).toContainEqual([24, 22, 23, 22, 25, 25, 24, 24]);
+
+    // Extra side RNA chain appends query + gaps cleanly without length mismatch
+    const sideRna = 'GGCCGGCC';
+    const withSide = prepareAf3AlignmentForBatch({
+      msaMode: 'a3m',
+      af3Alignment: validated.a3m,
+      candChainSeqs: [q],
+      candChainKinds: ['rna'],
+      extraRnaSeqs: [sideRna],
+    });
+    expect(withSide.msaColumnKinds).toHaveLength(q.length + sideRna.length);
+    const { batch: sideBatch } = af3BatchFromA3m(`${q}:${sideRna}`, withSide.alignment, {
+      ...featuriserDialect(NUCLEO1),
+      chainKinds: ['rna', 'rna'],
+      msaColumnKinds: withSide.msaColumnKinds,
+      modelName: 'nucleo1',
+    });
+    expect(sideBatch.shape.tokens).toBe(q.length + sideRna.length);
+    const sidePrefixes: number[][] = [];
+    const Ts = sideBatch.shape.tokens;
+    for (let r = 0; r < sideBatch.msa.length / Ts; r += 1) {
+      sidePrefixes.push(Array.from(sideBatch.msa.slice(r * Ts, r * Ts + 8)));
+    }
+    expect(sidePrefixes).toContainEqual([25, 24, 22, 23, 24, 23, 25, 23]);
   });
 });

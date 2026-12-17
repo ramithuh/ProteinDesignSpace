@@ -49,6 +49,7 @@ import {
   computeAf2MsaBudgets,
   createMsaSearchCache,
   parseCandidatePolymerChains,
+  prepareAf3AlignmentForBatch,
   resolveAf2Tolerance,
   resolveMsaChainIdsSafely,
   resolveMsaForCandidate,
@@ -1639,7 +1640,15 @@ createWorkerHarness({
           modelKey === 'nucleo1' && lfAf3.normalizeSecondaryStructure
             ? lfAf3.normalizeSecondaryStructure(secondaryStructure)
             : undefined;
-        const { batch } = lfAf3.af3BatchFromA3m(colonSeq, msa.af3Alignment, {
+        const preparedMsa = prepareAf3AlignmentForBatch({
+          msaMode,
+          af3Alignment: msa.af3Alignment,
+          candChainSeqs,
+          candChainKinds,
+          extraDnaSeqs: dnaSeqs,
+          extraRnaSeqs: rnaSeqs,
+        });
+        const { batch } = lfAf3.af3BatchFromA3m(colonSeq, preparedMsa.alignment, {
           ...featOpts,
           seed: itemSeed,
           conformerSeed: itemSeed,
@@ -1648,6 +1657,9 @@ createWorkerHarness({
                 chainKinds,
                 ...(parsedLigands.length > 0 ? { ligands: parsedLigands } : {}),
               }
+            : {}),
+          ...(preparedMsa.msaColumnKinds !== undefined
+            ? { msaColumnKinds: preparedMsa.msaColumnKinds }
             : {}),
           ...(normalizedSs !== undefined
             ? {
