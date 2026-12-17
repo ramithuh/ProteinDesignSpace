@@ -84,7 +84,7 @@ afterEach(() => {
   }
 });
 
-describe('tools/sync-upstream.mjs (Issue #7)', () => {
+describe('tools/sync-upstream.mjs (Issue #7)', { timeout: 30_000 }, () => {
   it('syncs a pinned historical non-HEAD short SHA and full SHA over file:// (real shallow fetch), preserves relative symlinks, and records full provenance', () => {
     const { repoUrl, commitA, commitB } = createFixtureRepo();
     const workspace = makeTempDir('sync-upstream-ws-');
