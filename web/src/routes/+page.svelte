@@ -1393,7 +1393,7 @@
   }
 
   function hydrateGistSession(loaded: LoadedGistSession, opts?: { preserveUrl?: boolean }) {
-    hydrateSessionPayload(loaded.session, 'Loaded from Gist (unverified)');
+    hydrateSessionPayload(loaded.session, 'Loaded from Gist (cached · click Run to reproduce locally)');
     if (!opts?.preserveUrl && typeof window !== 'undefined') {
       const param = formatGistShareParam(loaded.ref);
       window.history.replaceState(null, '', `${window.location.pathname}?gist=${param}`);
@@ -1401,7 +1401,7 @@
   }
 
   function hydrateCloudSession(loaded: LoadedCloudSession, opts?: { preserveUrl?: boolean }) {
-    hydrateSessionPayload(loaded.session, 'Loaded from encrypted snapshot (unverified)');
+    hydrateSessionPayload(loaded.session, 'Loaded from snapshot (cached · click Run to reproduce locally)');
     if (!opts?.preserveUrl && typeof window !== 'undefined') {
       const nextUrl = buildCloudSessionShareUrl(
         window.location.origin,
@@ -1430,7 +1430,7 @@
       hydrateCloudSession(loaded, { preserveUrl: isInitialMount });
       const resultCount = Object.keys(loaded.session.outputs).length;
       showToastMessage(
-        `Loaded encrypted snapshot (${resultCount} cached result${resultCount === 1 ? '' : 's'}, unverified)`,
+        `Loaded snapshot (${resultCount} cached result${resultCount === 1 ? '' : 's'} · click Run to reproduce locally)`,
         3600,
         'ok',
       );
