@@ -292,8 +292,15 @@ describe('QuickJS-WASM Sandbox: capability escape & isolation', () => {
 
 describe('QuickJS-WASM Sandbox: resource limits & determinism', () => {
   it('terminates infinite loop with deterministic SANDBOX_FUEL and identical fuelUsed on repeat runs', async () => {
-    const r1 = await host.run(makeRequest('while (true) {}'));
-    const r2 = await host.run(makeRequest('while (true) {}'));
+    // Isolate fuel exhaustion from wall-clock contention on slow/shared CI runners.
+    const fuelOnlyLimits = {
+      ...SANDBOX_LIMITS,
+      fuelTicks: 2_000,
+      softDeadlineMs: 10_000,
+      hardKillMs: 15_000,
+    };
+    const r1 = await host.run(makeRequest('while (true) {}', {}, { limits: fuelOnlyLimits }));
+    const r2 = await host.run(makeRequest('while (true) {}', {}, { limits: fuelOnlyLimits }));
     expect(r1.ok).toBe(false);
     expect(r2.ok).toBe(false);
     if (r1.ok || r2.ok) return;
