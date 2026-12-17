@@ -163,6 +163,7 @@
     computeSafeBrowserFoldCeiling,
     DEFAULT_HOST_MAX_FOLD_RESIDUES,
     defaultComputeBackendConfig,
+    evaluateRemoteServerVersion,
     formatHostGpuDetail,
     loadComputeBackendConfig,
     logoutRemoteServerSession,
@@ -320,6 +321,10 @@
       ? (remoteHealth.gpu?.shortName?.trim() || remoteHealth.gpu?.name?.trim() || '')
       : '',
   );
+  const remoteVersionStatus = $derived(evaluateRemoteServerVersion(remoteHealth));
+  const remoteNeedsUpdate = $derived(
+    Boolean(remoteHealth?.ok && remoteVersionStatus.status !== 'up-to-date'),
+  );
 
   function buildFoldLimitOpts(
     cfg: ComputeBackendConfig = computeBackend,
@@ -359,6 +364,7 @@
       return runNodeOnRemoteServer({
         serverUrl: cfg.serverUrl,
         apiToken: cfg.apiToken,
+        health: remoteHealth,
         node,
         inputs,
         onProgress,
@@ -4973,23 +4979,24 @@
           type="button"
           class="hdr-compute-seg"
           class:active={isRemoteCompute}
-          class:ok={isRemoteCompute && remoteHealth?.ok && !isRunning}
+          class:ok={isRemoteCompute && remoteHealth?.ok && !remoteNeedsUpdate && !isRunning}
+          class:warn={isRemoteCompute && remoteNeedsUpdate && !isRunning}
           class:bad={isRemoteCompute && remoteHealth?.ok === false && !isRunning}
           class:gpu={isRemoteCompute && isRunning}
           aria-pressed={isRemoteCompute}
           aria-expanded={isRemoteCompute && sysMenuOpen}
           onclick={() => handleHeaderComputeClick('remote')}
           title={isRemoteCompute && remoteHealth?.ok
-            ? `${formatHostGpuDetail(remoteHealth)} (Self-Hosted remote machine · click for settings)`
+            ? `${formatHostGpuDetail(remoteHealth)}${remoteVersionStatus.status !== 'up-to-date' ? ` · ${remoteVersionStatus.summary}` : ''} (Self-Hosted remote machine · click for settings)`
             : 'Self-Hosted (remote machine) · workstation or cluster GPU'}
         >
           {#if isRemoteCompute}
             <span class="status-dot"></span>
           {/if}
           {#if isRemoteCompute && remoteShortGpu}
-            Self-Hosted <span class="hdr-compute-sub">({remoteShortGpu})</span>
+            Self-Hosted <span class="hdr-compute-sub">({remoteShortGpu}{remoteNeedsUpdate ? ' · Update' : ''})</span>
           {:else}
-            Self-Hosted <span class="hdr-compute-sub">(remote machine)</span>
+            Self-Hosted <span class="hdr-compute-sub">({remoteNeedsUpdate ? 'Update available' : 'remote machine'})</span>
           {/if}
         </button>
       </div>
@@ -5161,6 +5168,25 @@
                       : 'Connect'}
                 </button>
               </div>
+              {#if remoteVersionStatus.status !== 'up-to-date'}
+                <div class="pop-warn-note" role="status">
+                  <div><b>{remoteVersionStatus.summary}</b></div>
+                  <div style="margin-top: 3px;">{remoteVersionStatus.detail}</div>
+                  <div style="margin-top: 5px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+                    <code style="word-break: break-all;">{remoteVersionStatus.command}</code>
+                    <button
+                      type="button"
+                      class="pop-action"
+                      onclick={() => {
+                        void navigator.clipboard?.writeText(remoteVersionStatus.command);
+                        showToastMessage('Copied self-host update command', 2200, 'ok');
+                      }}
+                    >
+                      Copy
+                    </button>
+                  </div>
+                </div>
+              {/if}
               {#if remoteHealth?.ok && remoteHealth.activeAdapter}
                 <div class="pop-row">
                   <span class="pop-k">Host VRAM</span>

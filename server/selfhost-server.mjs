@@ -1747,6 +1747,7 @@ export function createSelfhostServer(options = {}) {
             buildSha: freshness.buildSha,
             headSha: freshness.headSha,
             staleBuild: freshness.staleBuild,
+            supportedAdapters: Array.from(ALLOWED_GPU_ADAPTER_IDS),
             ...(admission.error ? { error: admission.error } : {}),
           });
           return;

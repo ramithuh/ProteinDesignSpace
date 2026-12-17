@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { decodeWireValue, encodeWireValue } from '$lib/engine/remote-codec';
 import {
+  checkRemoteAdapterSupport,
   checkRemoteServerHealth,
   defaultComputeBackendConfig,
   estimateNodeActiveWeightsMB,
+  evaluateRemoteServerVersion,
   formatHostGpuDetail,
   formatHostGpuPillLabel,
   resolveNodeFoldLimitOptions,
@@ -237,5 +239,74 @@ describe('self-hosted remote WebGPU backend', () => {
     expect(health.ok).toBe(false);
     expect(health.error).toContain('DENOVO_ALLOWED_ORIGINS=');
     expect(health.error).toContain('open the server URL directly');
+  });
+
+  it('detects outdated or stale self-hosted servers and blocks unsupported adapters with an actionable update hint', async () => {
+    const oldSha = 'ae90fb5111111111111111111111111111111111';
+    const liveSha = '01939cc222222222222222222222222222222222';
+    const mockFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          ok: true,
+          service: 'denovo-selfhost',
+          version: '0.2.0',
+          gpu: { vendor: 'nvidia', architecture: 'blackwell', description: 'RTX 5090', fallback: false },
+          buildSha: oldSha,
+          headSha: oldSha,
+          staleBuild: false,
+          supportedAdapters: ['localfold-af2', 'gnina'],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+
+    const health = await checkRemoteServerHealth('http://127.0.0.1:8790', 'tok', mockFetch);
+    expect(health.ok).toBe(true);
+    expect(health.buildSha).toBe(oldSha);
+    expect(health.supportedAdapters).toEqual(['localfold-af2', 'gnina']);
+
+    // Matching SHA -> up-to-date
+    expect(evaluateRemoteServerVersion(health, oldSha)).toEqual({ status: 'up-to-date' });
+
+    // Mismatched SHA -> outdated with exact short SHAs + update command
+    const outdated = evaluateRemoteServerVersion(health, liveSha);
+    expect(outdated.status).toBe('outdated');
+    if (outdated.status === 'outdated') {
+      expect(outdated.summary).toContain('ae90fb5');
+      expect(outdated.summary).toContain('01939cc');
+      expect(outdated.command).toContain('git pull');
+    }
+
+    // Legacy server without buildSha -> outdated
+    const legacy = evaluateRemoteServerVersion({ ok: true, service: 'denovo-selfhost' }, liveSha);
+    expect(legacy.status).toBe('outdated');
+
+    // Remote checkout pulled without rebuilding -> stale-build
+    const stale = evaluateRemoteServerVersion(
+      { ...health, headSha: liveSha, staleBuild: true },
+      liveSha,
+    );
+    expect(stale.status).toBe('stale-build');
+    if (stale.status === 'stale-build') {
+      expect(stale.command).toContain('npm --prefix web run build');
+    }
+
+    // Adapter pre-check fails fast with actionable update message before issuing a 400
+    expect(checkRemoteAdapterSupport(health, 'localfold-af2')).toBeNull();
+    const unsupported = checkRemoteAdapterSupport(health, 'admet-ai');
+    expect(unsupported).toContain('ae90fb5');
+    expect(unsupported).toContain('admet-ai');
+    await expect(
+      runNodeOnRemoteServer({
+        serverUrl: 'http://127.0.0.1:8790',
+        apiToken: 'tok',
+        health,
+        node: { id: 'ad1', adapterId: 'admet-ai', label: 'ADMET-AI', params: {} },
+        inputs: {},
+        onProgress: () => {},
+        fetchImpl: async () => {
+          throw new Error('should not be called for unsupported adapter');
+        },
+      }),
+    ).rejects.toThrow(/does not support "admet-ai" yet/);
   });
 });

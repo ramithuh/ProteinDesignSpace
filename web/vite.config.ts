@@ -2,6 +2,7 @@ import adapter from '@sveltejs/adapter-static';
 import { sveltekit } from '@sveltejs/kit/vite';
 import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
 import { defineConfig, type Plugin } from 'vite';
+import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { createMemoryFeedbackKv, handleFeedbackRequest } from './src/lib/og/feedback-api';
 import { createMemoryR2Bucket, handleSessionApiRequest } from './src/lib/og/session-api';
@@ -197,8 +198,27 @@ const explicitCloudSessionsFlag = process.env.VITE_PUBLIC_CLOUD_SESSIONS?.trim()
 const isCfPagesProdBuild =
   process.env.CF_PAGES === '1' && process.env.CF_PAGES_BRANCH === 'main';
 
+function resolveClientBuildSha(): string | null {
+  const envSha = (process.env.CF_PAGES_COMMIT_SHA || process.env.GITHUB_SHA || '').trim();
+  if (/^[0-9a-f]{7,40}$/i.test(envSha)) return envSha.toLowerCase();
+  try {
+    const out = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: resolve(import.meta.dirname, '..'),
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 2000,
+    }).trim();
+    return /^[0-9a-f]{7,40}$/i.test(out) ? out.toLowerCase() : null;
+  } catch {
+    return null;
+  }
+}
+
+const CLIENT_BUILD_SHA = resolveClientBuildSha();
+
 export default defineConfig({
   define: {
+    __DENOVO_BUILD_SHA__: JSON.stringify(CLIENT_BUILD_SHA),
     ...(explicitCloudSessionsFlag === '1' || explicitCloudSessionsFlag === '0'
       ? { 'import.meta.env.VITE_PUBLIC_CLOUD_SESSIONS': JSON.stringify(explicitCloudSessionsFlag) }
       : isCfPagesProdBuild

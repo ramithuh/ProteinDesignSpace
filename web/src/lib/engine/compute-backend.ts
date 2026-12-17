@@ -47,7 +47,120 @@ export interface RemoteServerHealth {
   maxFoldResidues?: number;
   authRequired?: boolean;
   authenticatedBy?: 'cookie' | 'bearer' | 'none';
+  buildSha?: string | null;
+  headSha?: string | null;
+  staleBuild?: boolean;
+  supportedAdapters?: string[];
   error?: string;
+}
+
+export type RemoteServerVersionStatus =
+  | { status: 'up-to-date' }
+  | {
+      status: 'stale-build';
+      serverSha: string | null;
+      headSha: string | null;
+      summary: string;
+      detail: string;
+      command: string;
+    }
+  | {
+      status: 'outdated';
+      serverSha: string | null;
+      clientSha: string;
+      summary: string;
+      detail: string;
+      command: string;
+    };
+
+export const SELFHOST_UPDATE_COMMAND = 'git pull && npm --prefix web ci && npm --prefix web run build';
+export const SELFHOST_REBUILD_COMMAND = 'npm --prefix web run build';
+
+function normalizeGitSha(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().toLowerCase();
+  return /^[0-9a-f]{7,40}$/.test(trimmed) ? trimmed : null;
+}
+
+function shortGitSha(sha: string | null | undefined): string | null {
+  const norm = normalizeGitSha(sha);
+  return norm ? norm.slice(0, 7) : null;
+}
+
+/** Commit SHA of the currently loaded frontend bundle (injected by Vite at build time). */
+export function getClientBuildSha(): string | null {
+  try {
+    return typeof __DENOVO_BUILD_SHA__ === 'string' ? normalizeGitSha(__DENOVO_BUILD_SHA__) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Compare a healthy self-hosted server's advertised build SHA against the live frontend bundle
+ * and against the server's own git HEAD (`staleBuild`), surfacing actionable update notices
+ * instead of failing silently when new models or params ship on denovo.run.
+ */
+export function evaluateRemoteServerVersion(
+  health: RemoteServerHealth | null | undefined,
+  clientBuildSha: string | null = getClientBuildSha(),
+): RemoteServerVersionStatus {
+  if (!health?.ok) return { status: 'up-to-date' };
+  const serverSha = normalizeGitSha(health.buildSha);
+  const headSha = normalizeGitSha(health.headSha);
+  const clientSha = normalizeGitSha(clientBuildSha);
+
+  if (health.staleBuild) {
+    const s = shortGitSha(serverSha) ?? 'unknown';
+    const h = shortGitSha(headSha) ?? 'HEAD';
+    return {
+      status: 'stale-build',
+      serverSha,
+      headSha,
+      summary: `Server build stale (${s} vs ${h})`,
+      detail: `Your remote checkout is at ${h} but selfhost-server.mjs is still serving ${s}. Rebuild and restart the server.`,
+      command: SELFHOST_REBUILD_COMMAND,
+    };
+  }
+
+  if (clientSha) {
+    const matches =
+      serverSha !== null &&
+      (serverSha === clientSha || serverSha.startsWith(clientSha) || clientSha.startsWith(serverSha));
+    if (!matches) {
+      const s = shortGitSha(serverSha);
+      const c = shortGitSha(clientSha) ?? clientSha.slice(0, 7);
+      return {
+        status: 'outdated',
+        serverSha,
+        clientSha,
+        summary: s ? `Update available (${s} → ${c})` : `Update available (server older than ${c})`,
+        detail: s
+          ? `Self-hosted server is on ${s} while this page is on ${c}. Newer models or parameters may fail until you pull, rebuild, and restart.`
+          : `Self-hosted server predates version reporting (this page is on ${c}). Newer models or parameters may fail until you pull, rebuild, and restart.`,
+        command: SELFHOST_UPDATE_COMMAND,
+      };
+    }
+  }
+
+  return { status: 'up-to-date' };
+}
+
+/**
+ * Return an actionable error message if the connected self-hosted server advertises its
+ * `supportedAdapters` list and does not include `adapterId` yet.
+ */
+export function checkRemoteAdapterSupport(
+  health: RemoteServerHealth | null | undefined,
+  adapterId: string,
+): string | null {
+  if (!health?.ok || !Array.isArray(health.supportedAdapters) || health.supportedAdapters.length === 0) {
+    return null;
+  }
+  if (health.supportedAdapters.includes(adapterId)) return null;
+  const s = shortGitSha(health.buildSha);
+  const ver = s ? ` (${s})` : '';
+  return `Your self-hosted server${ver} does not support "${adapterId}" yet. Update it with \`${SELFHOST_UPDATE_COMMAND}\` and restart selfhost-server.mjs.`;
 }
 
 export const COMPUTE_BACKEND_STORAGE_KEY = 'denovo.computeBackend.v1';
@@ -550,6 +663,12 @@ export async function checkRemoteServerHealth(
         json.authenticatedBy === 'none'
           ? json.authenticatedBy
           : undefined,
+      buildSha: normalizeGitSha(json.buildSha),
+      headSha: normalizeGitSha(json.headSha),
+      staleBuild: typeof json.staleBuild === 'boolean' ? json.staleBuild : undefined,
+      supportedAdapters: Array.isArray(json.supportedAdapters)
+        ? json.supportedAdapters.filter((v): v is string => typeof v === 'string')
+        : undefined,
       error: typeof json.error === 'string' ? json.error : undefined,
     };
   } catch (err) {
@@ -596,16 +715,21 @@ export async function releaseRemoteServerGpu(
 export async function runNodeOnRemoteServer(opts: {
   serverUrl: string;
   apiToken?: string;
+  health?: RemoteServerHealth | null;
   node: WorkflowNode;
   inputs: Record<string, CanonicalArtifact>;
   onProgress: (ev: NodeProgressEvent) => void;
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
 }): Promise<{ outputs: Record<string, CanonicalArtifact>; elapsedMs: number }> {
-  const { serverUrl, apiToken = '', node, inputs, onProgress, signal } = opts;
+  const { serverUrl, apiToken = '', health, node, inputs, onProgress, signal } = opts;
   const fetchImpl = opts.fetchImpl ?? fetch;
   if (signal?.aborted) {
     throw new Error('Workflow run cancelled');
+  }
+  const unsupportedMsg = checkRemoteAdapterSupport(health, node.adapterId);
+  if (unsupportedMsg) {
+    throw new Error(unsupportedMsg);
   }
 
   const plainNode: WorkflowNode = {
