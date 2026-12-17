@@ -4,7 +4,7 @@
   "repos": [
     {
       "id": "localfold",
-      "repo": "https://github.com/ruhspark/colabfold-js.git",
+      "repo": "https://github.com/ramithuh/colabfold-js.git",
       "commit": "a3936d60adb4c4711fd098253410b05982e889ee",
       "note": "Tracks feat/nucleo1-conditioning (Nucleo PR #2: ContactMapModule dot-bracket SS + RnaTemplateEmbedder RNA C1' templates) pending upstream merge into sokrypton/colabfold-js",
       "license": "Beerware (code only; model weights subject to upstream parameter licenses; includes LocalFold, Nucleo, & RFD4-Proteina engines)",
