@@ -50,12 +50,15 @@ import {
 import {
   computeAf2MsaBudgets,
   computeTargetOnlyOffMask,
+  parseCandidatePolymerChains,
   parseCandidateProteinChains,
   validateAndParseA3mText,
 } from './localfold-msa';
 import {
   alignQueryToTemplate,
+  estimateRnaTemplateCoverage,
   getLocalFoldTemplateDialectPolicy,
+  parseRnaTemplateStructure,
   parseTemplateStructure,
   type TemplateAlignmentResult,
 } from './localfold-template';
@@ -3016,6 +3019,41 @@ export function compileNodeInputPreview(
           // x0 is matched atom-by-atom against the featurised job in the worker.
           const x0Label = baseCfg.templateSource.filename || baseCfg.templateSource.format.toUpperCase();
           templateHeadlinePart = ` · x₀: ${x0Label}`;
+        } else if (rep && baseCfg.templateFamily === 'rna') {
+          try {
+            const parsedRnaTpl = parseRnaTemplateStructure(baseCfg.templateSource.text);
+            parsedTplResidueCount = parsedRnaTpl.totalC1Residues;
+            const parsedRep = parseCandidatePolymerChains(
+              rep.sequence,
+              rep.chainLengths,
+              rep.chainKinds,
+              rep.polymerType ?? seqSet?.polymerType,
+            );
+            const queryLengths = [
+              ...parsedRep.chainLengths,
+              ...dnaSeqs.map((s) => s.length),
+              ...rnaSeqs.map((s) => s.length),
+            ].filter((l) => l > 0);
+            const cov = estimateRnaTemplateCoverage(parsedRnaTpl, queryLengths);
+            const pct =
+              cov.totalQueryResidues > 0 ? Math.round(cov.coverage * 100) : 0;
+            templateSummaryFields = {
+              ...templateSummaryFields,
+              templateMatchedResidues: cov.matchedResidues,
+              templateTotalResidues: cov.totalQueryResidues,
+              templateCoverage: `${cov.matchedResidues}/${cov.totalQueryResidues} (${pct}%)`,
+            };
+            const tplLabel =
+              baseCfg.templateSource.filename || baseCfg.templateSource.format.toUpperCase();
+            templateHeadlinePart = ` · RNA C1' Template: ${tplLabel} (${pct}% matched)`;
+          } catch (err) {
+            availability = 'error';
+            pushIssue({
+              severity: 'error',
+              source: 'compiler',
+              message: err instanceof Error ? err.message : String(err),
+            });
+          }
         } else if (rep) {
           try {
             const tplPolicy = getLocalFoldTemplateDialectPolicy(modelKey);

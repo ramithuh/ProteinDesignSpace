@@ -18,15 +18,18 @@
   } from '$lib/engine/bioemu2-constants';
   import { sanitizeParamsOnModeSwitch, switchBioemu2Mode } from '$lib/engine/graph-utils';
   import { resolveSequenceCapMode, type NodeFlowInfo } from '$lib/engine/batch-flow';
-  import { parseCandidateProteinChains } from '$lib/engine/localfold-msa';
+  import { parseCandidatePolymerChains, parseCandidateProteinChains } from '$lib/engine/localfold-msa';
   import {
     alignQueryToTemplate,
+    estimateRnaTemplateCoverage,
     getLocalFoldTemplateDialectPolicy,
     isLocalFoldTemplateCapable,
     localFoldTemplateFamily,
+    parseRnaTemplateStructure,
     parseTemplateStructure,
     resolveLocalFoldTemplateSource,
     suggestTemplateCapableModel,
+    validateDotBracketSecondaryStructure,
   } from '$lib/engine/localfold-template';
   import { NUMERIC_SPECS, type NumericFieldSpec } from '$lib/engine/param-validation';
   import { resolveAutoModelLabelOnChange } from '../node-display-helpers';
@@ -199,6 +202,34 @@
   let lfLagNs = $derived(Number(node.params.propagationLagNs ?? BIOEMU2_DEFAULT_LAG_NS));
   let lfIsTemplateCapable = $derived(isLocalFoldTemplateCapable(lfModelId));
   let lfTemplateFamily = $derived(localFoldTemplateFamily(lfModelId));
+  let lfIsNucleo = $derived(lfModelId === 'nucleo1');
+  let lfSecondaryStructure = $derived(String(node.params.secondaryStructure ?? ''));
+  let lfSecondaryStructureCheck = $derived.by(() => {
+    if (!lfIsNucleo || !lfSecondaryStructure.trim()) return null;
+    const rep = upstreamSequences?.candidates?.[0];
+    let expectedLengths: number[] | undefined;
+    if (rep) {
+      const parsedCand = parseCandidatePolymerChains(
+        rep.sequence,
+        rep.chainLengths,
+        rep.chainKinds,
+        rep.polymerType ?? upstreamSequences?.polymerType,
+      );
+      const extraDna = String(node.params.dnaSequences ?? '')
+        .split(/[:,;\s]+/)
+        .map((s) => s.replace(/[^ACGT]/gi, ''))
+        .filter(Boolean)
+        .map((s) => s.length);
+      const extraRna = String(node.params.rnaSequences ?? '')
+        .split(/[:,;\s]+/)
+        .map((s) => s.replace(/[^ACGU]/gi, ''))
+        .filter(Boolean)
+        .map((s) => s.length);
+      const all = [...parsedCand.chainLengths, ...extraDna, ...extraRna].filter((l) => l > 0);
+      if (all.length > 0) expectedLengths = all;
+    }
+    return validateDotBracketSecondaryStructure(lfSecondaryStructure, expectedLengths);
+  });
   let hasConnectedTemplatePort = $derived(Boolean(hasTemplatePort));
   let hasInlineTemplate = $derived(templatePdbTextDraft.trim().length > 0);
   let expectedTemplateSha = $derived(String(node.params.expectedTemplateSha256 ?? '').trim());
@@ -275,6 +306,55 @@
           totalQueryResidues: null,
           coveragePct: null,
           warnings: [...src.warnings],
+        };
+      }
+      if (lfTemplateFamily === 'rna') {
+        const parsedRna = parseRnaTemplateStructure(src.text);
+        let matchedResidues: number | null = null;
+        let totalQueryResidues: number | null = null;
+        let coveragePct: number | null = null;
+        const warnings = [...src.warnings];
+        const rep = upstreamSequences?.candidates?.[0];
+        if (rep) {
+          const parsedCand = parseCandidatePolymerChains(
+            rep.sequence,
+            rep.chainLengths,
+            rep.chainKinds,
+            rep.polymerType ?? upstreamSequences?.polymerType,
+          );
+          const extraDna = String(node.params.dnaSequences ?? '')
+            .split(/[:,;\s]+/)
+            .map((s) => s.replace(/[^ACGT]/gi, ''))
+            .filter(Boolean)
+            .map((s) => s.length);
+          const extraRna = String(node.params.rnaSequences ?? '')
+            .split(/[:,;\s]+/)
+            .map((s) => s.replace(/[^ACGU]/gi, ''))
+            .filter(Boolean)
+            .map((s) => s.length);
+          const queryLengths = [...parsedCand.chainLengths, ...extraDna, ...extraRna].filter(
+            (l) => l > 0,
+          );
+          if (queryLengths.length > 0) {
+            const cov = estimateRnaTemplateCoverage(parsedRna, queryLengths);
+            matchedResidues = cov.matchedResidues;
+            totalQueryResidues = cov.totalQueryResidues;
+            coveragePct =
+              cov.totalQueryResidues > 0 ? Math.round(cov.coverage * 100) : 0;
+            warnings.push(...cov.warnings);
+          }
+        }
+        return {
+          kind: 'ready',
+          sourceKind: src.sourceKind,
+          format: parsedRna.format,
+          chainCount: parsedRna.chains.length,
+          totalResidues: parsedRna.totalC1Residues,
+          bothProvided: src.bothProvided,
+          matchedResidues,
+          totalQueryResidues,
+          coveragePct,
+          warnings,
         };
       }
       const policy = getLocalFoldTemplateDialectPolicy(lfModelId);
@@ -597,6 +677,32 @@
   </label>
 {/if}
 
+{#if lfIsNucleo}
+  <label class="full">
+    Secondary structure (dot-bracket)
+    <input
+      type="text"
+      spellcheck="false"
+      class:input-error={Boolean(lfSecondaryStructureCheck && !lfSecondaryStructureCheck.valid)}
+      {disabled}
+      placeholder="e.g. ((((....)))) or ((..[[..))..]]"
+      value={lfSecondaryStructure}
+      oninput={(e) => onSetParam('secondaryStructure', e.currentTarget.value)}
+    />
+    {#if lfSecondaryStructureCheck && !lfSecondaryStructureCheck.valid && lfSecondaryStructureCheck.error}
+      <span class="field-hint err" role="alert">{lfSecondaryStructureCheck.error}</span>
+    {:else if lfSecondaryStructureCheck && lfSecondaryStructureCheck.valid}
+      <span class="field-hint ok">
+        ✓ {lfSecondaryStructureCheck.pairCount} base pair{lfSecondaryStructureCheck.pairCount === 1 ? '' : 's'} ({lfSecondaryStructureCheck.normalized.replace(/[&:]/g, '').length} nt)
+      </span>
+    {:else}
+      <span class="field-hint">
+        Optional RNA base-pairing constraints for ContactMapModule (<code>()</code>, pseudoknots <code>[] {'{}'} &lt;&gt; Aa</code>, multi-chain <code>:</code>/<code>&amp;</code>). Leave blank for unconditioned folding.
+      </span>
+    {/if}
+  </label>
+{/if}
+
 <label>
   Batch limit
   <select
@@ -875,7 +981,9 @@
         {disabled}
         placeholder={lfIsPropagation
           ? 'All-atom PDB ATOM or mmCIF _atom_site starting structure (used when no template port is wired)…'
-          : 'Optional inline PDB ATOM or mmCIF _atom_site template (used when no template port is wired)…'}
+          : lfTemplateFamily === 'rna'
+            ? "Optional inline RNA PDB or mmCIF template with C1' atoms (used when no template port is wired)…"
+            : 'Optional inline PDB ATOM or mmCIF _atom_site template (used when no template port is wired)…'}
         value={templatePdbTextDraft}
         oninput={(e) => onScheduleTextParam('templatePdbText', e.currentTarget.value)}
         onblur={onFlushPendingTextCommit}
@@ -895,7 +1003,7 @@
         <span class="field-hint ok">
           ✓ {templatePreview.format.toUpperCase()} ({templatePreview.sourceKind}) ·
           {templatePreview.chainCount} chain{templatePreview.chainCount === 1 ? '' : 's'},
-          {templatePreview.totalResidues} residues
+          {templatePreview.totalResidues} {lfTemplateFamily === 'rna' ? "C1' nt" : 'residues'}
           {#if templatePreview.matchedResidues !== null && templatePreview.totalQueryResidues !== null}
             · Matched {templatePreview.matchedResidues}/{templatePreview.totalQueryResidues} ({templatePreview.coveragePct}%)
           {/if}
@@ -916,6 +1024,10 @@
         />
         <span>Preserve inter-chain template geometry (<code>templateSpanChains</code>)</span>
       </label>
+    {:else if lfTemplateFamily === 'rna'}
+      <span class="field-hint full">
+        Nucleo reads RNA <code>C1'</code> 3D coordinates from PDB or mmCIF templates via <code>RnaTemplateEmbedder</code> (matched by chain ID and 1-based residue number).
+      </span>
     {:else if lfTemplateFamily === 'af2-monomer'}
       <span class="field-hint full">
         AF2 Monomer Models 1–2 always preserve all pair geometry; cross-chain template masking (<code>templateSpanChains</code>) requires AF2-Multimer or an AF3-family model.

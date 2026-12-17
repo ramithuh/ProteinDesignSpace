@@ -6,19 +6,27 @@ import {
   parseStructureText,
 } from '$lib/protein-ops/pdb';
 import { computeGeometryStats, computeRnaTmD0, kabschAlign } from '$lib/protein-ops/kabsch';
-import { validateSequenceText } from '$lib/engine/param-validation';
+import { validateNodeParams, validateSequenceText } from '$lib/engine/param-validation';
 import { materializeSequenceInputNode } from '$lib/plugins/sequence-input/cpu-runner';
 import { runPdbInputCpu } from '$lib/plugins/pdb-input/cpu-runner';
 import { parseCandidatePolymerChains, validateAndParseA3mText } from '$lib/engine/localfold-msa';
 import { LOCALFOLD_MODEL_OPTIONS } from '$lib/engine/registry';
 import { getLegacyModelCardForAdapter } from '$lib/engine/model-cards';
 import { CATALOG_CATEGORIES } from '$lib/engine/catalog';
-import { isLocalFoldTemplateCapable, localFoldTemplateFamily } from '$lib/engine/localfold-template';
+import {
+  estimateRnaTemplateCoverage,
+  isLocalFoldTemplateCapable,
+  localFoldTemplateFamily,
+  parseRnaTemplateStructure,
+  validateDotBracketSecondaryStructure,
+} from '$lib/engine/localfold-template';
 import { resolveLocalFoldEffectiveConfig } from '$lib/engine/conditioning';
 import { encodeGraphToFlow, parseFlowDsl } from '$lib/engine/flow-dsl';
-import { validateBioCapabilities } from '$lib/engine/bio-capabilities';
+import { validateBioCapabilities, verifyRuntimeNodeInputs } from '$lib/engine/bio-capabilities';
 import { summarizeArtifactForMcp } from '$lib/engine/mcp-live-bridge';
-import type { FoldedStructure, StructureArtifact, WorkflowNode } from '$lib/engine/types';
+import { formatNodeParamSummary } from '$lib/ui/node-display-helpers';
+import { localfoldAf2Plugin } from '$lib/plugins/localfold-af2';
+import type { FoldedStructure, SequenceSet, StructureArtifact, WorkflowGraph, WorkflowNode } from '$lib/engine/types';
 
 function makeRnaPdb(): string {
   // 4-nt RNA (G, C, U, PSU) where:
@@ -116,14 +124,16 @@ describe('Nucleo & first-class RNA support', () => {
     expect(fullCif.caCoords[6]).toBeCloseTo(16.5, 3);
   });
 
-  it('computes RNA geometry stats with 8.0 Å trace threshold and US-align RNA d0 superposition', () => {
-    // 6-nt RNA trace spaced 5.8 Å apart (typical C1'-C1' distance; would be flagged as breaks under 4.5 Å protein threshold!)
-    const coords = new Float32Array(6 * 3);
-    for (let i = 0; i < 6; i++) {
-      coords[i * 3 + 0] = i * 5.8;
-      coords[i * 3 + 1] = Math.sin(i * 0.5) * 1.5;
-      coords[i * 3 + 2] = Math.cos(i * 0.5) * 1.5;
-    }
+  it('computes RNA geometry stats with 9.5 Å C1’-C1’ trace threshold and US-align RNA d0 superposition', () => {
+    // 6-nt RNA trace including an 8.83 Å sharp-turn C1'-C1' step (valid intact covalent O3'-P bond, must not trigger false break!)
+    const coords = new Float32Array([
+      0.0, 0.0, 0.0,
+      5.8, 0.5, 0.0,
+      11.6, 0.0, 0.5,
+      20.43, 0.0, 0.5, // 8.83 Å sharp turn (<= 9.5 Å)
+      26.2, 0.8, 0.0,
+      31.9, 0.2, 0.4,
+    ]);
     const rnaGeom = computeGeometryStats(coords, undefined, undefined, undefined, {
       polymerType: 'rna',
     });
@@ -132,6 +142,12 @@ describe('Nucleo & first-class RNA support', () => {
     expect(rnaGeom.helixPct).toBe(0);
     expect(rnaGeom.sheetPct).toBe(0);
     expect(rnaGeom.coilPct).toBe(0);
+
+    // Real RNA break (> 9.5 Å) is still flagged, and protein CA-CA threshold (4.5 Å) is unchanged
+    const brokenRna = new Float32Array([0, 0, 0, 5.8, 0, 0, 16.0, 0, 0]);
+    expect(computeGeometryStats(brokenRna, undefined, undefined, undefined, { polymerType: 'rna' }).chainBreaks).toBe(1);
+    const brokenProt = new Float32Array([0, 0, 0, 3.8, 0, 0, 8.9, 0, 0]);
+    expect(computeGeometryStats(brokenProt, undefined, undefined, undefined, { polymerType: 'protein' }).chainBreaks).toBe(1);
 
     // US-align RNA d0 piecewise curve
     expect(computeRnaTmD0(10)).toBeCloseTo(0.3, 6);
@@ -235,20 +251,21 @@ describe('Nucleo & first-class RNA support', () => {
     const bioIssues = validateBioCapabilities(parsed.graph!);
     expect(bioIssues.some((i) => i.code === 'af3-apo-refold-note')).toBe(false);
 
-    // Registry, config, template-free, model card, and catalog checks
+    // Registry, config, RNA template capability, model card, and catalog checks
     const opt = LOCALFOLD_MODEL_OPTIONS.find((m) => m.id === 'nucleo1');
     expect(opt).toBeDefined();
     expect(opt!.family).toBe('af3');
+    expect(opt!.approxMB).toBe(278);
     expect(opt!.license).toBe('Apache-2.0');
     expect(opt!.pairChannels).toBe(128);
     expect(resolveLocalFoldEffectiveConfig({ modelKey: 'nucleo1' }).isAf3).toBe(true);
-    expect(localFoldTemplateFamily('nucleo1')).toBe('none');
-    expect(isLocalFoldTemplateCapable('nucleo1')).toBe(false);
+    expect(localFoldTemplateFamily('nucleo1')).toBe('rna');
+    expect(isLocalFoldTemplateCapable('nucleo1')).toBe(true);
 
     const card = getLegacyModelCardForAdapter('localfold-af2', { model: 'nucleo1' });
     expect(card).toBeDefined();
     expect(JSON.stringify(card)).toContain('Nucleo');
-    expect(JSON.stringify(card)).toContain('7a2c381f48b2');
+    expect(JSON.stringify(card)).toContain('6afda3104a49');
 
     const predCat = CATALOG_CATEGORIES.find((c) => c.id === 'prediction');
     expect(predCat?.subGroups.flatMap((g) => g.items).some((i) => i.key === 'nucleo1')).toBe(true);
@@ -290,5 +307,171 @@ describe('Nucleo & first-class RNA support', () => {
     const rnaStruct = pdbOut.structure as StructureArtifact;
     expect(rnaStruct.label).toContain('RNA(A)');
     expect(rnaStruct.label).not.toContain('DNA(A)');
+  });
+
+  it('validates Nucleo PR #2 dot-bracket secondaryStructure, RNA C1’ templates, ?flow= DSL round-trip, and +SS/+tpl summaries', async () => {
+    // 1. Dot-bracket syntax validation: empty (unconditioned), hairpin, pseudoknots, letter pairs, multi-chain
+    expect(validateDotBracketSecondaryStructure('').valid).toBe(true);
+    expect(validateDotBracketSecondaryStructure('   ').normalized).toBe('');
+
+    const hairpin = validateDotBracketSecondaryStructure('((((....))))');
+    expect(hairpin.valid).toBe(true);
+    expect(hairpin.pairCount).toBe(4);
+
+    const pseudoknot = validateDotBracketSecondaryStructure('((..[[..))..]]');
+    expect(pseudoknot.valid).toBe(true);
+    expect(pseudoknot.pairCount).toBe(4);
+
+    const letterPk = validateDotBracketSecondaryStructure('((..AA..))..aa');
+    expect(letterPk.valid).toBe(true);
+    expect(letterPk.pairCount).toBe(4);
+
+    const multiChain = validateDotBracketSecondaryStructure('(((...))) : (((...)))', [9, 9]);
+    expect(multiChain.valid).toBe(true);
+    expect(multiChain.pairCount).toBe(6);
+
+    const multiAmp = validateDotBracketSecondaryStructure('((..))&((..))', [6, 6]);
+    expect(multiAmp.valid).toBe(true);
+
+    // Invalid dot-bracket cases fail clearly
+    expect(validateDotBracketSecondaryStructure('((((....)))').valid).toBe(false);
+    expect(validateDotBracketSecondaryStructure('(((....))))').valid).toBe(false);
+    expect(validateDotBracketSecondaryStructure('((..[[..))').valid).toBe(false);
+    expect(validateDotBracketSecondaryStructure('(((?)))').valid).toBe(false);
+    expect(validateDotBracketSecondaryStructure('((((....))))', [10]).valid).toBe(false);
+
+    // validateNodeParams enforces secondaryStructure syntax & nucleo1-only scope
+    expect(
+      validateNodeParams({
+        id: 'n1',
+        adapterId: 'localfold-af2',
+        params: { model: 'nucleo1', secondaryStructure: '((..[[..))..]]' },
+      }),
+    ).toEqual([]);
+    expect(
+      validateNodeParams({
+        id: 'n2',
+        adapterId: 'localfold-af2',
+        params: { model: 'nucleo1', secondaryStructure: '((..[[' },
+      }).length,
+    ).toBeGreaterThan(0);
+    expect(
+      validateNodeParams({
+        id: 'n3',
+        adapterId: 'localfold-af2',
+        params: { model: 'boltz2', secondaryStructure: '((((....))))' },
+      }).length,
+    ).toBeGreaterThan(0);
+
+    // 2. ?flow= DSL round-trip with dot-bracket pseudoknot & Markdown-safe percent encoding
+    const pkSeq = 'GGCGUAAGCUUCGGCUGCUUACGGCCAA';
+    const pkDbn = '((((..[[[[....))))....]]]]..';
+    const pkGraph: WorkflowGraph = {
+      id: 'nucleo-pk-test',
+      name: 'Nucleo Pseudoknot',
+      nodes: [
+        {
+          id: 'seq1',
+          adapterId: 'sequence-input',
+          params: { polymerType: 'rna', sequence: pkSeq },
+        },
+        {
+          id: 'fold1',
+          adapterId: 'localfold-af2',
+          params: { model: 'nucleo1', secondaryStructure: pkDbn, recycles: 2, diffusionSteps: 25 },
+        },
+      ],
+      edges: [
+        { fromNode: 'seq1', fromPort: 'sequences', toNode: 'fold1', toPort: 'sequences' },
+      ],
+    };
+    const encoded = encodeGraphToFlow(pkGraph);
+    // Markdown-safe URL must not contain raw (, ), [, ], <, >
+    expect(encoded.flow).not.toMatch(/[()[\]<>]/);
+    const decoded = parseFlowDsl(decodeURIComponent(encoded.flow));
+    expect(decoded.errors).toEqual([]);
+    expect(decoded.graph!.nodes[1].params.model).toBe('nucleo1');
+    expect(decoded.graph!.nodes[1].params.secondaryStructure).toBe(pkDbn);
+
+    // 3. RNA C1' template validation (PDB & mmCIF) + bio-capabilities static & runtime checks
+    const rnaTplPdb = makeRnaPdb();
+    const parsedRnaTpl = parseRnaTemplateStructure(rnaTplPdb);
+    expect(parsedRnaTpl.format).toBe('pdb');
+    expect(parsedRnaTpl.totalC1Residues).toBe(2); // res 1 & 2 carry C1'
+    const cov = estimateRnaTemplateCoverage(parsedRnaTpl, [4]);
+    expect(cov.matchedResidues).toBe(2);
+    expect(cov.totalQueryResidues).toBe(4);
+
+    // Empty / non-C1' PDB fails clearly
+    expect(() => parseRnaTemplateStructure('')).toThrow();
+    expect(() =>
+      parseRnaTemplateStructure(
+        'ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00 50.00           C  \nEND\n',
+      ),
+    ).toThrow(/C1'/);
+
+    // Static + runtime bio-capabilities: wiring RNA PDB -> Nucleo template port succeeds without false protein error
+    const rnaTplGraph: WorkflowGraph = {
+      id: 'nucleo-tpl-test',
+      name: 'Nucleo RNA Template',
+      nodes: [
+        { id: 'seq1', adapterId: 'sequence-input', params: { polymerType: 'rna', sequence: 'GCUUGC' } },
+        { id: 'pdb1', adapterId: 'pdb-input', params: { mode: 'custom', pdbText: rnaTplPdb, filename: 'rna_tpl.pdb' } },
+        { id: 'fold1', adapterId: 'localfold-af2', params: { model: 'nucleo1' } },
+      ],
+      edges: [
+        { fromNode: 'seq1', fromPort: 'sequences', toNode: 'fold1', toPort: 'sequences' },
+        { fromNode: 'pdb1', fromPort: 'structure', toNode: 'fold1', toPort: 'template' },
+      ],
+    };
+    const staticIssues = validateBioCapabilities(rnaTplGraph);
+    expect(
+      staticIssues.filter((i) => i.severity === 'error' && i.code.startsWith('localfold-template')),
+    ).toEqual([]);
+
+    const pdbArtifact = (await runPdbInputCpu(rnaTplGraph.nodes[1])).structure as StructureArtifact;
+    const seqArtifact: SequenceSet = materializeSequenceInputNode(rnaTplGraph.nodes[0]);
+    const runtimeRes = verifyRuntimeNodeInputs(
+      rnaTplGraph.nodes[2],
+      { sequences: seqArtifact, template: pdbArtifact },
+    );
+    expect(runtimeRes.errors).toEqual([]);
+
+    // Protein-only PDB wired to Nucleo template port fails cleanly with C1' diagnostic
+    const badTplArtifact: StructureArtifact = {
+      ...pdbArtifact,
+      pdbText: 'ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00 50.00           C  \nEND\n',
+    };
+    const badRuntimeRes = verifyRuntimeNodeInputs(
+      rnaTplGraph.nodes[2],
+      { sequences: seqArtifact, template: badTplArtifact },
+    );
+    expect(badRuntimeRes.errors.some((e) => e.code === 'localfold-template-invalid')).toBe(true);
+
+    // 4. Node display helpers & plugin canvas summary surface +SS and +tpl cleanly
+    const ssSummary = formatNodeParamSummary('localfold-af2', {
+      model: 'nucleo1',
+      secondaryStructure: '((((....))))',
+    });
+    expect(ssSummary).toContain('+SS');
+    expect(
+      formatNodeParamSummary('localfold-af2', {
+        model: 'nucleo1',
+        secondaryStructure: '',
+      }),
+    ).not.toContain('+SS');
+    expect(
+      formatNodeParamSummary('localfold-af2', {
+        model: 'nucleo1',
+        secondaryStructure: '((((....))))',
+        templatePdbText: rnaTplPdb,
+      }),
+    ).toContain('+SS +tpl');
+    expect(
+      localfoldAf2Plugin.display?.formatCanvasSummary?.({
+        model: 'nucleo1',
+        secondaryStructure: '((((....))))',
+      }),
+    ).toContain('+SS');
   });
 });

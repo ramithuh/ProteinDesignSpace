@@ -20,7 +20,10 @@ import {
   getLocalFoldTemplateDialectPolicy,
   hasInlineTemplateOrExpectation,
   LocalFoldTemplateError,
+  parseRnaTemplateStructure,
   parseTemplateStructure,
+  validateDotBracketSecondaryStructure,
+  type ParsedRnaTemplateStructure,
   type ParsedTemplateStructure,
   type ResolvedLocalFoldTemplateSource,
   type TemplateAlignmentResult,
@@ -91,9 +94,10 @@ const AF3_MODELS = new Set([
   'af3',
 ]);
 
-// Pinned immutable Hugging Face revision for Nucleo (nucleo_post_casp v1.0.3, Apache-2.0) INT5-g32 bundle.
+// Pinned immutable Hugging Face revision for Nucleo (nucleo_post_casp v1.0.3, Apache-2.0) PR #2
+// conditioned INT5-g32 bundle (484 tensors: ContactMapModule + RnaTemplateEmbedder, 278.0 MiB).
 const NUCLEO1_REMOTE_WEIGHTS_BASE =
-  'https://huggingface.co/ramithuh/nucleo1-webgpu/resolve/7a2c381f48b2e5922764a47c43798053d0a07be8/model-nucleo1-int5/';
+  'https://huggingface.co/ramithuh/nucleo1-webgpu/resolve/6afda3104a4980a330f38e73249ef7514b4b46c8/model-nucleo1-cond-int5/';
 
 function collectOwnedTransferables(views: Array<ArrayBufferView | undefined>): Transferable[] {
   const seen = new Set<ArrayBuffer>();
@@ -226,17 +230,29 @@ async function ensureCoreModules(ctx: WorkerRunContext) {
 async function ensureAf3Modules(ctx: WorkerRunContext) {
   if (lfAf3) return;
   ctx.progress('init', 0.04, 'Loading LocalFold AF3 / RF3 / Boltz-2 WebGPU kernels...');
-  const [foldMod, diffWeightsMod, weightsMod, featuriseMod, batchMod, dialectMod, residentMod, ccdMod] =
-    await Promise.all([
-      importVendor('webgpu/af3/fold.js'),
-      importVendor('shared/af3/weights/diffusion-weights.js'),
-      importVendor('shared/af3/weights/weights.js'),
-      importVendor('shared/af3/featurise/featurise.js'),
-      importVendor('shared/af3/featurise/batch.js'),
-      importVendor('shared/af3/dialect.js'),
-      importVendor('webgpu/runtime/resident.js'),
-      importVendor('shared/af3/featurise/ccd-component.js'),
-    ]);
+  const [
+    foldMod,
+    diffWeightsMod,
+    weightsMod,
+    featuriseMod,
+    batchMod,
+    dialectMod,
+    residentMod,
+    ccdMod,
+    rnaTplMod,
+    constraintsMod,
+  ] = await Promise.all([
+    importVendor('webgpu/af3/fold.js'),
+    importVendor('shared/af3/weights/diffusion-weights.js'),
+    importVendor('shared/af3/weights/weights.js'),
+    importVendor('shared/af3/featurise/featurise.js'),
+    importVendor('shared/af3/featurise/batch.js'),
+    importVendor('shared/af3/dialect.js'),
+    importVendor('webgpu/runtime/resident.js'),
+    importVendor('shared/af3/featurise/ccd-component.js'),
+    importVendor('shared/af3/featurise/rna-template.js'),
+    importVendor('shared/af3/featurise/constraints.js'),
+  ]);
   lfAf3 = {
     foldBatch: foldMod.foldBatch,
     foldWeights: diffWeightsMod.foldWeights,
@@ -247,6 +263,10 @@ async function ensureAf3Modules(ctx: WorkerRunContext) {
     releaseResidentWeights: residentMod.releaseResidentWeights,
     ccdUrl: ccdMod.ccdUrl,
     parseCcdComponent: ccdMod.parseCcdComponent,
+    rnaTemplateSlotFromStructure: rnaTplMod.rnaTemplateSlotFromStructure,
+    normalizeRnaTemplateSlots: rnaTplMod.normalizeRnaTemplateSlots,
+    hasContactMap: constraintsMod.hasContactMap,
+    normalizeSecondaryStructure: constraintsMod.normalizeSecondaryStructure,
   };
 }
 
@@ -543,6 +563,7 @@ createWorkerHarness({
         ligandCcdCodes: p.ligandCcdCodes,
         dnaSequences: p.dnaSequences,
         rnaSequences: p.rnaSequences,
+        secondaryStructure: p.secondaryStructure,
         esmfold2Steps: p.esmfold2Steps,
         bioemu2Mode: p.bioemu2Mode,
         numSamples: p.numSamples,
@@ -566,6 +587,7 @@ createWorkerHarness({
       ligandCcdCodes,
       dnaSeqs,
       rnaSeqs,
+      secondaryStructure,
       ligandSmiles,
       bioemu2Mode,
       numSamples,
@@ -604,12 +626,34 @@ createWorkerHarness({
     if (templateSourceError) {
       throw new Error(templateSourceError);
     }
-    const parsedTemplate: ParsedTemplateStructure | null = templateSource && !isBioemu2Propagation
-      ? parseTemplateStructure(templateSource.text, {
-          altlocFirst: getLocalFoldTemplateDialectPolicy(modelKey).altlocFirst,
-          arginines: baseConfig.templateFamily === 'af3',
-        })
-      : null;
+    const isRnaTemplateModel = baseConfig.templateFamily === 'rna';
+    const parsedRnaTemplate: ParsedRnaTemplateStructure | null =
+      templateSource && !isBioemu2Propagation && isRnaTemplateModel
+        ? parseRnaTemplateStructure(templateSource.text)
+        : null;
+    const parsedTemplate: ParsedTemplateStructure | null =
+      templateSource && !isBioemu2Propagation && !isRnaTemplateModel
+        ? parseTemplateStructure(templateSource.text, {
+            altlocFirst: getLocalFoldTemplateDialectPolicy(modelKey).altlocFirst,
+            arginines: baseConfig.templateFamily === 'af3',
+          })
+        : null;
+    const rawSecondaryStructure = p.secondaryStructure;
+    if (
+      rawSecondaryStructure !== undefined &&
+      rawSecondaryStructure !== null &&
+      String(rawSecondaryStructure).trim().length > 0
+    ) {
+      if (modelKey !== 'nucleo1') {
+        throw new Error(
+          `Secondary structure conditioning (secondaryStructure) is only supported by Nucleo ("nucleo1"), not "${modelKey}".`,
+        );
+      }
+      const ssCheck = validateDotBracketSecondaryStructure(rawSecondaryStructure);
+      if (!ssCheck.valid && ssCheck.error) {
+        throw new Error(ssCheck.error);
+      }
+    }
     // Reject non-canonical DNA/RNA letters explicitly instead of silently stripping them (e.g. ACNGT -> ACGT)
     if (isAf3 || isEsmfold2 || isBioemu2) {
       const rawDnaTokens = Array.isArray(p.dnaSequences)
@@ -906,7 +950,7 @@ createWorkerHarness({
       isAf2Mono,
       isAf2Multi,
       isEsmfold2,
-      hasTemplate: Boolean(parsedTemplate),
+      hasTemplate: Boolean(parsedTemplate || parsedRnaTemplate),
       hasHoloContext,
       hasMultiChainTarget,
     });
@@ -1591,6 +1635,10 @@ createWorkerHarness({
         // Use upstream af3BatchFromA3m for BOTH single-sequence (alignment = null) and MSA paths:
         // it enforces dialect boundary inversions (`dedupeSelfMsa === false` -> `duplicateQueryRow: true`
         // for AF3/OpenBind-0 depth-2 parity, `dropTerminalAtoms` -> `terminalAtoms`, `seed` -> `conformerSeed`).
+        const normalizedSs =
+          modelKey === 'nucleo1' && lfAf3.normalizeSecondaryStructure
+            ? lfAf3.normalizeSecondaryStructure(secondaryStructure)
+            : undefined;
         const { batch } = lfAf3.af3BatchFromA3m(colonSeq, msa.af3Alignment, {
           ...featOpts,
           seed: itemSeed,
@@ -1601,15 +1649,47 @@ createWorkerHarness({
                 ...(parsedLigands.length > 0 ? { ligands: parsedLigands } : {}),
               }
             : {}),
+          ...(normalizedSs !== undefined
+            ? {
+                secondaryStructure: normalizedSs,
+                modelName: dialect?.name ?? modelKey,
+              }
+            : {}),
         });
-        const templateSlots = alignment
-          ? buildAf3TemplateSlots(
-              { tokens: batch.tokens, residueOfToken: batch.residueOfToken },
-              alignment,
-              modelKey,
-              { spanChains: templateSpanChains },
-            )
-          : undefined;
+        const usedContactMap = Boolean(lfAf3.hasContactMap?.(batch));
+        if (usedContactMap && !loadedAf3.weights?.trunk?.contactMap) {
+          throw new Error(
+            'This Nucleo weight bundle has no ContactMapModule weights and cannot accept secondaryStructure conditioning.',
+          );
+        }
+        let templateSlots: unknown;
+        let rnaTemplateProvenance: Partial<ArtifactProvenance> | null = null;
+        if (dialect?.rnaTemplateEmbedder === true && templateSource) {
+          if (!loadedAf3.weights?.trunk?.template) {
+            throw new Error(
+              'This Nucleo weight bundle has no RnaTemplateEmbedder weights and cannot accept RNA templates.',
+            );
+          }
+          const rnaSlot = lfAf3.rnaTemplateSlotFromStructure(templateSource.text, batch);
+          templateSlots = lfAf3.normalizeRnaTemplateSlots([rnaSlot], batch.tokens);
+          rnaTemplateProvenance = {
+            templateUsed: true,
+            templateFormat: templateSource.format,
+            templateDigest: templateSource.digest,
+            templateMatchedResidues: Number(rnaSlot.covered ?? 0),
+            templateTotalResidues: Number(
+              batch.tokens ?? allPolymerSeqs.reduce((sum, s) => sum + s.length, 0),
+            ),
+            ...(templateSource.warnings.length > 0 ? { warnings: templateSource.warnings } : {}),
+          };
+        } else if (alignment) {
+          templateSlots = buildAf3TemplateSlots(
+            { tokens: batch.tokens, residueOfToken: batch.residueOfToken },
+            alignment,
+            modelKey,
+            { spanChains: templateSpanChains },
+          );
+        }
         const result = await lfAf3.foldBatch(gpuDevice, batch, loadedAf3.weights, {
           mode: 'diffusion',
           steps: diffusionSteps,
@@ -1792,9 +1872,12 @@ createWorkerHarness({
             ...(earlyStopped ? { earlyStopped: true } : {}),
             msaMode,
             msaDepth: msa.msaDepth,
-            ...(templateSource && alignment
-              ? buildTemplateProvenance(templateSource, alignment, effectiveTemplateSpanChains)
-              : {}),
+            ...(usedContactMap ? { secondaryStructureUsed: true } : {}),
+            ...(rnaTemplateProvenance
+              ? rnaTemplateProvenance
+              : templateSource && alignment
+                ? buildTemplateProvenance(templateSource, alignment, effectiveTemplateSpanChains)
+                : {}),
           },
           elapsedMs: performance.now() - foldStart,
         });
@@ -1819,6 +1902,7 @@ createWorkerHarness({
         ligandCcdCodes: isAf3 || isEsmfold2 || isBioemu2 ? ligandCcdCodes : [],
         dnaSeqs: isAf3 || isEsmfold2 || isBioemu2 ? dnaSeqs : [],
         rnaSeqs: isAf3 || isEsmfold2 || isBioemu2 ? rnaSeqs : [],
+        ...(modelKey === 'nucleo1' && secondaryStructure ? { secondaryStructure } : {}),
         ...(templateSource
           ? {
               templateDigest: templateSource.digest,

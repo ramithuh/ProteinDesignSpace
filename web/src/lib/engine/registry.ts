@@ -18,8 +18,11 @@ import {
 import {
   hasInlineTemplateOrExpectation,
   isLocalFoldTemplateCapable,
+  localFoldTemplateFamily,
   LocalFoldTemplateError,
+  parseRnaTemplateStructure,
   parseTemplateStructure,
+  validateDotBracketSecondaryStructure,
 } from './localfold-template';
 import { ARTIOS_BACKBONE_MANIFEST } from '../plugins/artios-backbone/manifest';
 import { ARTIOS_POTTS_MANIFEST } from '../plugins/artios-potts/manifest';
@@ -163,7 +166,7 @@ export const LOCALFOLD_MODEL_OPTIONS: LocalFoldModelMeta[] = [
   { id: 'protenix2', label: 'Protenix-v2', shortLabel: 'Protenix-v2', family: 'af3', approxMB: 334, license: 'Apache-2.0', pairChannels: 256 },
   { id: 'opendde', label: 'OpenDDE', shortLabel: 'OpenDDE', family: 'af3', approxMB: 473, license: 'Apache-2.0', pairChannels: 384, tokenExpansionFactor: 2 },
   { id: 'mol1', label: 'Mol-1', shortLabel: 'Mol-1', family: 'af3', approxMB: 510, license: 'Apache-2.0', pairChannels: 448 },
-  { id: 'nucleo1', label: 'Nucleo (RNA 3D · post-CASP v1.0.3)', shortLabel: 'Nucleo (RNA)', family: 'af3', approxMB: 265, license: 'Apache-2.0', pairChannels: 128 },
+  { id: 'nucleo1', label: 'Nucleo (RNA 3D · post-CASP v1.0.3)', shortLabel: 'Nucleo (RNA)', family: 'af3', approxMB: 278, license: 'Apache-2.0', pairChannels: 128 },
   { id: 'intellifold2', label: 'IntelliFold-2', shortLabel: 'IntelliFold-2', family: 'af3', approxMB: 612, license: 'Apache-2.0', pairChannels: 512 },
   { id: 'af3', label: 'AlphaFold 3 (Non-Commercial)', shortLabel: 'AlphaFold 3', family: 'af3', approxMB: 265, license: 'AF3 Non-Commercial', nonCommercial: true, pairChannels: 128 },
   { id: 'ef2-fast-300m', label: 'ESMFold2 Experimental Fast · ESM-C 300M', shortLabel: 'EF2 Fast 300M', family: 'esmfold2', approxMB: 270, license: 'Biohub / Synthyra model terms', pairChannels: 256 },
@@ -3294,6 +3297,16 @@ export const ADAPTER_REGISTRY: Record<string, AdapterManifest> = {
         description: 'RNA chain sequences (separate multiple chains with : or ,) for AF3-class co-folding.',
       },
       {
+        key: 'secondaryStructure',
+        label: 'Secondary structure (dot-bracket)',
+        kind: 'text',
+        tier: 'advanced',
+        defaultValue: '',
+        placeholder: 'e.g. ((((....)))) or ((..[[..))..]]',
+        description:
+          'Nucleo (nucleo1) only: optional RNA dot-bracket secondary structure constraints ((), pseudoknots [] {} <> Aa–Zz, multi-chain : or &). Leave empty for unconditioned folding.',
+      },
+      {
         key: 'seed',
         label: 'Seed',
         kind: 'integer',
@@ -3335,7 +3348,7 @@ export const ADAPTER_REGISTRY: Record<string, AdapterManifest> = {
         defaultValue: '',
         placeholder: 'ATOM      1  N   ALA A   1 ...',
         description:
-          'Optional inline PDB or mmCIF structural template (used when no "template" port edge is wired). Supported by AF2 Models 1–2, AF2-Multimer, and AF3-lineage models. In BioEmu2 MD propagation mode this is the all-atom starting structure (x0) instead.',
+          "Optional inline PDB or mmCIF structural template (used when no \"template\" port edge is wired). Supported by AF2 Models 1–2, AF2-Multimer, AF3-lineage models, and Nucleo (RNA C1' templates). In BioEmu2 MD propagation mode this is the all-atom starting structure (x0) instead.",
       },
       {
         key: 'templateFilename',
@@ -3388,7 +3401,11 @@ export const ADAPTER_REGISTRY: Record<string, AdapterManifest> = {
       }
       if (!isPropagation && !hasTemplatePort && inlineTplText.length > 0) {
         try {
-          parseTemplateStructure(inlineTplText);
+          if (localFoldTemplateFamily(modelId) === 'rna') {
+            parseRnaTemplateStructure(inlineTplText);
+          } else {
+            parseTemplateStructure(inlineTplText);
+          }
         } catch (err) {
           if (err instanceof LocalFoldTemplateError) {
             errs.push(`Invalid inline template structure: ${err.message}`);
@@ -3397,6 +3414,16 @@ export const ADAPTER_REGISTRY: Record<string, AdapterManifest> = {
               `Invalid inline template structure: ${err instanceof Error ? err.message : String(err)}`,
             );
           }
+        }
+      }
+      if (p.secondaryStructure !== undefined && p.secondaryStructure !== null && p.secondaryStructure !== '') {
+        const ssCheck = validateDotBracketSecondaryStructure(p.secondaryStructure);
+        if (!ssCheck.valid && ssCheck.error) {
+          errs.push(ssCheck.error);
+        } else if (ssCheck.normalized.length > 0 && modelId !== 'nucleo1') {
+          errs.push(
+            `Secondary structure conditioning (secondaryStructure) is only supported by Nucleo ("nucleo1"), not "${modelId}".`,
+          );
         }
       }
       if (missingTplUpload) {

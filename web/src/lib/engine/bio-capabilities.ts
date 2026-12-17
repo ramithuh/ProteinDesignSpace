@@ -6,7 +6,7 @@
 import { resolveEffectiveMaxSequences } from './batch-flow';
 import { resolveGninaLigandSource } from '$lib/protein-ops/gnina-prep';
 import { esmfold2Chains, esmfold2ParamIssue } from './localfold-esmfold2';
-import { parseCandidateProteinChains } from './localfold-msa';
+import { parseCandidatePolymerChains, parseCandidateProteinChains } from './localfold-msa';
 import { isBioemu2PropagationParams } from './bioemu2-constants';
 import { ADAPTER_REGISTRY, LOCALFOLD_MODEL_OPTIONS } from './registry';
 import { BENCHMARK_TARGETS, getBenchmarkById, type BenchmarkTargetMeta } from './benchmarks';
@@ -22,13 +22,16 @@ import {
 import {
   alignQueryToTemplate,
   assertInlineTemplateIntegrity,
+  estimateRnaTemplateCoverage,
   getLocalFoldTemplateDialectPolicy,
   hasInlineTemplateOrExpectation,
   isLocalFoldTemplateCapable,
   localFoldTemplateFamily,
+  parseRnaTemplateStructure,
   parseTemplateStructure,
   resolveLocalFoldTemplateSource,
   suggestTemplateCapableModel,
+  validateDotBracketSecondaryStructure,
 } from './localfold-template';
 import {
   BUFFER_OR_SOLVENT_RESNAMES,
@@ -4211,55 +4214,103 @@ function validateBioCapabilitiesCore(
 
       if (staticTplText.length > 0 && !isPropagation) {
         try {
-          const policy = getLocalFoldTemplateDialectPolicy(modelId);
-          const parsedTpl = parseTemplateStructure(staticTplText, {
-            altlocFirst: policy.altlocFirst,
-            arginines: localFoldTemplateFamily(modelId) === 'af3',
-          });
-          if (src) {
+          const tplFamily = localFoldTemplateFamily(modelId);
+          const extractStaticCandidates = (): Array<{
+            sequence: string;
+            chainLengths?: number[];
+            chainIds?: string[];
+            chainKinds?: Array<'protein' | 'dna' | 'rna'>;
+            polymerType?: 'protein' | 'rna' | 'dna' | 'mixed';
+          }> => {
+            if (!src) return [];
             const liveSeqs = outputsByNode?.[src.id]?.sequences as SequenceSet | undefined;
-            let staticCandidates: Array<{
-              sequence: string;
-              chainLengths?: number[];
-              chainIds?: string[];
-            }> = [];
             if (liveSeqs?.candidates?.length) {
-              staticCandidates = selectFoldWorkItems(liveSeqs, node.params).selected.map((c) => ({
+              return selectFoldWorkItems(liveSeqs, node.params).selected.map((c) => ({
                 sequence: c.sequence,
                 chainLengths: c.chainLengths,
                 chainIds: c.chainIds,
+                chainKinds: c.chainKinds,
+                polymerType: c.polymerType ?? liveSeqs.polymerType,
               }));
-            } else if (src.adapterId === 'sequence-input') {
+            }
+            if (src.adapterId === 'sequence-input') {
               const rawSeq = String(src.params.sequence ?? '').trim();
-              if (rawSeq) {
-                const seqStrings = rawSeq.includes('>')
-                  ? rawSeq
-                      .split(/^>/m)
-                      .filter((b) => b.trim().length > 0)
-                      .map((b) => b.split(/\r?\n/).slice(1).join(''))
-                  : [rawSeq];
-                const staticSeqSet: SequenceSet = {
-                  kind: 'SequenceSet',
-                  id: `${src.id}-static`,
-                  parentStructureId: 'none',
+              if (!rawSeq) return [];
+              const seqStrings = rawSeq.includes('>')
+                ? rawSeq
+                    .split(/^>/m)
+                    .filter((b) => b.trim().length > 0)
+                    .map((b) => b.split(/\r?\n/).slice(1).join(''))
+                : [rawSeq];
+              const polyRaw = String(src.params.polymerType ?? 'auto').trim().toLowerCase();
+              const polyHint =
+                polyRaw === 'rna' || polyRaw === 'dna' || polyRaw === 'protein'
+                  ? (polyRaw as 'protein' | 'rna' | 'dna')
+                  : undefined;
+              const staticSeqSet: SequenceSet = {
+                kind: 'SequenceSet',
+                id: `${src.id}-static`,
+                parentStructureId: 'none',
+                sourceModelId: 'sequence-input',
+                ...(polyHint ? { polymerType: polyHint } : {}),
+                candidates: seqStrings.map((sequence, idx) => ({
+                  id: `seq_${idx + 1}`,
+                  sequence,
                   sourceModelId: 'sequence-input',
-                  candidates: seqStrings.map((sequence, idx) => ({
-                    id: `seq_${idx + 1}`,
-                    sequence,
-                    sourceModelId: 'sequence-input',
-                    score: null,
-                    globalScore: null,
-                  })),
-                };
-                staticCandidates = selectFoldWorkItems(staticSeqSet, node.params).selected.map(
-                  (c) => ({
-                    sequence: c.sequence,
-                    chainLengths: c.chainLengths,
-                    chainIds: c.chainIds,
-                  }),
-                );
+                  score: null,
+                  globalScore: null,
+                  ...(polyHint ? { polymerType: polyHint } : {}),
+                })),
+              };
+              return selectFoldWorkItems(staticSeqSet, node.params).selected.map((c) => ({
+                sequence: c.sequence,
+                chainLengths: c.chainLengths,
+                chainIds: c.chainIds,
+                chainKinds: c.chainKinds,
+                polymerType: c.polymerType ?? staticSeqSet.polymerType,
+              }));
+            }
+            return [];
+          };
+
+          if (tplFamily === 'rna') {
+            const parsedRnaTpl = parseRnaTemplateStructure(staticTplText);
+            const staticCandidates = extractStaticCandidates();
+            const cfgForExtra = resolveLocalFoldEffectiveConfig({ modelKey: modelId, params: node.params });
+            const extraChainLengths = [
+              ...cfgForExtra.dnaSeqs.map((s) => s.length),
+              ...cfgForExtra.rnaSeqs.map((s) => s.length),
+            ];
+            for (const cand of staticCandidates) {
+              const parsedCand = parseCandidatePolymerChains(
+                cand.sequence,
+                cand.chainLengths,
+                cand.chainKinds,
+                cand.polymerType,
+              );
+              const queryChainLengths = [...parsedCand.chainLengths, ...extraChainLengths].filter(
+                (l) => l > 0,
+              );
+              if (queryChainLengths.length === 0) continue;
+              try {
+                estimateRnaTemplateCoverage(parsedRnaTpl, queryChainLengths);
+              } catch (err) {
+                issues.push({
+                  severity: 'error',
+                  code: 'localfold-template-mismatch',
+                  nodeId: node.id,
+                  message: `${modelDisplay} RNA template mapping failed: ${err instanceof Error ? err.message : String(err)}`,
+                });
+                break;
               }
             }
+          } else {
+            const policy = getLocalFoldTemplateDialectPolicy(modelId);
+            const parsedTpl = parseTemplateStructure(staticTplText, {
+              altlocFirst: policy.altlocFirst,
+              arginines: tplFamily === 'af3',
+            });
+            const staticCandidates = extractStaticCandidates();
             for (const cand of staticCandidates) {
               const parsedCand = parseCandidateProteinChains(cand.sequence, cand.chainLengths);
               const qChains = parsedCand.chainSeqs
@@ -4863,50 +4914,145 @@ function verifyRuntimeNodeInputsCore(
       for (const w of tplSource.warnings) {
         pushWarning('localfold-template-both-sources', 'conditioning', w, ['template']);
       }
-      try {
-        const policy = getLocalFoldTemplateDialectPolicy(modelId);
-        const parsedTpl = parseTemplateStructure(tplSource.text, {
-          altlocFirst: policy.altlocFirst,
-          arginines: localFoldTemplateFamily(modelId) === 'af3',
-        });
-        for (const cand of work.selected) {
-          const parsedCand = parseCandidateProteinChains(cand.sequence, cand.chainLengths);
-          const queryChains = parsedCand.chainSeqs
-            .map((seq, idx) => ({
-              chainId:
-                cand.chainIds?.[idx]?.trim() ||
-                (idx < 26 ? String.fromCharCode(65 + idx) : `C${idx + 1}`),
-              sequence: seq,
-            }))
-            .filter((c) => c.sequence.length > 0);
-          try {
-            const alignment = alignQueryToTemplate(queryChains, parsedTpl);
-            for (const w of alignment.warnings) {
-              pushWarning('localfold-template-alignment', 'conditioning', `[${cand.id}] ${w}`, [
-                'template',
-              ]);
+      const tplFamily = localFoldTemplateFamily(modelId);
+      const runtimeCfg = resolveLocalFoldEffectiveConfig({ modelKey: modelId, params: node.params });
+      if (tplFamily === 'rna') {
+        try {
+          const parsedRnaTpl = parseRnaTemplateStructure(tplSource.text);
+          const extraChainLengths = [
+            ...runtimeCfg.dnaSeqs.map((s) => s.length),
+            ...runtimeCfg.rnaSeqs.map((s) => s.length),
+          ];
+          for (const cand of work.selected) {
+            const parsedCand = parseCandidatePolymerChains(
+              cand.sequence,
+              cand.chainLengths,
+              cand.chainKinds,
+              cand.polymerType ?? seqSet.polymerType,
+            );
+            const queryChainLengths = [...parsedCand.chainLengths, ...extraChainLengths].filter(
+              (l) => l > 0,
+            );
+            if (queryChainLengths.length === 0) continue;
+            try {
+              const cov = estimateRnaTemplateCoverage(parsedRnaTpl, queryChainLengths);
+              for (const w of cov.warnings) {
+                pushWarning('localfold-template-alignment', 'conditioning', `[${cand.id}] ${w}`, [
+                  'template',
+                ]);
+              }
+            } catch (err) {
+              pushError(
+                'localfold-template-mismatch',
+                'conditioning',
+                err instanceof Error ? err.message : String(err),
+                ['template'],
+                undefined,
+                err,
+              );
+              break;
             }
-          } catch (err) {
+          }
+        } catch (err) {
+          pushError(
+            'localfold-template-invalid',
+            'conditioning',
+            err instanceof Error ? err.message : String(err),
+            ['template'],
+            undefined,
+            err,
+          );
+        }
+      } else {
+        try {
+          const policy = getLocalFoldTemplateDialectPolicy(modelId);
+          const parsedTpl = parseTemplateStructure(tplSource.text, {
+            altlocFirst: policy.altlocFirst,
+            arginines: tplFamily === 'af3',
+          });
+          for (const cand of work.selected) {
+            const parsedCand = parseCandidateProteinChains(cand.sequence, cand.chainLengths);
+            const queryChains = parsedCand.chainSeqs
+              .map((seq, idx) => ({
+                chainId:
+                  cand.chainIds?.[idx]?.trim() ||
+                  (idx < 26 ? String.fromCharCode(65 + idx) : `C${idx + 1}`),
+                sequence: seq,
+              }))
+              .filter((c) => c.sequence.length > 0);
+            try {
+              const alignment = alignQueryToTemplate(queryChains, parsedTpl);
+              for (const w of alignment.warnings) {
+                pushWarning('localfold-template-alignment', 'conditioning', `[${cand.id}] ${w}`, [
+                  'template',
+                ]);
+              }
+            } catch (err) {
+              pushError(
+                'localfold-template-mismatch',
+                'conditioning',
+                err instanceof Error ? err.message : String(err),
+                ['template'],
+                undefined,
+                err,
+              );
+              break;
+            }
+          }
+        } catch (err) {
+          pushError(
+            'localfold-template-invalid',
+            'conditioning',
+            err instanceof Error ? err.message : String(err),
+            ['template'],
+            undefined,
+            err,
+          );
+        }
+      }
+    }
+
+    const rawSecondaryStructure = node.params.secondaryStructure;
+    if (
+      rawSecondaryStructure !== undefined &&
+      rawSecondaryStructure !== null &&
+      String(rawSecondaryStructure).trim().length > 0
+    ) {
+      if (modelId !== 'nucleo1') {
+        pushError(
+          'localfold-secondary-structure-unsupported',
+          'conditioning',
+          `Secondary structure conditioning (secondaryStructure) is only supported by Nucleo ("nucleo1"), not "${modelId}".`,
+          ['sequences'],
+        );
+      } else {
+        const ssRuntimeCfg = resolveLocalFoldEffectiveConfig({ modelKey: modelId, params: node.params });
+        const extraChainLengths = [
+          ...ssRuntimeCfg.dnaSeqs.map((s) => s.length),
+          ...ssRuntimeCfg.rnaSeqs.map((s) => s.length),
+        ];
+        for (const cand of work.selected) {
+          const parsedCand = parseCandidatePolymerChains(
+            cand.sequence,
+            cand.chainLengths,
+            cand.chainKinds,
+            cand.polymerType ?? seqSet.polymerType,
+          );
+          const allLengths = [...parsedCand.chainLengths, ...extraChainLengths].filter((l) => l > 0);
+          const ssCheck = validateDotBracketSecondaryStructure(
+            rawSecondaryStructure,
+            allLengths.length > 0 ? allLengths : undefined,
+          );
+          if (!ssCheck.valid && ssCheck.error) {
             pushError(
-              'localfold-template-mismatch',
+              'localfold-secondary-structure-invalid',
               'conditioning',
-              err instanceof Error ? err.message : String(err),
-              ['template'],
-              undefined,
-              err,
+              `[${cand.id}] ${ssCheck.error}`,
+              ['sequences'],
             );
             break;
           }
         }
-      } catch (err) {
-        pushError(
-          'localfold-template-invalid',
-          'conditioning',
-          err instanceof Error ? err.message : String(err),
-          ['template'],
-          undefined,
-          err,
-        );
       }
     }
   }

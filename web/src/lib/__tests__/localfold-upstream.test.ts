@@ -20,7 +20,7 @@ describe('upstream localfold multi-model integration', () => {
       expect(bundle, `Missing MODEL_BUNDLES entry for "${opt.id}"`).toBeDefined();
       if (opt.id === 'nucleo1') {
         expect(manifestsMod.bundleBaseUrl(opt.id)).toMatch(
-          /^(?:https:\/\/huggingface\.co\/(?:sokrypton\/localfold|ramithuh\/nucleo1-webgpu)\/|\.\/model-nucleo1-int5\/)/,
+          /^(?:https:\/\/huggingface\.co\/(?:sokrypton\/localfold|ramithuh\/nucleo1-webgpu)\/|\.\/model-nucleo1(?:-cond)?-int5\/)/,
         );
       } else {
         expect(manifestsMod.bundleBaseUrl(opt.id)).toMatch(/^https:\/\/huggingface\.co\/sokrypton\/localfold\//);

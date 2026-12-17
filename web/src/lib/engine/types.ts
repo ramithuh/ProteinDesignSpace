@@ -64,6 +64,7 @@ export interface ArtifactProvenance {
   templateMatchedResidues?: number;
   templateTotalResidues?: number;
   templateSpanChains?: boolean;
+  secondaryStructureUsed?: boolean;
   /** Content-addressed provenance for artifacts emitted by a sandboxed `code-transform` script. */
   script?: {
     sha256: string;

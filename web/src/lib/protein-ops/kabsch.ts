@@ -258,7 +258,7 @@ export interface KabschAlignOptions {
 }
 
 export interface GeometryStatsOptions {
-  /** Polymer classification (`'rna'` / `'dna'` uses 8.0 Å trace chain-break threshold and skips protein helix/sheet SS%). */
+  /** Polymer classification (`'rna'` / `'dna'` uses 9.5 Å C1'–C1' trace chain-break threshold and skips protein helix/sheet SS%). */
   polymerType?: 'protein' | 'rna' | 'dna' | 'mixed';
   /** Per-residue polymer classification aligned 1:1 with `caCoords` for mixed protein+nucleic complexes. */
   residueKinds?: readonly ('protein' | 'rna' | 'dna')[];
@@ -1251,11 +1251,11 @@ export function computeGeometryStats(
     const dr = resNums![i + 1] - resNums![i];
     if (dr === 1) return true;
     // Insertion-code neighbors (e.g. 100 -> 100A -> 100B): treat as bonded when
-    // insCodes differ or trace distance is within polymer bond range (<= 4.5 Å protein, <= 8.0 Å nucleic).
+    // insCodes differ or trace distance is within polymer bond range (<= 4.5 Å protein, <= 9.5 Å nucleic).
     if (dr === 0) {
       if (hasInsCodes && insCodes![i + 1] !== insCodes![i]) return true;
       const d = dist(caCoords, i, i + 1);
-      const maxBond = isNucleicAt(i) ? 8.0 : 4.5;
+      const maxBond = isNucleicAt(i) ? 9.5 : 4.5;
       if (Number.isFinite(d) && d <= maxBond) return true;
     }
     return false;
@@ -1291,7 +1291,7 @@ export function computeGeometryStats(
     distSum += d;
     bondedPairs++;
     if (isNucleicAt(i)) {
-      if (d > 8.0 || d < 2.0) chainBreaks++;
+      if (d > 9.5 || d < 2.0) chainBreaks++;
     } else if (d > 4.5 || d < 2.8) {
       chainBreaks++;
     }

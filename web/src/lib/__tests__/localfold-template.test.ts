@@ -229,7 +229,7 @@ describe('LocalFold Template Support (M1)', () => {
       protenix2: 'af3',
       opendde: 'af3',
       mol1: 'af3',
-      nucleo1: 'none',
+      nucleo1: 'rna',
       intellifold2: 'af3',
       af3: 'af3',
       'ef2-fast-300m': 'none',
@@ -246,7 +246,7 @@ describe('LocalFold Template Support (M1)', () => {
 
     // Verify AF3 dialect policies against vendored templatePolicyFor(dialectFor(...))
     for (const opt of LOCALFOLD_MODEL_OPTIONS.filter(
-      (m) => m.family === 'af3' && isLocalFoldTemplateCapable(m.id),
+      (m) => m.family === 'af3' && localFoldTemplateFamily(m.id) === 'af3',
     )) {
       const bundle = manifestsMod.MODEL_BUNDLES[opt.id];
       const dialect = dialectMod.dialectFor(bundle.model);
@@ -257,8 +257,10 @@ describe('LocalFold Template Support (M1)', () => {
       expect(tsPolicy.altlocFirst).toBe(vendorPolicy.altloc === 'first');
       expect(tsPolicy.gapWhereNoAtoms).toBe(Boolean(dialect.templateGapWhereNoAtoms));
     }
-    // Verify template-free AF3 bundle (nucleo1) matches dialect.noTemplateEmbedder === true
-    expect(dialectMod.dialectFor(manifestsMod.MODEL_BUNDLES.nucleo1.model).noTemplateEmbedder).toBe(true);
+    // Verify Nucleo PR #2 bundle carries RnaTemplateEmbedder + ContactMapModule
+    const nucleoDialect = dialectMod.dialectFor(manifestsMod.MODEL_BUNDLES.nucleo1.model);
+    expect(nucleoDialect.rnaTemplateEmbedder).toBe(true);
+    expect(nucleoDialect.contactMapModule).toBe(true);
 
     expect(suggestTemplateCapableModel('monomer-3')).toEqual({ modelId: 'monomer', label: 'AF2 Model 1' });
     expect(suggestTemplateCapableModel('monomer-4', { isMultimer: true })).toEqual({
@@ -689,7 +691,7 @@ describe('LocalFold Template Support (M1)', () => {
     ].join('\n');
 
     const af3Models = LOCALFOLD_MODEL_OPTIONS.filter(
-      (m) => m.family === 'af3' && isLocalFoldTemplateCapable(m.id),
+      (m) => m.family === 'af3' && localFoldTemplateFamily(m.id) === 'af3',
     );
     expect(af3Models).toHaveLength(8);
 

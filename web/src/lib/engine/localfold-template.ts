@@ -445,7 +445,7 @@ function computeTemplateDigest(text: string): string {
 // 1. Model Capability & Dialect Policy API
 // ---------------------------------------------------------------------------
 
-export type LocalFoldTemplateFamily = 'af2-monomer' | 'af2-multimer' | 'af3' | 'none';
+export type LocalFoldTemplateFamily = 'af2-monomer' | 'af2-multimer' | 'af3' | 'rna' | 'none';
 export type LocalFoldAf3ModifiedPolicy = 'unk_n' | 'unk_restype' | 'drop_hit' | null;
 
 export interface LocalFoldTemplateDialectPolicy {
@@ -472,12 +472,14 @@ const AF3_TEMPLATE_MODELS: ReadonlySet<string> = new Set([
   'intellifold2',
   'af3',
 ]);
+const RNA_TEMPLATE_MODELS: ReadonlySet<string> = new Set(['nucleo1']);
 
 export function localFoldTemplateFamily(modelId: string): LocalFoldTemplateFamily {
   const id = String(modelId ?? '').trim();
   if (AF2_TEMPLATE_MONOMER_MODELS.has(id)) return 'af2-monomer';
   if (AF2_TEMPLATE_MULTIMER_MODELS.has(id)) return 'af2-multimer';
   if (AF3_TEMPLATE_MODELS.has(id)) return 'af3';
+  if (RNA_TEMPLATE_MODELS.has(id)) return 'rna';
   return 'none';
 }
 
@@ -2598,6 +2600,482 @@ export function buildAf3TemplateSlots(
       spanChains,
     },
   ];
+}
+
+// ---------------------------------------------------------------------------
+// 6. Nucleo RNA C1' Template Validation & Dot-Bracket Secondary Structure
+// ---------------------------------------------------------------------------
+
+export interface ParsedRnaTemplateChain {
+  chainId: string;
+  c1ResSeqs: number[];
+  c1Count: number;
+}
+
+export interface ParsedRnaTemplateStructure {
+  format: 'pdb' | 'mmcif';
+  chains: ParsedRnaTemplateChain[];
+  totalC1Residues: number;
+  c1ByChain: Map<string, Set<number>>;
+}
+
+export interface RnaTemplateCoverageEstimate {
+  matchedResidues: number;
+  totalQueryResidues: number;
+  coverage: number;
+  warnings: string[];
+}
+
+function tokenizeCifAtomRow(line: string): string[] {
+  const matches = line.match(/'[^']*'|"[^"]*"|\S+/g);
+  if (!matches) return [];
+  return matches.map((s) => s.replace(/^['"]|['"]$/g, ''));
+}
+
+/**
+ * Parse an RNA C1' structural template (PDB or mmCIF) matching vendored
+ * `shared/af3/featurise/rna-template.js` (`C1'` preferred, `C1*` fallback, first model only).
+ */
+export function parseRnaTemplateStructure(text: string): ParsedRnaTemplateStructure {
+  const format = detectTemplateFormat(text);
+  const chainOrder: string[] = [];
+  const seenChains = new Set<string>();
+  const c1Exact = new Set<string>();
+  const c1ByChain = new Map<string, Set<number>>();
+
+  const noteChain = (chain: string) => {
+    if (!seenChains.has(chain)) {
+      seenChains.add(chain);
+      chainOrder.push(chain);
+    }
+  };
+  const recordC1 = (chain: string, resSeq: number, atomName: string) => {
+    const baseKey = `${chain}:${resSeq}`;
+    if (atomName === "C1'") {
+      if (!c1Exact.has(baseKey)) {
+        c1Exact.add(baseKey);
+        let set = c1ByChain.get(chain);
+        if (!set) {
+          set = new Set<number>();
+          c1ByChain.set(chain, set);
+        }
+        set.add(resSeq);
+      }
+    } else if (atomName === 'C1*') {
+      let set = c1ByChain.get(chain);
+      if (!set || !set.has(resSeq)) {
+        if (!set) {
+          set = new Set<number>();
+          c1ByChain.set(chain, set);
+        }
+        set.add(resSeq);
+      }
+    }
+  };
+
+  if (format === 'mmcif') {
+    const lines = text.split(/\r?\n/);
+    interface RawCifC1 {
+      chain: string;
+      resSeq: number;
+      iCode: string;
+      altLoc: string;
+      name: string;
+      occupancy: number;
+    }
+    const raw: RawCifC1[] = [];
+    let i = 0;
+    while (i < lines.length) {
+      if (lines[i].trim() !== 'loop_') {
+        i += 1;
+        continue;
+      }
+      let j = i + 1;
+      const columns: string[] = [];
+      while (j < lines.length && lines[j].trim().startsWith('_')) {
+        columns.push(lines[j].trim().split(/\s+/)[0]);
+        j += 1;
+      }
+      if (!columns[0]?.startsWith('_atom_site.')) {
+        i = j;
+        continue;
+      }
+      const col = new Map<string, number>();
+      columns.forEach((c, idx) => col.set(c.slice('_atom_site.'.length), idx));
+      const pick = (row: string[], key: string, fallback = ''): string => {
+        const idx = col.get(key);
+        return idx === undefined ? fallback : (row[idx] ?? fallback);
+      };
+      let firstModel: string | null = null;
+      for (; j < lines.length; j += 1) {
+        const line = lines[j].trim();
+        if (line === '' || line.startsWith('#') || line.startsWith('loop_') || line.startsWith('_')) {
+          break;
+        }
+        const row = tokenizeCifAtomRow(line);
+        if (row.length < columns.length) continue;
+        const model = pick(row, 'pdbx_PDB_model_num', '1');
+        if (firstModel === null) firstModel = model;
+        if (model !== firstModel) break;
+
+        const x = parseFloat(pick(row, 'Cartn_x', 'NaN'));
+        const y = parseFloat(pick(row, 'Cartn_y', 'NaN'));
+        const z = parseFloat(pick(row, 'Cartn_z', 'NaN'));
+        const resSeq = parseInt(pick(row, 'auth_seq_id', pick(row, 'label_seq_id', 'NaN')), 10);
+        if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z) || !Number.isFinite(resSeq)) {
+          continue;
+        }
+        const rawAlt = pick(row, 'label_alt_id', '');
+        const altLoc = rawAlt === '.' || rawAlt === '?' ? '' : rawAlt;
+        const rawICode = pick(row, 'pdbx_PDB_ins_code', '');
+        const iCode = rawICode === '.' || rawICode === '?' ? '' : rawICode;
+        const name = pick(row, 'auth_atom_id', pick(row, 'label_atom_id', '')).trim();
+        const chain = pick(row, 'auth_asym_id', pick(row, 'label_asym_id', 'A')).trim() || 'A';
+        const occ = parseFloat(pick(row, 'occupancy', '1'));
+        raw.push({
+          chain,
+          resSeq,
+          iCode,
+          altLoc,
+          name,
+          occupancy: Number.isFinite(occ) ? occ : 1,
+        });
+      }
+      i = j;
+    }
+
+    const keep = chosenAltLocs(
+      raw.map((a) => ({
+        key: `${a.chain}:${a.resSeq}${a.iCode}`,
+        altLoc: a.altLoc,
+        occupancy: a.occupancy,
+      })),
+    );
+    for (const a of raw) {
+      const resKey = `${a.chain}:${a.resSeq}${a.iCode}`;
+      if (a.altLoc !== '' && keep.get(resKey) !== a.altLoc) continue;
+      noteChain(a.chain);
+      recordC1(a.chain, a.resSeq, a.name);
+    }
+  } else {
+    interface RawPdbC1 {
+      chain: string;
+      resKey: string;
+      resSeq: number;
+      altLoc: string;
+      name: string;
+      occupancy: number;
+    }
+    const raw: RawPdbC1[] = [];
+    let seenModel = false;
+    let seenAnyCoord = false;
+    for (const line of text.split(/\r?\n/)) {
+      if (line.startsWith('MODEL ')) {
+        if (seenModel && seenAnyCoord) break;
+        seenModel = true;
+        continue;
+      }
+      if (line.startsWith('ENDMDL')) {
+        if (seenAnyCoord || seenModel) break;
+        continue;
+      }
+      if (!line.startsWith('ATOM  ') && !line.startsWith('HETATM')) continue;
+      seenAnyCoord = true;
+      const name = line.slice(12, 16).trim();
+      const altLoc = (line[16] ?? ' ').trim();
+      const chain = (line[21] ?? ' ').trim() || 'A';
+      const resKey = line.slice(22, 27).trim();
+      const resSeq = parseInt(resKey, 10);
+      const x = parseFloat(line.slice(30, 38));
+      const y = parseFloat(line.slice(38, 46));
+      const z = parseFloat(line.slice(46, 54));
+      if (!name || !Number.isFinite(resSeq) || !Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) {
+        continue;
+      }
+      const occ = parseFloat(line.slice(54, 60));
+      raw.push({
+        chain,
+        resKey,
+        resSeq,
+        altLoc,
+        name,
+        occupancy: Number.isFinite(occ) ? occ : 1,
+      });
+    }
+    const keep = chosenAltLocs(
+      raw.map((a) => ({
+        key: `${a.chain}:${a.resKey}`,
+        altLoc: a.altLoc,
+        occupancy: a.occupancy,
+      })),
+    );
+    for (const a of raw) {
+      const resKey = `${a.chain}:${a.resKey}`;
+      if (a.altLoc !== '' && keep.get(resKey) !== a.altLoc) continue;
+      noteChain(a.chain);
+      recordC1(a.chain, a.resSeq, a.name);
+    }
+  }
+
+  const chains: ParsedRnaTemplateChain[] = [];
+  let totalC1Residues = 0;
+  for (const chainId of chainOrder) {
+    const resSet = c1ByChain.get(chainId);
+    if (!resSet || resSet.size === 0) continue;
+    const c1ResSeqs = [...resSet].sort((a, b) => a - b);
+    chains.push({ chainId, c1ResSeqs, c1Count: c1ResSeqs.length });
+    totalC1Residues += c1ResSeqs.length;
+  }
+
+  if (totalC1Residues === 0) {
+    throw new LocalFoldTemplateError(
+      'NO_POLYMER_RESIDUES',
+      "RNA template structure contains no C1' atoms (Nucleo RnaTemplateEmbedder requires C1' coordinates in PDB or mmCIF).",
+    );
+  }
+
+  return {
+    format,
+    chains,
+    totalC1Residues,
+    c1ByChain,
+  };
+}
+
+/**
+ * Estimate token coverage for Nucleo's `rnaTemplateSlotFromStructure` default chain/residue mapping
+ * (matches query chain `asym` to file chain letter A/B/... or positional chain order, 1-based resId).
+ */
+export function estimateRnaTemplateCoverage(
+  parsed: ParsedRnaTemplateStructure,
+  queryChainLengths: readonly number[],
+): RnaTemplateCoverageEstimate {
+  const fileChainOrder = parsed.chains.map((c) => c.chainId);
+  const totalQueryResidues = queryChainLengths.reduce((sum, len) => sum + Math.max(0, len), 0);
+  if (totalQueryResidues === 0) {
+    return { matchedResidues: 0, totalQueryResidues: 0, coverage: 0, warnings: [] };
+  }
+
+  let matchedResidues = 0;
+  for (let asym = 0; asym < queryChainLengths.length; asym += 1) {
+    const len = queryChainLengths[asym];
+    const letter = asym < 26 ? String.fromCharCode(65 + asym) : undefined;
+    const fileChain =
+      letter !== undefined && fileChainOrder.includes(letter)
+        ? letter
+        : fileChainOrder[asym];
+    if (!fileChain) continue;
+    const resSet = parsed.c1ByChain.get(fileChain);
+    if (!resSet) continue;
+    for (let resId = 1; resId <= len; resId += 1) {
+      if (resSet.has(resId)) matchedResidues += 1;
+    }
+  }
+
+  if (matchedResidues === 0) {
+    throw new LocalFoldTemplateError(
+      'ZERO_SEQUENCE_OVERLAP',
+      `RNA template structure mapped 0/${totalQueryResidues} query nucleotides (available C1' chains: ${fileChainOrder.join(', ')}). Check chain IDs and 1-based residue numbering.`,
+    );
+  }
+
+  const coverage = matchedResidues / totalQueryResidues;
+  const warnings: string[] = [];
+  if (coverage < 0.25) {
+    warnings.push(
+      `Low RNA template C1' coverage: matched ${matchedResidues}/${totalQueryResidues} nucleotides (${Math.round(coverage * 100)}%).`,
+    );
+  }
+  return { matchedResidues, totalQueryResidues, coverage, warnings };
+}
+
+const DBN_OPEN: Readonly<Record<string, string>> = { '(': ')', '[': ']', '{': '}', '<': '>' };
+const DBN_CLOSE: Readonly<Record<string, string>> = { ')': '(', ']': '[', '}': '{', '>': '<' };
+const DBN_UNPAIRED: ReadonlySet<string> = new Set(['.', '-', ',', '_']);
+
+export interface DotBracketValidationResult {
+  valid: boolean;
+  normalized: string;
+  pairCount: number;
+  segmentLengths: number[];
+  error?: string;
+}
+
+/**
+ * Strip whitespace from a dot-bracket secondary structure string (matching `constraints.js:normalizeSecondaryStructure`).
+ */
+export function normalizeDotBracketSecondaryStructure(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw.replace(/\s+/g, '');
+}
+
+/**
+ * Validate dot-bracket RNA secondary structure syntax matching vendored
+ * `shared/af3/featurise/constraints.js:parseDotBracket`:
+ *   - Balanced `()`, pseudoknots `[] {} <>` and letter pairs `Aa..Zz`
+ *   - Unpaired `. - , _`
+ *   - Multi-chain separators `:` or `&`
+ *   - Empty / whitespace-only string is valid (unconditioned).
+ */
+export function validateDotBracketSecondaryStructure(
+  raw: unknown,
+  expectedLengths?: readonly number[],
+): DotBracketValidationResult {
+  if (raw !== undefined && raw !== null && typeof raw !== 'string') {
+    return {
+      valid: false,
+      normalized: '',
+      pairCount: 0,
+      segmentLengths: [],
+      error: 'secondaryStructure must be a dot-bracket string.',
+    };
+  }
+  const normalized = normalizeDotBracketSecondaryStructure(raw ?? '');
+  if (normalized.length === 0) {
+    return { valid: true, normalized: '', pairCount: 0, segmentLengths: [] };
+  }
+
+  const hasSep = normalized.includes(':') || normalized.includes('&');
+  let segments: string[];
+  if (expectedLengths !== undefined && expectedLengths.length > 0) {
+    if (expectedLengths.length > 1) {
+      const total = expectedLengths.reduce((a, b) => a + b, 0);
+      if (hasSep) {
+        segments = normalized.split(/[&:]/);
+        if (segments.length !== expectedLengths.length) {
+          return {
+            valid: false,
+            normalized,
+            pairCount: 0,
+            segmentLengths: segments.map((s) => s.length),
+            error: `secondaryStructure has ${segments.length} chain segment(s) for ${expectedLengths.length} polymer chains.`,
+          };
+        }
+      } else if (normalized.length === total) {
+        segments = [];
+        let offset = 0;
+        for (const len of expectedLengths) {
+          segments.push(normalized.slice(offset, offset + len));
+          offset += len;
+        }
+      } else {
+        return {
+          valid: false,
+          normalized,
+          pairCount: 0,
+          segmentLengths: [normalized.length],
+          error: `secondaryStructure has ${normalized.length} characters for ${total} residues across ${expectedLengths.length} chains.`,
+        };
+      }
+      for (let c = 0; c < segments.length; c += 1) {
+        if (segments[c].length !== expectedLengths[c]) {
+          return {
+            valid: false,
+            normalized,
+            pairCount: 0,
+            segmentLengths: segments.map((s) => s.length),
+            error: `secondaryStructure chain ${c + 1} has ${segments[c].length} characters for ${expectedLengths[c]} residues.`,
+          };
+        }
+      }
+    } else {
+      if (hasSep) {
+        const parts = normalized.split(/[&:]/);
+        return {
+          valid: false,
+          normalized,
+          pairCount: 0,
+          segmentLengths: parts.map((s) => s.length),
+          error: `secondaryStructure has ${parts.length} chain segments for 1 polymer chain.`,
+        };
+      }
+      if (normalized.length !== expectedLengths[0]) {
+        return {
+          valid: false,
+          normalized,
+          pairCount: 0,
+          segmentLengths: [normalized.length],
+          error: `secondaryStructure has ${normalized.length} characters for ${expectedLengths[0]} residues.`,
+        };
+      }
+      segments = [normalized];
+    }
+  } else if (hasSep) {
+    segments = normalized.split(/[&:]/);
+    if (segments.some((s) => s.length === 0)) {
+      return {
+        valid: false,
+        normalized,
+        pairCount: 0,
+        segmentLengths: segments.map((s) => s.length),
+        error: 'secondaryStructure contains an empty chain segment around ":" or "&".',
+      };
+    }
+  } else {
+    segments = [normalized];
+  }
+
+  const stacks = new Map<string, Array<{ chain: number; index: number }>>();
+  let pairCount = 0;
+  for (let chain = 0; chain < segments.length; chain += 1) {
+    const seg = segments[chain];
+    for (let k = 0; k < seg.length; k += 1) {
+      const ch = seg[k];
+      const code = ch.charCodeAt(0);
+      const isUpper = code >= 65 && code <= 90;
+      const isLower = code >= 97 && code <= 122;
+      if (DBN_OPEN[ch] !== undefined || isUpper) {
+        let st = stacks.get(ch);
+        if (!st) {
+          st = [];
+          stacks.set(ch, st);
+        }
+        st.push({ chain, index: k });
+      } else if (DBN_CLOSE[ch] !== undefined || isLower) {
+        const opener = isLower ? ch.toUpperCase() : DBN_CLOSE[ch];
+        const st = stacks.get(opener);
+        if (!st || st.length === 0) {
+          return {
+            valid: false,
+            normalized,
+            pairCount,
+            segmentLengths: segments.map((s) => s.length),
+            error: `secondaryStructure${segments.length > 1 ? ` chain ${chain + 1}` : ''}: unbalanced "${ch}" at position ${k + 1}.`,
+          };
+        }
+        st.pop();
+        pairCount += 1;
+      } else if (!DBN_UNPAIRED.has(ch)) {
+        return {
+          valid: false,
+          normalized,
+          pairCount,
+          segmentLengths: segments.map((s) => s.length),
+          error: `secondaryStructure${segments.length > 1 ? ` chain ${chain + 1}` : ''}: unknown character "${ch}" at position ${k + 1} (use . - , _ () [] {} <> Aa–Zz, and : / & between chains).`,
+        };
+      }
+    }
+  }
+
+  for (const [opener, st] of stacks) {
+    if (st.length > 0) {
+      const at = st[st.length - 1];
+      return {
+        valid: false,
+        normalized,
+        pairCount,
+        segmentLengths: segments.map((s) => s.length),
+        error: `secondaryStructure${segments.length > 1 ? ` chain ${at.chain + 1}` : ''}: unclosed "${opener}" at position ${at.index + 1}.`,
+      };
+    }
+  }
+
+  return {
+    valid: true,
+    normalized,
+    pairCount,
+    segmentLengths: segments.map((s) => s.length),
+  };
 }
 
 export { AF2_ATOM37_SLOT_BY_NAME };

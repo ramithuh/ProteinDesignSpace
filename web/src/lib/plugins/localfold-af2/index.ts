@@ -289,7 +289,19 @@ export const localfoldAf2Plugin: ModelPlugin = {
       }
       if (meta.family === 'af3') {
         const steps = numOr(params.diffusionSteps, 25);
-        return `LocalFold · ${msaTag} · ${steps} steps · ${rec} rec`;
+        const condTags: string[] = [];
+        if (
+          modelId === 'nucleo1' &&
+          typeof params.secondaryStructure === 'string' &&
+          params.secondaryStructure.trim().length > 0
+        ) {
+          condTags.push('+SS');
+        }
+        if (typeof params.templatePdbText === 'string' && params.templatePdbText.trim().length > 0) {
+          condTags.push('+tpl');
+        }
+        const condSuffix = condTags.length > 0 ? ` · ${condTags.join(' ')}` : '';
+        return `LocalFold · ${msaTag} · ${steps} steps · ${rec} rec${condSuffix}`;
       }
       return `LocalFold · ${msaTag} · ${rec} rec`;
     },

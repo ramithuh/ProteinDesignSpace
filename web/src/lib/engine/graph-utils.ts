@@ -159,6 +159,10 @@ export function sanitizeParamsOnModeSwitch(
     const nextMeta = LOCALFOLD_MODEL_OPTIONS.find((m) => m.id === normalizedNextMode);
     next.model = normalizedNextMode;
 
+    if (prevModelId === 'nucleo1' && normalizedNextMode !== 'nucleo1') {
+      delete next.secondaryStructure;
+    }
+
     if (prevMeta?.family === 'bioemu2' && nextMeta?.family !== 'bioemu2') {
       // Leaving BioEmu2: drop its private params and its family defaults.
       delete next.bioemu2Mode;

@@ -32,6 +32,7 @@ import {
 import {
   isLocalFoldTemplateCapable,
   localFoldTemplateFamily,
+  normalizeDotBracketSecondaryStructure,
   resolveLocalFoldTemplateSource,
   type LocalFoldTemplateFamily,
   type ResolvedLocalFoldTemplateSource,
@@ -4431,6 +4432,8 @@ export interface LocalFoldEffectiveConfig {
   ligandCcdCodes: string[];
   dnaSeqs: string[];
   rnaSeqs: string[];
+  /** Nucleo-only normalized dot-bracket secondary structure string (empty when unconditioned). */
+  secondaryStructure: string;
   /** BioEmu2-only SMILES ligands (empty for every other family). */
   ligandSmiles: string[];
   /** BioEmu2 sampling mode (`equilibrium` ensemble vs sharpened `structure`). */
@@ -4576,6 +4579,8 @@ export function resolveLocalFoldEffectiveConfig(
         .split(/[:,;\s]+/)
         .map((s) => s.replace(/[^ACGU]/gi, '').toUpperCase())
         .filter(Boolean);
+  const secondaryStructure =
+    modelKey === 'nucleo1' ? normalizeDotBracketSecondaryStructure(p.secondaryStructure) : '';
 
   const hasHoloContext =
     input.hasHoloContext ??
@@ -4622,6 +4627,7 @@ export function resolveLocalFoldEffectiveConfig(
     ligandCcdCodes,
     dnaSeqs,
     rnaSeqs,
+    secondaryStructure,
     ligandSmiles,
     bioemu2Mode,
     numSamples,

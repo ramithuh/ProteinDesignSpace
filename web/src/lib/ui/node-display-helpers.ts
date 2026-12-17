@@ -558,7 +558,19 @@ export function formatNodeParamSummary(
       }
       if (meta.family === 'af3') {
         const steps = num(p.diffusionSteps, 25);
-        return `${msaTag} · ${steps}st · ${rec} rec · ${capTag}`;
+        const condTags: string[] = [];
+        if (
+          modelId === 'nucleo1' &&
+          typeof p.secondaryStructure === 'string' &&
+          p.secondaryStructure.trim().length > 0
+        ) {
+          condTags.push('+SS');
+        }
+        if (typeof p.templatePdbText === 'string' && p.templatePdbText.trim().length > 0) {
+          condTags.push('+tpl');
+        }
+        const condSuffix = condTags.length > 0 ? ` · ${condTags.join(' ')}` : '';
+        return `${msaTag} · ${steps}st · ${rec} rec · ${capTag}${condSuffix}`;
       }
       return `${msaTag} · ${rec} rec · ${capTag}`;
     }
