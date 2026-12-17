@@ -2,6 +2,7 @@
 // extracting ancestor subgraphs for partial runs, and analyzing intermediate modalities.
 
 import { computeIpsae, sliceProteinPae } from '$lib/protein-ops/ipsae';
+import { computeFoldIpsae2Summary, type FoldIpsae2Summary } from '$lib/protein-ops/ipsae2';
 import { AA1_TO_AA3 } from '$lib/protein-ops/pdb';
 import { getActivePluginRegistry } from '$lib/kernel/active-registry';
 import { ADAPTER_REGISTRY, LOCALFOLD_MODEL_OPTIONS } from './registry';
@@ -530,6 +531,38 @@ export function resolveFoldIpsae(fold: {
   if (!sliced) return null;
   const res = computeIpsae(sliced, perResChains, 10);
   return res ? { ipsae: res.ipsae, ipsaeMin: res.ipsaeMin } : null;
+}
+
+/** Resolve DunbrackLab/IPSAE2 directional pair summary from explicit `fold.ipsae2` or on-the-fly PDB+PAE scoring. */
+export function resolveFoldIpsae2(fold: {
+  ipsae2?: FoldIpsae2Summary;
+  pdbText?: string;
+  pae?: Float32Array;
+  chainLengths?: readonly number[];
+  chainIds?: readonly string[];
+}): FoldIpsae2Summary | null {
+  if (fold.ipsae2 && (fold.ipsae2.pairs.length > 0 || fold.ipsae2.unavailableReason)) {
+    return fold.ipsae2;
+  }
+  if (!fold.pdbText || !fold.pae || fold.pae.length === 0) return null;
+  // Fast short-circuit for pure single-chain protein folds without HETATM entities
+  if (
+    fold.chainLengths &&
+    fold.chainLengths.length === 1 &&
+    (!fold.chainIds || new Set(fold.chainIds).size <= 1) &&
+    !fold.pdbText.includes('HETATM') &&
+    fold.pae.length === fold.chainLengths[0] * fold.chainLengths[0]
+  ) {
+    return null;
+  }
+  const paeDim = Math.round(Math.sqrt(fold.pae.length));
+  const tokenChainIds =
+    fold.chainIds && fold.chainIds.length === paeDim && !fold.pdbText.includes('HETATM')
+      ? fold.chainIds
+      : undefined;
+  return computeFoldIpsae2Summary(fold.pdbText, fold.pae, {
+    ...(tokenChainIds ? { metadata: { tokenChainIds } } : {}),
+  });
 }
 
 /** Infer residue count for a TrajectoryFramesArtifact from frame coordinates, PDB text, or parent structure. */

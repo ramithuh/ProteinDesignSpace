@@ -40,7 +40,7 @@ All neural inference executes locally in sequential, VRAM-isolated Dedicated Web
 | **Property** | **ESM-C 300M** | Zero-shot L×20 LLR fitness heatmap, pseudo-perplexity & masked fill | [`ramithuh/esmc-webgpu`](https://huggingface.co/ramithuh/esmc-webgpu) | MIT |
 | **Property** | **Dyna-1** | Millisecond conformational exchange & flexibility prediction | [`ramithuh/dyna1-webgpu`](https://huggingface.co/ramithuh/dyna1-webgpu) | MIT / ESM-3 Open |
 | **Docking** | **GNINA 1.3** | 3-model 3D CNN ensemble pose scoring, BFGS minimization, flexible-ligand MC docking & pocket scan | [`ramithuh/gnina-webgpu`](https://huggingface.co/ramithuh/gnina-webgpu) | Apache-2.0 / GPLv2 |
-| **Evaluation** | **Designability / 3D Compare** | Kabsch SVD `scRMSD`, `scTM`, Motif RMSD, pLDDT, ipSAE, up to 6-way 3D superposition | Built-in CPU | MIT |
+| **Evaluation** | **Designability / 3D Compare** | Kabsch SVD `scRMSD`, `scTM`, Motif RMSD, pLDDT, ipSAE & ipSAE2 (directional prot/nuc/lig/ion), up to 6-way 3D superposition | Built-in CPU | MIT |
 | **Structure** | **PULCHRA 3.06** | Cα / backbone trace → all-atom model (N/C/O, rotamer side chains, clash fixing, H-bond peptide optimization, sequence threading) | Built-in CPU (TypeScript port of [`euplotes/pulchra`](https://github.com/euplotes/pulchra)) | MIT |
 | **Structure** | **cg2all (CalphaBasedModel)** | Neural Cα trace → all-atom backmapping (SE(3)-Transformer frames & torsions, rigid-group heavy atoms + optional H, fixed-Cα variant, sequence threading) | [`ramithuh/cg2all-webgpu`](https://huggingface.co/ramithuh/cg2all-webgpu) (`ab35079b1fab667ec00a23f6a6cf3fd863cb01e1`) | Apache-2.0 (code) · MIT (SE3Transformer) · CC-BY-4.0 (weights, Zenodo 8393343) |
 
@@ -97,7 +97,7 @@ All neural inference executes locally in sequential, VRAM-isolated Dedicated Web
   - **ESMFold2** — Chan Zuckerberg Biohub / EvolutionaryScale (folding trunk & ESM-C) with confidence head trained by **Synthyra**
 
 ### Evaluation Metrics, Data Services & Upstream Components
-- **ipSAE** — Dunbrack (2025), *What's wrong with AlphaFold's ipTM score and how to fix it*, bioRxiv
+- **ipSAE & ipSAE2** — Dunbrack (2025), *What's wrong with AlphaFold's ipTM score and how to fix it*, bioRxiv · [`DunbrackLab/IPSAE`](https://github.com/DunbrackLab/IPSAE) (MIT); Dunbrack Lab (2026), *Rēs ipSAE adhūc loquuntur: What the directionality of predicted aligned error in cofolding models can tell us about scoring diverse molecular complexes* · [`DunbrackLab/IPSAE2`](https://github.com/DunbrackLab/IPSAE2) (MIT)
 - **TM-score & Kabsch Superposition** — Zhang & Skolnick (2004), *Proteins*; Kabsch (1976), *Acta Crystallographica*
 - **Optional MSA Server** — MMseqs2 / ColabFold API (Mirdita et al., 2022, *ColabFold: making protein folding accessible to all*, Nature Methods) — disabled by default and only used after explicit user confirmation
 - **RCSB PDB** — live experimental structure (PDB/mmCIF) and CCD ligand definition lookups

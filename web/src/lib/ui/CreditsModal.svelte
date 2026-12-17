@@ -365,13 +365,13 @@
       linkLabel: 'oxpig/AbLang2',
     },
     {
-      name: 'ipSAE',
-      role: 'Multi-Chain Interface Quality Scoring',
+      name: 'ipSAE & ipSAE2',
+      role: 'Directional Multi-Entity Interface Confidence Scoring',
       detail:
-        'Interface Predicted Structural Alignment Error (Dunbrack, 2025) for evaluating binder-target and complex interfaces directly from PAE matrices.',
+        'Interface Predicted Structural Alignment Error (Dunbrack, 2025) and ipSAE2 directional PAE scoring for protein, nucleic-acid, small-molecule ligand, and metal-ion complexes ("Rēs ipSAE adhūc loquuntur", Dunbrack Lab), ported to pure TypeScript with exact parity against DunbrackLab/IPSAE2.',
       license: 'MIT',
-      url: 'https://github.com/DunbrackLab/IPSAE',
-      linkLabel: 'DunbrackLab/IPSAE',
+      url: 'https://github.com/DunbrackLab/IPSAE2',
+      linkLabel: 'DunbrackLab/IPSAE2',
     },
   ];
 </script>

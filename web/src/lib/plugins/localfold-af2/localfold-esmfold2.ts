@@ -3,7 +3,53 @@ import {
   resolveLocalFoldEffectiveConfig,
 } from '$lib/engine/conditioning';
 import { computeIpsae, sliceProteinPae } from '$lib/protein-ops/ipsae';
+import { computeFoldIpsae2Summary, type FoldIpsae2Summary } from '$lib/protein-ops/ipsae2';
 import { parsePdbBackbone } from '$lib/protein-ops/pdb';
+
+const AF3_PDB_CHAIN_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+
+/** Map LocalFold AF3/ESMFold2 `batch.outputAsymId ?? batch.asymId` array to PDB chain letters. */
+export function tokenChainIdsFromBatchAsymId(
+  asymId: ArrayLike<number> | undefined,
+  paeDim: number,
+): string[] | undefined {
+  if (!asymId || asymId.length !== paeDim || paeDim <= 0) return undefined;
+  let minVal = Infinity;
+  for (let i = 0; i < paeDim; i++) {
+    const v = Number(asymId[i]);
+    if (!Number.isFinite(v)) return undefined;
+    if (v < minVal) minVal = v;
+  }
+  const baseOffset = minVal === 0 ? 0 : 1;
+  const out: string[] = new Array(paeDim);
+  const mod = AF3_PDB_CHAIN_CHARS.length;
+  for (let i = 0; i < paeDim; i++) {
+    const idx = Math.trunc(Number(asymId[i]) - baseOffset);
+    out[i] = AF3_PDB_CHAIN_CHARS[((idx % mod) + mod) % mod];
+  }
+  return out;
+}
+
+/**
+ * Compute full DunbrackLab/IPSAE2 directional multi-entity scoring from folded PDB + PAE matrix
+ * (protein, DNA/RNA, small-molecule ligands, metal ions, with 5.0 Å heavy-atom contact filtering).
+ */
+export function computeCandidateIpsae2(
+  pdbText: string | undefined,
+  paeRaw: Float32Array | undefined,
+  opts?: {
+    tokenChainIds?: readonly string[];
+    paeCutoff?: number;
+    contactCutoff?: number;
+  },
+): FoldIpsae2Summary | null {
+  if (!pdbText || !paeRaw || paeRaw.length === 0) return null;
+  return computeFoldIpsae2Summary(pdbText, paeRaw, {
+    paeCutoff: opts?.paeCutoff,
+    contactCutoff: opts?.contactCutoff,
+    ...(opts?.tokenChainIds ? { metadata: { tokenChainIds: opts.tokenChainIds } } : {}),
+  });
+}
 
 export function computeCandidateIpsae(
   paeRaw: Float32Array | undefined,
@@ -165,11 +211,19 @@ export async function loadEsmfold2(
       }
     }
     const ipsaeRes = computeCandidateIpsae(pae, ipsaeChainLengths, ipsaeChainIds);
+    const ipsae2TokenChains = tokenChainIdsFromBatchAsymId(
+      (features.batch?.outputAsymId ?? features.batch?.asymId) as ArrayLike<number> | undefined,
+      features.tokens,
+    );
+    const ipsae2Res = computeCandidateIpsae2(pdbText, pae, {
+      ...(ipsae2TokenChains ? { tokenChainIds: ipsae2TokenChains } : {}),
+    });
     return {
       sequence, pdbText, caCoords: parsed.caCoords, plddt, meanPlddt, confidence: meanPlddt,
       confidenceAvailable: true, ptm, iptm, pae,
       chainIds: parsed.chainIds, chainLengths, resNums: parsed.resNums,
       ...(ipsaeRes ? { ipsae: ipsaeRes.ipsae, ipsaeMin: ipsaeRes.ipsaeMin } : {}),
+      ...(ipsae2Res ? { ipsae2: ipsae2Res } : {}),
       ...normalizeLocalFoldChainScores({ ...confidence, ptm, iptm }, entityLabels, 0),
       provenance: {
         quantization: 'int5' as const, languageModelQuantization: 'int3' as const,

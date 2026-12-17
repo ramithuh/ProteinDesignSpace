@@ -1,7 +1,10 @@
 // Core denovo.run orchestration types (aligned with RFC-0001 + CampaignState hooks).
 
+import type { FoldIpsae2Summary } from '$lib/protein-ops/ipsae2';
 import type { GeometryStats } from '$lib/protein-ops/kabsch';
 import type { BackboneAtomPresence, SourceResidueId } from '$lib/protein-ops/pdb';
+
+export type { FoldIpsae2Summary };
 
 export type RuntimeKind = 'ort-webgpu' | 'wgsl-custom' | 'cpu-ts';
 
@@ -595,6 +598,8 @@ export interface FoldedCandidate {
   /** Dunbrack-lab ipSAE interface score (max directional ipSAE in [0, 1]) for multi-chain complexes. */
   ipsae?: number;
   ipsaeMin?: number;
+  /** DunbrackLab/IPSAE2 directional multi-entity interface summary (prot/nuc/lig/ion, 5 Å heavy-atom contacts). */
+  ipsae2?: FoldIpsae2Summary;
   /** MSA mode & alignment depth used for this fold. */
   msaMode?: MsaMode;
   msaDepth?: number;
@@ -651,6 +656,8 @@ export interface DesignabilityRow {
   /** Dunbrack-lab ipSAE interface score (max directional ipSAE in [0, 1]) for multi-chain complexes. */
   ipsae?: number;
   ipsaeMin?: number;
+  /** DunbrackLab/IPSAE2 directional multi-entity interface summary (prot/nuc/lig/ion, 5 Å heavy-atom contacts). */
+  ipsae2?: FoldIpsae2Summary;
   /** Mean pLDDT on the designed binder chain(s). */
   binderPlddt?: number;
   /** Mean pLDDT on the locked target chain(s). */

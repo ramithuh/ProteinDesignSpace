@@ -29,7 +29,12 @@ import {
   type TemplateAlignmentResult,
 } from '$lib/engine/localfold-template';
 import { esmfold2Chains, esmfold2ParamIssue } from '$lib/engine/localfold-esmfold2';
-import { computeCandidateIpsae, loadEsmfold2 } from './localfold-esmfold2';
+import {
+  computeCandidateIpsae,
+  computeCandidateIpsae2,
+  loadEsmfold2,
+  tokenChainIdsFromBatchAsymId,
+} from './localfold-esmfold2';
 import {
   invokeHostCudaFold,
   shouldUseHostCudaKernel,
@@ -1149,6 +1154,9 @@ createWorkerHarness({
           0,
         );
         const ipsaeRes = computeCandidateIpsae(cudaRes.pae, chainLengths, cudaRes.chainIds);
+        const ipsae2Res = computeCandidateIpsae2(cudaRes.pdbText, cudaRes.pae, {
+          ...(cudaRes.chainIds?.length ? { tokenChainIds: cudaRes.chainIds } : {}),
+        });
         folds.push({
           sequenceId: cand.id,
           key: target.sequenceKey ?? cand.key ?? cand.id,
@@ -1175,6 +1183,7 @@ createWorkerHarness({
           resNums: cudaRes.resNums,
           ...(cudaRes.pae ? { pae: cudaRes.pae } : {}),
           ...(ipsaeRes ? { ipsae: ipsaeRes.ipsae, ipsaeMin: ipsaeRes.ipsaeMin } : {}),
+          ...(ipsae2Res ? { ipsae2: ipsae2Res } : {}),
           provenance: {
             quantization: 'int5',
             executionTier: 'cuda',
@@ -1373,6 +1382,9 @@ createWorkerHarness({
             0,
           );
           const ipsaeRes = computeCandidateIpsae(cudaRes.pae, chainLengths, cudaRes.chainIds);
+          const ipsae2Res = computeCandidateIpsae2(cudaRes.pdbText, cudaRes.pae, {
+            ...(cudaRes.chainIds?.length ? { tokenChainIds: cudaRes.chainIds } : {}),
+          });
           folds.push({
             sequenceId: cand.id,
             key: target.sequenceKey ?? cand.key ?? cand.id,
@@ -1399,6 +1411,7 @@ createWorkerHarness({
             resNums: cudaRes.resNums,
             ...(cudaRes.pae ? { pae: cudaRes.pae } : {}),
             ...(ipsaeRes ? { ipsae: ipsaeRes.ipsae, ipsaeMin: ipsaeRes.ipsaeMin } : {}),
+            ...(ipsae2Res ? { ipsae2: ipsae2Res } : {}),
             msaMode,
             msaDepth: msa.msaDepth,
             provenance: {
@@ -1502,6 +1515,9 @@ createWorkerHarness({
         );
         const iptmIsMonomerApprox = isAf2Mono && chainLengths.length > 1 && iptmVal !== null;
         const ipsaeRes = computeCandidateIpsae(paeRaw, chainLengths, chainIds);
+        const ipsae2Res = computeCandidateIpsae2(pdbText, paeRaw, {
+          ...(chainIds.length ? { tokenChainIds: chainIds } : {}),
+        });
 
         folds.push({
           sequenceId: cand.id,
@@ -1530,6 +1546,7 @@ createWorkerHarness({
           resNums: sequentialResNumsFromChainLengths(chainLengths),
           pae: paeRaw ? new Float32Array(paeRaw) : undefined,
           ...(ipsaeRes ? { ipsae: ipsaeRes.ipsae, ipsaeMin: ipsaeRes.ipsaeMin } : {}),
+          ...(ipsae2Res ? { ipsae2: ipsae2Res } : {}),
           msaMode,
           msaDepth: msa.msaDepth,
           provenance: {
@@ -1843,6 +1860,17 @@ createWorkerHarness({
           }
         }
         const ipsaeRes = computeCandidateIpsae(paeRaw, ipsaeChainLengths, ipsaeChainIds);
+        const af3PaeDim = paeRaw ? Math.round(Math.sqrt(paeRaw.length)) : 0;
+        const af3TokenChains =
+          af3PaeDim > 0 && af3PaeDim * af3PaeDim === (paeRaw?.length ?? 0)
+            ? tokenChainIdsFromBatchAsymId(
+                (batch?.outputAsymId ?? batch?.asymId) as ArrayLike<number> | undefined,
+                af3PaeDim,
+              )
+            : undefined;
+        const ipsae2Res = computeCandidateIpsae2(pdbText, paeRaw, {
+          ...(af3TokenChains ? { tokenChainIds: af3TokenChains } : {}),
+        });
 
         folds.push({
           sequenceId: cand.id,
@@ -1876,6 +1904,7 @@ createWorkerHarness({
               : sequentialResNumsFromChainLengths(foldChainLengths),
           pae: paeRaw ? new Float32Array(paeRaw) : undefined,
           ...(ipsaeRes ? { ipsae: ipsaeRes.ipsae, ipsaeMin: ipsaeRes.ipsaeMin } : {}),
+          ...(ipsae2Res ? { ipsae2: ipsae2Res } : {}),
           msaMode,
           msaDepth: msa.msaDepth,
           provenance: {

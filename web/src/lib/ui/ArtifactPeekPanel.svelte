@@ -17,6 +17,7 @@
     previewTextLines,
     resolveActiveRowChainLengths,
     resolveFoldIpsae,
+    resolveFoldIpsae2,
     type PeekSlot,
   } from '$lib/engine/peek';
   import {
@@ -1431,6 +1432,7 @@
       {@const activeFoldQuant = formatQuantChip(activeFold.provenance, activeFold.foldModelId)}
       {@const activeFoldIpae = computeIpaeFromPae(activeFold.pae, activeFold.chainLengths)}
       {@const activeFoldIpsae = resolveFoldIpsae(activeFold)}
+      {@const activeFoldIpsae2 = resolveFoldIpsae2(activeFold)}
       {@const activeFoldChainLengths =
         activeFold.chainLengths && activeFold.chainLengths.length > 1
           ? activeFold.chainLengths
@@ -1519,10 +1521,100 @@
               {/if}
             </div>
           {/if}
+          {#if activeFoldIpsae2 !== null}
+            <div>
+              <b title={`DunbrackLab ipSAE2 directional multi-entity score (≤${activeFoldIpsae2.contactCutoff} Å heavy-atom contacts, fixed d0=2 Å for nuc/lig/ion, PAE ≤${activeFoldIpsae2.paeCutoff} Å for prot/nuc only)`}>ipSAE2:</b>
+              {#if activeFoldIpsae2.unavailableReason}
+                <span class="sub-note" title={activeFoldIpsae2.unavailableReason}>unavailable ({activeFoldIpsae2.unavailableReason})</span>
+              {:else if activeFoldIpsae2.noContactsWithinCutoff}
+                <span class="sub-note">no interface (0 pairs ≤{activeFoldIpsae2.contactCutoff} Å)</span>
+              {:else if isFiniteNum(activeFoldIpsae2.ipsae)}
+                <span class:good-val={activeFoldIpsae2.ipsae >= effectiveIpsaePass}>
+                  {activeFoldIpsae2.ipsae.toFixed(3)}
+                </span>
+              {:else}
+                <span class="sub-note">NA</span>
+              {/if}
+            </div>
+          {/if}
           <div><b>MSA:</b> {activeFoldMsa}</div>
           <div><b>Fold time:</b> {isFiniteNum(activeFold.elapsedMs) ? `${(activeFold.elapsedMs / 1000).toFixed(1)} s` : '—'}</div>
         </div>
       </div>
+
+      {#if activeFoldIpsae2 !== null && activeFoldIpsae2.pairs.length > 0}
+        <div class="ipsae2-box">
+          <div class="ipsae2-head">
+            <span class="ipsae2-title">ipSAE2 Directional Pairs</span>
+            <span class="ipsae2-meta">
+              {#if activeFoldIpsae2.noContactsWithinCutoff}
+                No pairs ≤{activeFoldIpsae2.contactCutoff} Å (PAE-only all-pairs diagnostics; upstream default reports no interface)
+              {:else if activeFoldIpsae2.contactsComputed}
+                ≤{activeFoldIpsae2.contactCutoff} Å heavy-atom contacts · PAE ≤{activeFoldIpsae2.paeCutoff} Å (prot/nuc)
+              {:else}
+                All pairs (no 3D coordinates) · PAE ≤{activeFoldIpsae2.paeCutoff} Å (prot/nuc)
+              {/if}
+            </span>
+          </div>
+          <div class="ipsae2-table-wrap">
+            <table class="ipsae2-table">
+              <thead>
+                <tr>
+                  <th>Pair</th>
+                  <th>Types</th>
+                  <th title="Selected directional ipSAE2 score and direction (1→2 or 2→1)">ipSAE2</th>
+                  <th title="Directional scores: align chn1 → score chn2 / align chn2 → score chn1">1→2 / 2→1</th>
+                  <th title="Mean PAE (Å) at the maximizing alignment frame for the selected direction">iPAE</th>
+                  <th title="Qualifying scored units (n0) and scale d0 (Å) for the selected direction">n0 / d0</th>
+                  <th title={`Scored units passing the PAE rule at the maximizing frame that have ≥1 heavy atom ≤${activeFoldIpsae2.contactCutoff} Å from partner`}>Contacts</th>
+                </tr>
+              </thead>
+              <tbody>
+                {#each activeFoldIpsae2.pairs as p (`${p.chn1}-${p.chn2}-${p.mol1}-${p.mol2}`)}
+                  {@const isDir12 = p.ipsaeSource === 'ipsae12'}
+                  {@const isDir21 = p.ipsaeSource === 'ipsae21'}
+                  {@const selIpae = isDir12 ? p.iPAE12 : isDir21 ? p.iPAE21 : null}
+                  {@const selN0 = isDir12 ? p.n0_12 : isDir21 ? p.n0_21 : null}
+                  {@const selD0 = isDir12 ? p.d0_12 : isDir21 ? p.d0_21 : null}
+                  {@const selContacts = isDir12 ? p.nScoredContact12 : isDir21 ? p.nScoredContact21 : null}
+                  {@const dirBadge = isDir12 ? '1→2' : isDir21 ? '2→1' : 'NA'}
+                  <tr>
+                    <td class="ipsae2-pair-cell">
+                      <strong>{p.chn1} ↔ {p.chn2}</strong>
+                      <span class="sub-note">{p.mol1}/{p.mol2}</span>
+                    </td>
+                    <td><code>{p.type1}/{p.type2}</code></td>
+                    <td>
+                      <span class:good-val={p.inContact !== false && isFiniteNum(p.ipsae) && p.ipsae >= effectiveIpsaePass}>
+                        {isFiniteNum(p.ipsae) ? p.ipsae.toFixed(3) : 'NA'}
+                      </span>
+                      <span class="ipsae2-dir">{dirBadge}</span>
+                    </td>
+                    <td title={`align12=${p.alignToken12 ?? 'NA'} · align21=${p.alignToken21 ?? 'NA'}`}>
+                      {isFiniteNum(p.ipsae12) ? p.ipsae12.toFixed(3) : 'NA'} / {isFiniteNum(p.ipsae21) ? p.ipsae21.toFixed(3) : 'NA'}
+                    </td>
+                    <td title={`1→2: ${isFiniteNum(p.iPAE12) ? p.iPAE12.toFixed(2) + ' Å' : 'NA'} · 2→1: ${isFiniteNum(p.iPAE21) ? p.iPAE21.toFixed(2) + ' Å' : 'NA'}`}>
+                      {isFiniteNum(selIpae) ? `${selIpae.toFixed(2)} Å` : 'NA'}
+                    </td>
+                    <td title={`cutoffs: 1→2=${p.paeCutoff12}, 2→1=${p.paeCutoff21}`}>
+                      {selN0 ?? 'NA'} / {isFiniteNum(selD0) ? `${selD0.toFixed(2)} Å` : 'NA'}
+                    </td>
+                    <td>
+                      {#if !activeFoldIpsae2.contactsComputed}
+                        —
+                      {:else if p.inContact === false}
+                        <span class="sub-note">0 (&gt;{activeFoldIpsae2.contactCutoff} Å)</span>
+                      {:else}
+                        {selContacts ?? 'NA'}
+                      {/if}
+                    </td>
+                  </tr>
+                {/each}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      {/if}
     {/if}
   {:else if seqArt}
     {@const seqColLabel = formatCollectionKind(seqArt.collectionKind)}
@@ -2584,6 +2676,72 @@
     display: flex;
     flex-direction: column;
     gap: 5px;
+  }
+  .ipsae2-box {
+    margin-top: 10px;
+    background: var(--bg-surface-2);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 8px 10px;
+  }
+  .ipsae2-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 6px;
+  }
+  .ipsae2-title {
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--text-primary);
+    letter-spacing: 0.2px;
+  }
+  .ipsae2-meta {
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
+    font-size: 10px;
+    color: var(--text-dim);
+  }
+  .ipsae2-table-wrap {
+    overflow-x: auto;
+  }
+  table.ipsae2-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
+    font-size: 10.5px;
+    color: var(--text-secondary);
+  }
+  table.ipsae2-table th {
+    text-align: left;
+    font-size: 9.5px;
+    font-weight: 600;
+    color: var(--text-dim);
+    padding: 4px 6px;
+    border-bottom: 1px solid var(--border);
+    white-space: nowrap;
+  }
+  table.ipsae2-table td {
+    padding: 5px 6px;
+    border-bottom: 1px solid var(--border-subtle);
+    white-space: nowrap;
+  }
+  table.ipsae2-table tbody tr:last-child td {
+    border-bottom: none;
+  }
+  .ipsae2-pair-cell strong {
+    color: var(--text-primary);
+  }
+  .ipsae2-dir {
+    display: inline-block;
+    margin-left: 4px;
+    font-size: 9px;
+    padding: 0 4px;
+    border-radius: 3px;
+    background: var(--bg-pill);
+    color: var(--accent-soft);
+    border: 1px solid var(--border-subtle);
   }
   .tip {
     margin: 8px 0 0;
