@@ -26,6 +26,8 @@ import type {
   CanonicalArtifact,
   DesignabilityMetrics,
   FoldedStructure,
+  MutationMatrixArtifact,
+  PropertyTableArtifact,
   ResidueTrackArtifact,
   SequenceSet,
   StructureArtifact,
@@ -46,6 +48,7 @@ import { createNodeSandboxHost, NodeSandboxHost } from '$lib/sandbox/node-host';
 import {
   parseSandboxJsonSafe,
   SandboxOutputValidationError,
+  validateHydratedCodeTransformArtifact,
   validateSandboxOutput,
 } from '$lib/sandbox/output-validation';
 import { computeScriptSha256 } from '$lib/sandbox/trust-store';
@@ -2101,5 +2104,573 @@ describe('Engine, Scheduler Trust Gate, Memoization, DSL & Boundaries', () => {
         { sequences: seqIn },
       ),
     ).rejects.toThrow(/Unsupported code-transform mode/i);
+  });
+
+  it('executes multi-input assay mode (BindClaw holo-vs-apo folds + table + mutations + track -> PropertyTable) with console logs and determinism', async () => {
+    const holoPdb = [
+      'ATOM      1  N   ALA A   1       0.000   0.000   0.000  1.00 92.00           N',
+      'ATOM      2  CA  ALA A   1       1.458   0.000   0.000  1.00 92.00           C',
+      'ATOM      3  C   ALA A   1       2.009   1.420   0.000  1.00 92.00           C',
+      'ATOM      4  O   ALA A   1       1.251   2.390   0.000  1.00 92.00           O',
+      'ATOM      5  N   LYS B   1       5.500   0.000   0.000  1.00 89.00           N',
+      'ATOM      6  CA  LYS B   1       6.958   0.000   0.000  1.00 89.00           C',
+      'ATOM      7  NZ  LYS B   1       4.550   2.950   0.000  1.00 89.00           N',
+      'END',
+    ].join('\n');
+
+    const apoPdb = [
+      'ATOM      1  N   LYS B   1       0.000   0.000   0.000  1.00 78.00           N',
+      'ATOM      2  CA  LYS B   1       1.458   0.000   0.000  1.00 78.00           C',
+      'END',
+    ].join('\n');
+
+    const holoFolds: FoldedStructure = {
+      kind: 'FoldedStructure',
+      id: 'folds-holo-1',
+      parentStructureId: 'struct-1',
+      folds: [
+        {
+          sequenceId: 'binder-0',
+          sequence: 'AK',
+          foldModelId: 'localfold-af2',
+          caCoords: new Float32Array([1.458, 0, 0, 5.658, 0, 0]),
+          plddt: new Float32Array([92, 89]),
+          meanPlddt: 90.5,
+          ptm: 0.86,
+          iptm: 0.84,
+          ipsae: 0.72,
+          chainLengths: [1, 1],
+          chainIds: ['A', 'B'],
+          chainPtm: { A: 0.88, B: 0.84 },
+          chainIptm: { A: 0.84, B: 0.84 },
+          elapsedMs: 120,
+          pdbText: holoPdb,
+        },
+        {
+          sequenceId: 'binder-1',
+          sequence: 'AK',
+          foldModelId: 'localfold-af2',
+          caCoords: new Float32Array([1.458, 0, 0, 6.958, 0, 0]),
+          plddt: new Float32Array([58, 55]),
+          meanPlddt: 56.5,
+          ptm: 0.49,
+          iptm: 0.31,
+          ipsae: 0.15,
+          chainLengths: [1, 1],
+          chainIds: ['A', 'B'],
+          elapsedMs: 120,
+          pdbText: holoPdb,
+        },
+      ],
+    };
+
+    const counterFolds: FoldedStructure = {
+      kind: 'FoldedStructure',
+      id: 'folds-counter-1',
+      parentStructureId: 'struct-1',
+      folds: [
+        {
+          sequenceId: 'binder-0',
+          sequence: 'K',
+          foldModelId: 'localfold-af2',
+          caCoords: new Float32Array([1.458, 0, 0]),
+          plddt: new Float32Array([78]),
+          meanPlddt: 78.0,
+          ptm: 0.72,
+          iptm: 0.18,
+          elapsedMs: 90,
+          pdbText: apoPdb,
+        },
+        {
+          sequenceId: 'binder-1',
+          sequence: 'K',
+          foldModelId: 'localfold-af2',
+          caCoords: new Float32Array([1.458, 0, 0]),
+          plddt: new Float32Array([82]),
+          meanPlddt: 82.0,
+          ptm: 0.79,
+          iptm: 0.77,
+          elapsedMs: 90,
+          pdbText: apoPdb,
+        },
+      ],
+    };
+
+    const propTable: PropertyTableArtifact = {
+      kind: 'PropertyTable',
+      id: 'pt-admet-1',
+      label: 'Stability / ADMET',
+      sourceModelId: 'stab-ddg',
+      entityKind: 'mutation',
+      columns: [{ key: 'ddg', label: 'ddG', type: 'regression', units: 'kcal/mol' }],
+      rows: [
+        { id: 'binder-0', label: 'binder-0', input: 'AK', values: { ddg: -1.4 } },
+        { id: 'binder-1', label: 'binder-1', input: 'AK', values: { ddg: 2.3 } },
+      ],
+    };
+
+    const mutMat: MutationMatrixArtifact = {
+      kind: 'MutationMatrix',
+      id: 'mut-1',
+      label: 'ThermoMPNN',
+      sourceModelId: 'thermo-mpnn',
+      parentStructureId: 'struct-1',
+      metric: 'ddG',
+      unit: 'kcal/mol',
+      direction: 'lower-is-better',
+      residues: 'AK',
+      residueIds: ['A1', 'B1'],
+      alphabet: 'ACDEFGHIKLMNPQRSTVWY',
+      values: new Float32Array(40),
+      targetedMutations: [
+        { mutation: 'A1K', chainId: 'A', residueId: 'A1', wildType: 'A', mutant: 'K', score: -0.9 },
+      ],
+    };
+
+    const trackArt: ResidueTrackArtifact = {
+      kind: 'ResidueTrack',
+      id: 'trk-1',
+      label: 'p_exchange',
+      sourceModelId: 'dyna-1',
+      parentStructureId: 'struct-1',
+      quantity: 'p_exchange',
+      residues: 'AK',
+      residueIds: ['A1', 'B1'],
+      values: new Float32Array([0.12, 0.25]),
+      summary: { mean: 0.185, min: 0.12, max: 0.25 },
+    };
+
+    const multiRowCode = [
+      'console.log("connected:", input.connected.join(","));',
+      'const counterById = Object.fromEntries((input.counterFolds || []).map(f => [f.sequenceId, f]));',
+      'const ddgById = Object.fromEntries((input.table?.rows || []).map(r => [r.id, r.values.ddg]));',
+      'const meanExch = bio.math.mean(input.track.values);',
+      'const topMut = input.mutations.targetedMutations[0].score;',
+      'const rows = input.folds.map((f) => {',
+      '  const cf = counterById[f.sequenceId];',
+      '  const iface = bio.pdb.interface(f.pdbText, ["A"], ["B"]);',
+      '  const clashes = bio.pdb.clashes(f.pdbText);',
+      '  const ddg = ddgById[f.sequenceId] ?? null;',
+      '  const specGap = (f.iptm ?? 0) - (cf?.iptm ?? 0);',
+      '  const pass = (f.iptm ?? 0) >= 0.7 && specGap >= 0.3 && clashes.clashCount === 0 && (ddg ?? 0) < 0;',
+      '  return {',
+      '    id: f.sequenceId,',
+      '    label: f.sequenceId,',
+      '    input: f.sequence,',
+      '    pass,',
+      '    composite: Number((specGap - (ddg ?? 0) * 0.1 - meanExch + Math.abs(topMut) * 0.05).toFixed(4)),',
+      '    values: {',
+      '      holo_iptm: f.iptm,',
+      '      counter_iptm: cf?.iptm ?? null,',
+      '      spec_gap: Number(specGap.toFixed(3)),',
+      '      contacts: iface.contactCount,',
+      '      clashes: clashes.clashCount,',
+      '      ddg,',
+      '    },',
+      '  };',
+      '});',
+      'return { label: "BindClaw Multi-State Assay", rows };',
+    ].join('\n');
+
+    const assayNode: WorkflowNode = {
+      id: 'ct_assay',
+      adapterId: 'code-transform',
+      params: { mode: 'assay', seed: 7, code: multiRowCode },
+    };
+
+    const inputs: Record<string, CanonicalArtifact> = {
+      folds: holoFolds,
+      counterFolds,
+      table: propTable,
+      mutations: mutMat,
+      track: trackArt,
+    };
+
+    const outA = await runCodeTransformCpu(assayNode, inputs);
+    const outB = await runCodeTransformCpu(assayNode, inputs);
+    const tableA = outA.table as PropertyTableArtifact;
+    const tableB = outB.table as PropertyTableArtifact;
+
+    expect(tableA.kind).toBe('PropertyTable');
+    expect(tableA.id).toBe(tableB.id);
+    expect(tableA.entityKind).toBe('candidate');
+    expect(tableA.label).toBe('BindClaw Multi-State Assay');
+    expect(tableA.rows).toHaveLength(2);
+    expect(tableA.rows[0].values.pass).toBe(1);
+    expect(tableA.rows[1].values.pass).toBe(0);
+    expect(tableA.rows[0].values.spec_gap).toBeCloseTo(0.66, 3);
+    expect(tableA.rows[0].values.contacts).toBeGreaterThan(0);
+    expect(tableA.rows[0].values.clashes).toBe(0);
+    expect(tableA.rows[0].values.ddg).toBe(-1.4);
+    expect(tableA.provenance?.script?.logs?.[0]).toContain('folds');
+    expect(tableA.provenance?.script?.logs?.[0]).toContain('counterFolds');
+    expect(tableA.provenance?.script?.logs?.[0]).toContain('table');
+    expect(tableA.provenance?.script?.logs?.[0]).toContain('mutations');
+    expect(tableA.provenance?.script?.logs?.[0]).toContain('track');
+
+    // Single-verdict shorthand also produces a canonical 1-row PropertyTable
+    const shorthandNode: WorkflowNode = {
+      id: 'ct_verdict',
+      adapterId: 'code-transform',
+      params: {
+        mode: 'assay',
+        seed: 0,
+        code: [
+          'const top = input.folds[0];',
+          'const off = input.counterFolds[0];',
+          'return {',
+          '  label: "Lead Gate",',
+          '  summary: `${top.sequenceId}: holo ${top.iptm} vs off ${off.iptm}`,',
+          '  pass: top.iptm >= 0.8 && off.iptm <= 0.3,',
+          '  composite: Number((top.iptm - off.iptm).toFixed(3)),',
+          '  gates: { holo_ok: top.iptm >= 0.8, off_target_clean: off.iptm <= 0.3, holo_ptm: top.ptm },',
+          '};',
+        ].join('\n'),
+      },
+    };
+    const shortOut = await runCodeTransformCpu(shorthandNode, { folds: holoFolds, counterFolds });
+    const shortTable = shortOut.table as PropertyTableArtifact;
+    expect(shortTable.kind).toBe('PropertyTable');
+    expect(shortTable.rows).toHaveLength(1);
+    expect(shortTable.rows[0].id).toBe('verdict');
+    expect(shortTable.rows[0].values.pass).toBe(1);
+    expect(shortTable.rows[0].values.composite).toBeCloseTo(0.66, 3);
+    expect(shortTable.rows[0].values.holo_ok).toBe(1);
+    expect(shortTable.rows[0].values.off_target_clean).toBe(1);
+    expect(shortTable.rows[0].values.holo_ptm).toBeCloseTo(0.86, 3);
+    expect(shortTable.columns.find((c) => c.key === 'holo_ok')?.type).toBe('classification');
+    expect(shortTable.columns.find((c) => c.key === 'holo_ptm')?.type).toBe('metric');
+
+    // Zero inputs in assay mode fails loudly at runtime AND in graph validation
+    await expect(runCodeTransformCpu(shorthandNode, {})).rejects.toThrow(
+      /at least one connected input/i,
+    );
+    const disconnectedGraph: WorkflowGraph = {
+      id: 'g-assay-empty',
+      name: 'Empty Assay',
+      nodes: [shorthandNode],
+      edges: [],
+    };
+    expect(
+      validateGraph(disconnectedGraph, { requireRunnable: true }).some((e) =>
+        /at least one connected input/i.test(e),
+      ),
+    ).toBe(true);
+  });
+
+  it('extracts RNA C1-prime B-factors (pLDDT) accurately and ignores MODEL 2 in score-residues and assay', async () => {
+    const rnaPdb = [
+      'MODEL        1',
+      "ATOM      1  P     G A   1       1.000   0.000   0.000  1.00 50.00           P",
+      "ATOM      2  C1'   G A   1       2.000   1.000   0.000  1.00 88.50           C",
+      "ATOM      3  C1'   C A   2       5.000   1.000   0.000  1.00 91.25           C",
+      "ATOM      4  C4'   A A   3       8.000   1.000   0.000  1.00 76.40           C",
+      "ATOM      5  P     U A   4      11.000   1.000   0.000  1.00 82.00           P",
+      'ENDMDL',
+      'MODEL        2',
+      "ATOM      1  C1'   G A   1       9.000   9.000   9.000  1.00 11.11           C",
+      'ENDMDL',
+      'END',
+    ].join('\n');
+
+    const parsedRna = parseStructureText(rnaPdb, { includeNucleic: true });
+    expect(parsedRna.nResidues).toBe(4);
+    const rnaStruct: StructureArtifact = {
+      kind: 'StructureArtifact',
+      id: 'rna-struct-1',
+      label: 'RNA Test',
+      sequence: parsedRna.sequence,
+      length: parsedRna.nResidues,
+      caCoords: parsedRna.caCoords,
+      backbone4Coords: parsedRna.backbone4Coords,
+      pdbText: rnaPdb,
+      geometry: computeGeometryStats(parsedRna.caCoords),
+      sourceModelId: 'localfold-af2',
+    };
+
+    const scoreNode: WorkflowNode = {
+      id: 'ct_rna_bfac',
+      adapterId: 'code-transform',
+      params: {
+        mode: 'score-residues',
+        seed: 0,
+        trackLabel: 'RNA pLDDT',
+        code: 'return { values: input.structure.residues.map(r => r.bfactor ?? -1), unit: "pLDDT" };',
+      },
+    };
+    const out = await runCodeTransformCpu(scoreNode, { structure: rnaStruct });
+    const track = out.track as ResidueTrackArtifact;
+    expect(track.values.length).toBe(4);
+    expect(track.values[0]).toBeCloseTo(88.5, 2);
+    expect(track.values[1]).toBeCloseTo(91.25, 2);
+    expect(track.values[2]).toBeCloseTo(76.4, 2);
+    expect(track.values[3]).toBeCloseTo(82.0, 2);
+  });
+
+  it('hardens assay output validation and gist-session PropertyTable hydration against hostile payloads', async () => {
+    const meta = {
+      nodeId: 'ct_sec',
+      scriptSha256: 'a'.repeat(64),
+      runtime: 'quickjs-v1' as const,
+      runtimePackage: 'test',
+      helperLib: BIO_LIB_VERSION,
+      inputSha256: 'b'.repeat(64),
+      seed: 0,
+      fuelUsed: 10,
+    };
+
+    // Hostile assay outputs must throw SandboxOutputValidationError
+    const hostilePayloads: unknown[] = [
+      {},
+      { pass: 'yes' },
+      { pass: true, rows: [] },
+      { pass: true, extraKey: 1 },
+      { pass: true, composite: Number.NaN },
+      { pass: true, composite: Number.POSITIVE_INFINITY },
+      { pass: true, gates: { ok: 'string-not-allowed' } },
+      { rows: [{ id: 'dup', values: { x: 1 } }, { id: 'dup', values: { x: 2 } }] },
+      { rows: [{ id: 'a', values: { x: Number.NaN } }] },
+      { rows: Array.from({ length: 513 }, (_, i) => ({ id: `r${i}`, values: { x: i } })) },
+      {
+        rows: [
+          {
+            id: 'wide',
+            values: Object.fromEntries(Array.from({ length: 65 }, (_, i) => [`c${i}`, i])),
+          },
+        ],
+      },
+      { pass: true, entityKind: 'evil' },
+      { pass: true, label: 'bad\0label' },
+    ];
+    for (const payload of hostilePayloads) {
+      expect(() => validateSandboxOutput('assay', payload, {}, meta)).toThrow(
+        SandboxOutputValidationError,
+      );
+    }
+
+    // Prototype pollution via JSON reviver is stripped cleanly without poisoning Object.prototype
+    const parsedProto = parseSandboxJsonSafe(
+      '{"pass":true,"gates":{"__proto__":{"polluted":1},"ok":true}}',
+    );
+    const cleanOut = validateSandboxOutput('assay', parsedProto, {}, meta);
+    const cleanTable = cleanOut.table as PropertyTableArtifact;
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+    expect(cleanTable.columns.map((c) => c.key)).toEqual(['pass', 'ok']);
+
+    // Hydrated table validation rejects tampered shapes
+    expect(() =>
+      validateHydratedCodeTransformArtifact('table', {
+        kind: 'PropertyTable',
+        id: 't1',
+        entityKind: 'candidate',
+        columns: [{ key: 'x', label: 'X', type: 'metric' }],
+        rows: [{ id: 'r1', label: 'r1', input: 'A', values: { x: Number.NaN } }],
+      }),
+    ).toThrow(SandboxOutputValidationError);
+
+    expect(() =>
+      validateHydratedCodeTransformArtifact('table', {
+        kind: 'PropertyTable',
+        id: 't1',
+        entityKind: 'candidate',
+        columns: [{ key: 'x', label: 'X', type: 'metric' }],
+        rows: [{ id: 'r1', label: 'r1', input: 'A', values: { undeclared: 1 } }],
+      }),
+    ).toThrow(SandboxOutputValidationError);
+
+    // Gist session round-trip preserves valid assay PropertyTable with matching SHA and drops mismatched SHA
+    const assayCode = 'return { pass: true, composite: 0.9, gates: { ok: true } };';
+    const assayGraph: WorkflowGraph = {
+      id: 'g-assay-rt',
+      name: 'Assay Roundtrip',
+      nodes: [
+        { id: 'q1', adapterId: 'sequence-input', params: { sequence: 'ACDEFGHIK' } },
+        { id: 'ct1', adapterId: 'code-transform', params: { mode: 'assay', seed: 0, code: assayCode } },
+      ],
+      edges: [{ fromNode: 'q1', fromPort: 'sequences', toNode: 'ct1', toPort: 'sequences' }],
+    };
+    const realOut = await runCodeTransformCpu(assayGraph.nodes[1], {
+      sequences: makeSampleSequences(),
+    });
+    const serGood = serializeGistSession(assayGraph, { ct1: realOut });
+    const hydGood = deserializeGistSession(serGood.json);
+    expect((hydGood.outputs.ct1?.table as PropertyTableArtifact | undefined)?.kind).toBe(
+      'PropertyTable',
+    );
+    expect((hydGood.outputs.ct1?.table as PropertyTableArtifact).rows[0].values.composite).toBe(0.9);
+
+    const forgedTable: PropertyTableArtifact = {
+      ...(realOut.table as PropertyTableArtifact),
+      provenance: {
+        script: {
+          ...(realOut.table as PropertyTableArtifact).provenance!.script!,
+          sha256: 'e'.repeat(64),
+        },
+      },
+    };
+    const serBad = serializeGistSession(assayGraph, { ct1: { table: forgedTable } });
+    const hydBad = deserializeGistSession(serBad.json);
+    expect(hydBad.outputs.ct1).toBeUndefined();
+  });
+
+  it('fixes Fable 5.2 P1 findings (protein+RNA B-factors, Flow DSL assay port wiring/round-trip, reserved verdict keys, per-fold log dedup, hydrated table hardening)', async () => {
+    // P1-1: Protein+RNA complex parsed protein-only (pdb-input style) still extracts protein B-factors
+    const mixedPdb = [
+      'ATOM      1  N   ALA A   1       0.000   0.000   0.000  1.00 91.50           N',
+      'ATOM      2  CA  ALA A   1       1.458   0.000   0.000  1.00 91.50           C',
+      'ATOM      3  C   ALA A   1       2.009   1.420   0.000  1.00 91.50           C',
+      'ATOM      4  O   ALA A   1       1.251   2.390   0.000  1.00 91.50           O',
+      'ATOM      5  N   GLY A  0002     3.300   1.500   0.000  1.00 84.25           N',
+      'ATOM      6  CA  GLY A  0002     3.900   2.800   0.000  1.00 84.25           C',
+      'ATOM      7  C   GLY A  0002     5.400   2.700   0.000  1.00 84.25           C',
+      'ATOM      8  O   GLY A  0002     6.000   1.650   0.000  1.00 84.25           O',
+      "ATOM      9  C1'   G B   1      10.000  10.000  10.000  1.00 72.00           C",
+      'END',
+    ].join('\n');
+    const proteinOnlyParsed = parseStructureText(mixedPdb, { includeNucleic: false });
+    expect(proteinOnlyParsed.nResidues).toBe(2);
+    const mixedStruct: StructureArtifact = {
+      kind: 'StructureArtifact',
+      id: 'mixed-prot-rna-1',
+      label: 'Protein+RNA',
+      sequence: proteinOnlyParsed.sequence,
+      length: proteinOnlyParsed.nResidues,
+      caCoords: proteinOnlyParsed.caCoords,
+      backbone4Coords: proteinOnlyParsed.backbone4Coords,
+      pdbText: mixedPdb,
+      geometry: computeGeometryStats(proteinOnlyParsed.caCoords),
+      sourceModelId: 'pdb-input',
+    };
+    const bfacOut = await runCodeTransformCpu(
+      {
+        id: 'ct_mixed_bfac',
+        adapterId: 'code-transform',
+        params: {
+          mode: 'score-residues',
+          seed: 0,
+          code: 'return { values: input.structure.residues.map(r => r.bfactor ?? -1) };',
+        },
+      },
+      { structure: mixedStruct },
+    );
+    const bfacTrack = bfacOut.track as ResidueTrackArtifact;
+    expect(bfacTrack.values[0]).toBeCloseTo(91.5, 2);
+    expect(bfacTrack.values[1]).toBeCloseTo(84.25, 2);
+
+    // P1-2: Bare Flow DSL af2~ct:mode=assay wires folds->folds (not structure->structure)
+    const bareAssay = parseFlowDsl('q:sequence=ACDEFGHIK~af2~ct:mode=assay');
+    expect(bareAssay.ok).toBe(true);
+    const afToCt = bareAssay.graph!.edges.find((e) => e.toNode.startsWith('ct'));
+    expect(afToCt?.fromPort).toBe('folds');
+    expect(afToCt?.toPort).toBe('folds');
+
+    // P1-3: Multi-fold assay (holo + counter) round-trips through encodeGraphToFlow without swapping ports
+    const holoCounterGraph: WorkflowGraph = {
+      id: 'g-holo-counter',
+      name: 'Holo vs Counter',
+      nodes: [
+        { id: 'q1', adapterId: 'sequence-input', params: { sequence: 'ACDEFGHIK' } },
+        { id: 'holo', adapterId: 'localfold-af2', params: defaultParamsForAdapter('localfold-af2') },
+        { id: 'apo', adapterId: 'localfold-af2', params: defaultParamsForAdapter('localfold-af2') },
+        {
+          id: 'ff',
+          adapterId: 'code-transform',
+          params: { mode: 'filter-folds', seed: 0, code: 'return { keep: [0] };' },
+        },
+        {
+          id: 'ct1',
+          adapterId: 'code-transform',
+          params: { mode: 'assay', seed: 0, code: 'return { pass: true };' },
+        },
+      ],
+      edges: [
+        { fromNode: 'q1', fromPort: 'sequences', toNode: 'holo', toPort: 'sequences' },
+        { fromNode: 'q1', fromPort: 'sequences', toNode: 'apo', toPort: 'sequences' },
+        { fromNode: 'holo', fromPort: 'folds', toNode: 'ff', toPort: 'folds' },
+        { fromNode: 'holo', fromPort: 'folds', toNode: 'ct1', toPort: 'folds' },
+        { fromNode: 'apo', fromPort: 'folds', toNode: 'ct1', toPort: 'counterFolds' },
+      ],
+    };
+    const encodedAssay = encodeGraphToFlow(holoCounterGraph);
+    const parsedAssay = parseFlowDsl(encodedAssay.flow);
+    expect(parsedAssay.errors).toEqual([]);
+    expect(parsedAssay.ok).toBe(true);
+    const rtEdges = parsedAssay.graph!.edges;
+    const rtHoloToCt = rtEdges.find((e) => e.fromNode === 'holo' && e.toNode === 'ct1');
+    const rtApoToCt = rtEdges.find((e) => e.fromNode === 'apo' && e.toNode === 'ct1');
+    expect(rtHoloToCt?.toPort).toBe('folds');
+    expect(rtApoToCt?.toPort).toBe('counterFolds');
+
+    // P1-4: Reserved verdict keys and trimmed key collisions must be rejected
+    const meta = {
+      nodeId: 'ct_p14',
+      scriptSha256: 'a'.repeat(64),
+      runtime: 'quickjs-v1' as const,
+      runtimePackage: 'test',
+      helperLib: BIO_LIB_VERSION,
+      inputSha256: 'b'.repeat(64),
+      seed: 0,
+      fuelUsed: 5,
+    };
+    for (const bad of [
+      { pass: false, gates: { pass: true } },
+      { pass: true, composite: 0.5, gates: { composite: 0.9 } },
+      { pass: true, gates: { ' ok': true, ok: false } },
+      { rows: [{ id: 'r1', pass: false, values: { pass: true } }] },
+      { rows: [{ id: 'r1', composite: 0.1, values: { composite: 0.9 } }] },
+      { rows: [{ id: 'r1', values: { ' x': 1, x: 2 } }] },
+      { pass: true, label: 'bad\uD800surrogate' },
+    ]) {
+      expect(() => validateSandboxOutput('assay', bad, {}, meta)).toThrow(
+        SandboxOutputValidationError,
+      );
+    }
+
+    // P1-5: filter-folds keeps logs on top-level artifact only (never duplicated onto each fold)
+    const foldArt: FoldedStructure = {
+      kind: 'FoldedStructure',
+      id: 'folds-p15',
+      parentStructureId: 's1',
+      folds: [
+        {
+          sequenceId: 'seq0',
+          sequence: 'ACDE',
+          foldModelId: 'localfold-af2',
+          caCoords: new Float32Array(12),
+          plddt: new Float32Array([90, 90, 90, 90]),
+          meanPlddt: 90,
+          ptm: 0.8,
+          elapsedMs: 50,
+          pdbText: '',
+        },
+      ],
+    };
+    const ffOut = await runCodeTransformCpu(
+      {
+        id: 'ct_ff_logs',
+        adapterId: 'code-transform',
+        params: { mode: 'filter-folds', seed: 0, code: 'console.log("kept 1"); return { keep: [0] };' },
+      },
+      { folds: foldArt },
+    );
+    const ffRes = ffOut.folds as FoldedStructure;
+    expect(ffRes.provenance?.script?.logs).toEqual(['kept 1']);
+    expect(ffRes.folds[0].provenance?.script?.logs).toBeUndefined();
+
+    // P2-2: Hydrated PropertyTable forces sourceModelId='code-transform' and null-fills missing columns
+    const hydClean = validateHydratedCodeTransformArtifact('table', {
+      kind: 'PropertyTable',
+      id: 'pt-hyd-1',
+      sourceModelId: 'spoofed-admet',
+      entityKind: 'candidate',
+      columns: [
+        { key: 'score', label: 'Score', type: 'metric' },
+        { key: 'toString', label: 'ToStr', type: 'metric' },
+      ],
+      rows: [{ id: 'r1', label: 'r1', input: 'ACDE', values: { score: 0.75 } }],
+    }) as PropertyTableArtifact;
+    expect(hydClean.sourceModelId).toBe('code-transform');
+    expect(Object.prototype.hasOwnProperty.call(hydClean.rows[0].values, 'toString')).toBe(true);
+    expect(hydClean.rows[0].values.toString).toBeNull();
   });
 });

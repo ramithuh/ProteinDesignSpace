@@ -89,7 +89,13 @@
   }
 
   function csvEscape(v: string): string {
-    return /[",\n\r]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
+    // Neutralize spreadsheet formula injection (=, +, @, tab, CR, or non-numeric leading -)
+    const isPlainNum = /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(v);
+    const safe =
+      !isPlainNum && /^[=+@\t\r-]/.test(v)
+        ? `'${v}`
+        : v;
+    return /[",\n\r]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
   }
 
   function formatCsv(): string {
@@ -155,7 +161,7 @@
 
 <div class="stat-chips">
   <span class="stat-chip cond-key">
-    {artifact.rows.length} {artifact.entityKind === 'mutation' ? 'mutations' : 'molecules'}
+    {artifact.rows.length} {artifact.entityKind === 'mutation' ? 'mutations' : artifact.entityKind === 'candidate' ? 'candidates' : 'molecules'}
   </span>
   <span class="stat-chip">{artifact.columns.length} endpoints</span>
   {#if artifact.provenance?.quantization}
@@ -249,7 +255,7 @@
     <table class="prop-table">
       <thead>
         <tr>
-          <th>{artifact.entityKind === 'mutation' ? 'Mutation' : 'Item'}</th>
+          <th>{artifact.entityKind === 'mutation' ? 'Mutation' : artifact.entityKind === 'candidate' ? 'Candidate' : 'Item'}</th>
           {#each filteredColumns as col (col.key)}
             <th class="num sortable" onclick={() => toggleSort(col.key)}>
               {col.label}{sortColKey === col.key ? (sortDesc ? ' ↓' : ' ↑') : ''}

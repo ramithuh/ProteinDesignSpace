@@ -161,7 +161,12 @@
         return art.summary;
       }
       if (art.kind === 'PropertyTable') {
-        const entityUnit = art.entityKind === 'mutation' ? 'mut' : 'mol';
+        const entityUnit =
+          art.entityKind === 'mutation'
+            ? 'mut'
+            : art.entityKind === 'candidate'
+              ? 'row'
+              : 'mol';
         return `${art.rows.length} ${entityUnit} · ${art.columns.length} endpoints`;
       }
     }

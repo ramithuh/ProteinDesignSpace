@@ -9,6 +9,9 @@ import type {
   DesignabilityRow,
   FoldedCandidate,
   FoldedStructure,
+  PropertyTableArtifact,
+  PropertyTableColumn,
+  PropertyTableRow,
   ResidueTrackArtifact,
   SequenceCandidate,
   SequenceSet,
@@ -22,6 +25,23 @@ const VALID_AA_SEQUENCE_RE = /^[ACDEFGHIKLMNPQRSTVWYX]{1,4096}$/;
 const MAX_TRANSFORMED_SEQUENCES = 256;
 const MAX_TRACK_UNIT_CHARS = 16;
 const MAX_TRACK_LABEL_CHARS = 64;
+const MAX_ASSAY_ROWS = 512;
+const MAX_ASSAY_COLUMNS = 64;
+const MAX_ASSAY_KEY_CHARS = 64;
+const MAX_ASSAY_LABEL_CHARS = 128;
+const MAX_ASSAY_INPUT_CHARS = 4096;
+const MAX_ASSAY_CATEGORY_CHARS = 64;
+const MAX_ASSAY_UNITS_CHARS = 32;
+const VALID_ASSAY_ENTITY_KINDS = new Set<PropertyTableArtifact['entityKind']>([
+  'candidate',
+  'small-molecule',
+  'mutation',
+]);
+const VALID_ASSAY_COL_TYPES = new Set<PropertyTableColumn['type']>([
+  'classification',
+  'regression',
+  'metric',
+]);
 const utf8Encoder = new TextEncoder();
 
 export class SandboxOutputValidationError extends Error {
@@ -29,6 +49,20 @@ export class SandboxOutputValidationError extends Error {
     super(message);
     this.name = 'SandboxOutputValidationError';
   }
+}
+
+function hasLoneSurrogate(str: string): boolean {
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < str.length ? str.charCodeAt(i + 1) : 0;
+      if (next < 0xdc00 || next > 0xdfff) return true;
+      i++;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function isPlainRecord(val: unknown): val is Record<string, unknown> {
@@ -148,6 +182,7 @@ export interface ScriptProvenanceMeta {
   inputSha256: string;
   seed: number;
   fuelUsed: number;
+  logs?: string[];
   trackLabel?: string;
   structureMeta?: {
     parentStructureId: string;
@@ -157,7 +192,19 @@ export interface ScriptProvenanceMeta {
   };
 }
 
+function sanitizeLogs(rawLogs: unknown): string[] | undefined {
+  if (!Array.isArray(rawLogs) || rawLogs.length === 0) return undefined;
+  const capped = rawLogs.slice(0, SANDBOX_LIMITS.maxConsoleLines);
+  const out: string[] = [];
+  for (const entry of capped) {
+    if (typeof entry !== 'string') continue;
+    out.push(entry.replace(/\0/g, '').slice(0, SANDBOX_LIMITS.maxConsoleCharsPerLine));
+  }
+  return out.length > 0 ? out : undefined;
+}
+
 function buildScriptProvenance(meta: ScriptProvenanceMeta): NonNullable<ArtifactProvenance['script']> {
+  const logs = sanitizeLogs(meta.logs);
   return {
     sha256: meta.scriptSha256,
     runtime: meta.runtime,
@@ -166,6 +213,7 @@ function buildScriptProvenance(meta: ScriptProvenanceMeta): NonNullable<Artifact
     inputSha256: meta.inputSha256,
     seed: meta.seed,
     fuelUsed: meta.fuelUsed,
+    ...(logs ? { logs } : {}),
   };
 }
 
@@ -413,6 +461,15 @@ export function validateSandboxOutput(
       throw new SandboxOutputValidationError('Missing upstream FoldedStructure input.');
     }
     const keep = validateKeepIndices(parsed.keep, foldIn.folds.length, mode);
+    const foldScriptProv: NonNullable<ArtifactProvenance['script']> = {
+      sha256: scriptProv.sha256,
+      runtime: scriptProv.runtime,
+      runtimePackage: scriptProv.runtimePackage,
+      helperLib: scriptProv.helperLib,
+      inputSha256: scriptProv.inputSha256,
+      seed: scriptProv.seed,
+      fuelUsed: scriptProv.fuelUsed,
+    };
     const outFolds: FoldedStructure = {
       kind: 'FoldedStructure',
       id: makeDerivedArtifactId('ct-folds', meta, keep),
@@ -420,7 +477,7 @@ export function validateSandboxOutput(
       ...(foldIn.sourceStructureId ? { sourceStructureId: foldIn.sourceStructureId } : {}),
       ...(foldIn.collectionKind ? { collectionKind: foldIn.collectionKind } : {}),
       provenance: { script: scriptProv },
-      folds: keep.map((idx) => cloneFoldCandidate(foldIn.folds[idx], scriptProv)),
+      folds: keep.map((idx) => cloneFoldCandidate(foldIn.folds[idx], foldScriptProv)),
     };
     return { folds: outFolds };
   }
@@ -573,6 +630,382 @@ export function validateSandboxOutput(
     return { track: outTrack };
   }
 
+  if (mode === 'assay') {
+    assertAllowedTopLevelKeys(
+      parsed,
+      new Set(['rows', 'columns', 'pass', 'composite', 'gates', 'label', 'summary', 'entityKind']),
+      mode,
+    );
+
+    const validateStringField = (
+      val: unknown,
+      fieldName: string,
+      maxChars: number,
+      allowEmpty = false,
+    ): string => {
+      if (typeof val !== 'string') {
+        throw new SandboxOutputValidationError(`Mode "assay" ${fieldName} must be a string.`);
+      }
+      if (val.includes('\0') || hasLoneSurrogate(val)) {
+        throw new SandboxOutputValidationError(
+          `Mode "assay" ${fieldName} must not contain NUL bytes or lone UTF-16 surrogates.`,
+        );
+      }
+      const trimmed = val.trim();
+      if (!allowEmpty && trimmed.length === 0) {
+        throw new SandboxOutputValidationError(`Mode "assay" ${fieldName} must be a non-empty string.`);
+      }
+      if (trimmed.length > maxChars) {
+        throw new SandboxOutputValidationError(
+          `Mode "assay" ${fieldName} exceeds maximum length of ${maxChars} characters.`,
+        );
+      }
+      return trimmed;
+    };
+
+    const validateCellValue = (
+      val: unknown,
+      fieldPath: string,
+    ): { num: number | null; wasBool: boolean } => {
+      if (val === null) return { num: null, wasBool: false };
+      if (typeof val === 'boolean') return { num: val ? 1 : 0, wasBool: true };
+      if (typeof val === 'number' && Number.isFinite(val)) {
+        return { num: val, wasBool: false };
+      }
+      throw new SandboxOutputValidationError(
+        `Mode "assay" ${fieldPath} must be a finite number, boolean, or null (got ${String(val)}).`,
+      );
+    };
+
+    const tableLabel =
+      parsed.label !== undefined
+        ? validateStringField(parsed.label, 'label', MAX_ASSAY_LABEL_CHARS)
+        : 'Assay Verdict';
+
+    let entityKind: PropertyTableArtifact['entityKind'] = 'candidate';
+    if (parsed.entityKind !== undefined) {
+      if (
+        typeof parsed.entityKind !== 'string' ||
+        !VALID_ASSAY_ENTITY_KINDS.has(parsed.entityKind as PropertyTableArtifact['entityKind'])
+      ) {
+        throw new SandboxOutputValidationError(
+          `Mode "assay" entityKind must be one of: ${[...VALID_ASSAY_ENTITY_KINDS].join(', ')}.`,
+        );
+      }
+      entityKind = parsed.entityKind as PropertyTableArtifact['entityKind'];
+    }
+
+    const columnsByKey = new Map<string, PropertyTableColumn>();
+    const colOrder: string[] = [];
+    const registerCol = (col: PropertyTableColumn): void => {
+      if (FORBIDDEN_KEYS.has(col.key)) {
+        throw new SandboxOutputValidationError(`Mode "assay" column key "${col.key}" is forbidden.`);
+      }
+      if (columnsByKey.has(col.key)) return;
+      if (colOrder.length >= MAX_ASSAY_COLUMNS) {
+        throw new SandboxOutputValidationError(
+          `Mode "assay" exceeds maximum of ${MAX_ASSAY_COLUMNS} columns.`,
+        );
+      }
+      columnsByKey.set(col.key, col);
+      colOrder.push(col.key);
+    };
+
+    if (parsed.columns !== undefined) {
+      if (!Array.isArray(parsed.columns)) {
+        throw new SandboxOutputValidationError('Mode "assay" optional "columns" must be an array.');
+      }
+      if (parsed.columns.length > MAX_ASSAY_COLUMNS) {
+        throw new SandboxOutputValidationError(
+          `Mode "assay" returned ${parsed.columns.length} columns, exceeding cap of ${MAX_ASSAY_COLUMNS}.`,
+        );
+      }
+      const explicitKeys = new Set<string>();
+      for (let i = 0; i < parsed.columns.length; i++) {
+        const rawCol = parsed.columns[i];
+        if (!isPlainRecord(rawCol)) {
+          throw new SandboxOutputValidationError(`Mode "assay" columns[${i}] must be a plain object.`);
+        }
+        for (const k of Object.keys(rawCol)) {
+          if (k !== 'key' && k !== 'label' && k !== 'category' && k !== 'type' && k !== 'units') {
+            throw new SandboxOutputValidationError(
+              `Unexpected key "${k}" in assay columns[${i}] (allowed: key, label, category, type, units).`,
+            );
+          }
+        }
+        const key = validateStringField(rawCol.key, `columns[${i}].key`, MAX_ASSAY_KEY_CHARS);
+        if (FORBIDDEN_KEYS.has(key)) {
+          throw new SandboxOutputValidationError(`Mode "assay" columns[${i}].key "${key}" is forbidden.`);
+        }
+        if (explicitKeys.has(key)) {
+          throw new SandboxOutputValidationError(`Mode "assay" columns contains duplicate key "${key}".`);
+        }
+        explicitKeys.add(key);
+        const label =
+          rawCol.label !== undefined
+            ? validateStringField(rawCol.label, `columns[${i}].label`, MAX_ASSAY_LABEL_CHARS)
+            : key;
+        let type: PropertyTableColumn['type'] = 'metric';
+        if (rawCol.type !== undefined) {
+          if (
+            typeof rawCol.type !== 'string' ||
+            !VALID_ASSAY_COL_TYPES.has(rawCol.type as PropertyTableColumn['type'])
+          ) {
+            throw new SandboxOutputValidationError(
+              `Mode "assay" columns[${i}].type must be one of: ${[...VALID_ASSAY_COL_TYPES].join(', ')}.`,
+            );
+          }
+          type = rawCol.type as PropertyTableColumn['type'];
+        }
+        const category =
+          rawCol.category !== undefined
+            ? validateStringField(rawCol.category, `columns[${i}].category`, MAX_ASSAY_CATEGORY_CHARS)
+            : undefined;
+        const units =
+          rawCol.units !== undefined
+            ? validateStringField(rawCol.units, `columns[${i}].units`, MAX_ASSAY_UNITS_CHARS)
+            : undefined;
+        registerCol({
+          key,
+          label,
+          type,
+          ...(category ? { category } : {}),
+          ...(units ? { units } : {}),
+        });
+      }
+    }
+
+    const rawRowsDraft: Array<{
+      id: string;
+      label: string;
+      input: string;
+      values: Map<string, number | null>;
+    }> = [];
+    const seenRowIds = new Set<string>();
+    const inferredBoolOnly = new Map<string, boolean>();
+
+    if (parsed.rows !== undefined) {
+      if (
+        parsed.pass !== undefined ||
+        parsed.composite !== undefined ||
+        parsed.gates !== undefined ||
+        parsed.summary !== undefined
+      ) {
+        throw new SandboxOutputValidationError(
+          'Mode "assay" cannot mix multi-row "rows" with top-level single-verdict fields (pass, composite, gates, summary).',
+        );
+      }
+      if (!Array.isArray(parsed.rows)) {
+        throw new SandboxOutputValidationError('Mode "assay" "rows" must be an array.');
+      }
+      if (parsed.rows.length > MAX_ASSAY_ROWS) {
+        throw new SandboxOutputValidationError(
+          `Mode "assay" returned ${parsed.rows.length} rows, exceeding cap of ${MAX_ASSAY_ROWS}.`,
+        );
+      }
+
+      for (let i = 0; i < parsed.rows.length; i++) {
+        const entry = parsed.rows[i];
+        if (!isPlainRecord(entry)) {
+          throw new SandboxOutputValidationError(`Mode "assay" rows[${i}] must be a plain object.`);
+        }
+        for (const k of Object.keys(entry)) {
+          if (
+            k !== 'id' &&
+            k !== 'label' &&
+            k !== 'input' &&
+            k !== 'pass' &&
+            k !== 'composite' &&
+            k !== 'values'
+          ) {
+            throw new SandboxOutputValidationError(
+              `Unexpected key "${k}" in assay rows[${i}] (allowed: id, label, input, pass, composite, values).`,
+            );
+          }
+        }
+        const id =
+          entry.id !== undefined
+            ? validateStringField(entry.id, `rows[${i}].id`, MAX_ASSAY_LABEL_CHARS)
+            : `row-${i}`;
+        if (seenRowIds.has(id)) {
+          throw new SandboxOutputValidationError(`Mode "assay" rows contains duplicate id "${id}".`);
+        }
+        seenRowIds.add(id);
+
+        const label =
+          entry.label !== undefined
+            ? validateStringField(entry.label, `rows[${i}].label`, MAX_ASSAY_LABEL_CHARS)
+            : id;
+        const inputStr =
+          entry.input !== undefined
+            ? validateStringField(entry.input, `rows[${i}].input`, MAX_ASSAY_INPUT_CHARS, true)
+            : label;
+
+        const valMap = new Map<string, number | null>();
+        if (entry.pass !== undefined) {
+          if (typeof entry.pass !== 'boolean') {
+            throw new SandboxOutputValidationError(`Mode "assay" rows[${i}].pass must be a boolean.`);
+          }
+          registerCol({ key: 'pass', label: 'Pass', category: 'Verdict', type: 'classification' });
+          valMap.set('pass', entry.pass ? 1 : 0);
+        }
+        if (entry.composite !== undefined) {
+          const cv = validateCellValue(entry.composite, `rows[${i}].composite`);
+          if (cv.wasBool) {
+            throw new SandboxOutputValidationError(
+              `Mode "assay" rows[${i}].composite must be a finite number or null.`,
+            );
+          }
+          registerCol({ key: 'composite', label: 'Composite', category: 'Verdict', type: 'metric' });
+          valMap.set('composite', cv.num);
+        }
+        if (entry.values !== undefined) {
+          if (!isPlainRecord(entry.values)) {
+            throw new SandboxOutputValidationError(`Mode "assay" rows[${i}].values must be a plain object.`);
+          }
+          for (const rawKey of Object.keys(entry.values)) {
+            const key = validateStringField(rawKey, `rows[${i}].values key`, MAX_ASSAY_KEY_CHARS);
+            if (FORBIDDEN_KEYS.has(key)) {
+              throw new SandboxOutputValidationError(
+                `Mode "assay" rows[${i}].values key "${key}" is forbidden.`,
+              );
+            }
+            if (valMap.has(key)) {
+              throw new SandboxOutputValidationError(
+                `Mode "assay" rows[${i}].values key "${key}" duplicates an existing key or reserved field.`,
+              );
+            }
+            const cv = validateCellValue(entry.values[rawKey], `rows[${i}].values.${key}`);
+            if (!columnsByKey.has(key)) {
+              inferredBoolOnly.set(key, cv.wasBool);
+              registerCol({
+                key,
+                label: key,
+                type: cv.wasBool ? 'classification' : 'metric',
+              });
+            } else if (inferredBoolOnly.has(key) && !cv.wasBool && cv.num !== null) {
+              inferredBoolOnly.set(key, false);
+              const existing = columnsByKey.get(key)!;
+              if (existing.type === 'classification') {
+                columnsByKey.set(key, { ...existing, type: 'metric' });
+              }
+            }
+            valMap.set(key, cv.num);
+          }
+        }
+        rawRowsDraft.push({ id, label, input: inputStr, values: valMap });
+      }
+    } else {
+      // Single-verdict shorthand: { pass: boolean, composite?: number|null, gates?: Record<string, boolean|number|null>, label?, summary? }
+      if (typeof parsed.pass !== 'boolean') {
+        throw new SandboxOutputValidationError(
+          'Mode "assay" must return either { rows: [...] } or a single verdict { pass: boolean, composite?, gates? }.',
+        );
+      }
+      const summary =
+        parsed.summary !== undefined
+          ? validateStringField(parsed.summary, 'summary', MAX_ASSAY_INPUT_CHARS, true)
+          : tableLabel;
+      const valMap = new Map<string, number | null>();
+      registerCol({ key: 'pass', label: 'Pass', category: 'Verdict', type: 'classification' });
+      valMap.set('pass', parsed.pass ? 1 : 0);
+
+      if (parsed.composite !== undefined) {
+        const cv = validateCellValue(parsed.composite, 'composite');
+        if (cv.wasBool) {
+          throw new SandboxOutputValidationError('Mode "assay" composite must be a finite number or null.');
+        }
+        registerCol({ key: 'composite', label: 'Composite', category: 'Verdict', type: 'metric' });
+        valMap.set('composite', cv.num);
+      }
+
+      if (parsed.gates !== undefined) {
+        if (!isPlainRecord(parsed.gates)) {
+          throw new SandboxOutputValidationError('Mode "assay" optional "gates" must be a plain object.');
+        }
+        for (const rawKey of Object.keys(parsed.gates)) {
+          const key = validateStringField(rawKey, 'gates key', MAX_ASSAY_KEY_CHARS);
+          if (FORBIDDEN_KEYS.has(key)) {
+            throw new SandboxOutputValidationError(`Mode "assay" gates key "${key}" is forbidden.`);
+          }
+          if (key === 'pass' || key === 'composite') {
+            throw new SandboxOutputValidationError(
+              `Mode "assay" gates key "${key}" is reserved for top-level verdict fields.`,
+            );
+          }
+          if (valMap.has(key)) {
+            throw new SandboxOutputValidationError(
+              `Mode "assay" gates contains duplicate key "${key}".`,
+            );
+          }
+          const cv = validateCellValue(parsed.gates[rawKey], `gates.${key}`);
+          registerCol({
+            key,
+            label: key,
+            category: 'Gate',
+            type: cv.wasBool ? 'classification' : 'metric',
+          });
+          valMap.set(key, cv.num);
+        }
+      }
+
+      rawRowsDraft.push({
+        id: 'verdict',
+        label: tableLabel,
+        input: summary,
+        values: valMap,
+      });
+    }
+
+    const columns: PropertyTableColumn[] = colOrder.map((k) => {
+      const col = columnsByKey.get(k)!;
+      return {
+        key: col.key,
+        label: col.label,
+        ...(col.category ? { category: col.category } : {}),
+        type: col.type,
+        ...(col.units ? { units: col.units } : {}),
+      };
+    });
+
+    const rows: PropertyTableRow[] = rawRowsDraft.map((draft) => {
+      const values: Record<string, number | null> = {};
+      for (const col of columns) {
+        const v = draft.values.has(col.key) ? draft.values.get(col.key)! : null;
+        Object.defineProperty(values, col.key, {
+          value: v,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+      return {
+        id: draft.id,
+        label: draft.label,
+        input: draft.input,
+        values,
+      };
+    });
+
+    const outTable: PropertyTableArtifact = {
+      kind: 'PropertyTable',
+      id: makeDerivedArtifactId('ct-assay', meta, {
+        label: tableLabel,
+        entityKind,
+        columns,
+        rows,
+      }),
+      label: tableLabel,
+      sourceModelId: 'code-transform',
+      entityKind,
+      columns,
+      rows,
+      provenance: { script: scriptProv },
+    };
+
+    return { table: outTable };
+  }
+
   throw new SandboxOutputValidationError(`Unsupported code-transform mode "${String(mode)}".`);
 }
 
@@ -673,6 +1106,167 @@ export function validateHydratedCodeTransformArtifact(
     return {
       ...(raw as unknown as ResidueTrackArtifact),
       values: arr,
+    };
+  }
+
+  if (portName === 'table' && kind === 'PropertyTable') {
+    const checkHydratedStr = (val: unknown, maxChars: number, allowEmpty = false): val is string =>
+      typeof val === 'string' &&
+      (allowEmpty || val.trim().length > 0) &&
+      val.length <= maxChars &&
+      !val.includes('\0') &&
+      !hasLoneSurrogate(val);
+
+    if (!checkHydratedStr(id, MAX_ASSAY_LABEL_CHARS)) {
+      throw new SandboxOutputValidationError('Hydrated PropertyTable has invalid id.');
+    }
+    const entityKind = raw.entityKind;
+    if (
+      typeof entityKind !== 'string' ||
+      !VALID_ASSAY_ENTITY_KINDS.has(entityKind as PropertyTableArtifact['entityKind'])
+    ) {
+      throw new SandboxOutputValidationError('Hydrated PropertyTable has invalid entityKind.');
+    }
+    const rawCols = raw.columns;
+    const rawRows = raw.rows;
+    if (!Array.isArray(rawCols) || rawCols.length > MAX_ASSAY_COLUMNS) {
+      throw new SandboxOutputValidationError('Hydrated PropertyTable has invalid columns list.');
+    }
+    if (!Array.isArray(rawRows) || rawRows.length > MAX_ASSAY_ROWS) {
+      throw new SandboxOutputValidationError('Hydrated PropertyTable has invalid rows list.');
+    }
+    const colKeys = new Set<string>();
+    const columns: PropertyTableColumn[] = [];
+    for (let i = 0; i < rawCols.length; i++) {
+      const c = rawCols[i];
+      if (
+        !isPlainRecord(c) ||
+        !checkHydratedStr(c.key, MAX_ASSAY_KEY_CHARS) ||
+        FORBIDDEN_KEYS.has(c.key) ||
+        colKeys.has(c.key) ||
+        !checkHydratedStr(c.label, MAX_ASSAY_LABEL_CHARS) ||
+        typeof c.type !== 'string' ||
+        !VALID_ASSAY_COL_TYPES.has(c.type as PropertyTableColumn['type'])
+      ) {
+        throw new SandboxOutputValidationError(`Hydrated PropertyTable columns[${i}] is malformed.`);
+      }
+      if (c.category !== undefined && !checkHydratedStr(c.category, MAX_ASSAY_CATEGORY_CHARS)) {
+        throw new SandboxOutputValidationError(
+          `Hydrated PropertyTable columns[${i}].category is malformed.`,
+        );
+      }
+      if (c.units !== undefined && !checkHydratedStr(c.units, MAX_ASSAY_UNITS_CHARS)) {
+        throw new SandboxOutputValidationError(`Hydrated PropertyTable columns[${i}].units is malformed.`);
+      }
+      colKeys.add(c.key);
+      columns.push({
+        key: c.key,
+        label: c.label,
+        ...(typeof c.category === 'string' ? { category: c.category } : {}),
+        type: c.type as PropertyTableColumn['type'],
+        ...(typeof c.units === 'string' ? { units: c.units } : {}),
+      });
+    }
+
+    const rowIds = new Set<string>();
+    const rows: PropertyTableRow[] = [];
+    for (let i = 0; i < rawRows.length; i++) {
+      const r = rawRows[i];
+      if (
+        !isPlainRecord(r) ||
+        !checkHydratedStr(r.id, MAX_ASSAY_LABEL_CHARS) ||
+        rowIds.has(r.id) ||
+        !checkHydratedStr(r.label, MAX_ASSAY_LABEL_CHARS) ||
+        !checkHydratedStr(r.input, MAX_ASSAY_INPUT_CHARS, true) ||
+        !isPlainRecord(r.values)
+      ) {
+        throw new SandboxOutputValidationError(`Hydrated PropertyTable rows[${i}] is malformed.`);
+      }
+      rowIds.add(r.id);
+      const rowKeys = Object.keys(r.values);
+      if (rowKeys.length > MAX_ASSAY_COLUMNS) {
+        throw new SandboxOutputValidationError(
+          `Hydrated PropertyTable rows[${i}].values exceeds column limit.`,
+        );
+      }
+      for (const k of rowKeys) {
+        if (FORBIDDEN_KEYS.has(k) || !colKeys.has(k)) {
+          throw new SandboxOutputValidationError(
+            `Hydrated PropertyTable rows[${i}].values has invalid key "${k}".`,
+          );
+        }
+        const v = r.values[k];
+        if (v !== null && (typeof v !== 'number' || !Number.isFinite(v))) {
+          throw new SandboxOutputValidationError(
+            `Hydrated PropertyTable rows[${i}].values.${k} must be a finite number or null.`,
+          );
+        }
+      }
+      // Explicitly populate every declared column key via Object.defineProperty (null-filled)
+      // so prototype properties (e.g. a column named "toString") can never leak through.
+      const cleanValues: Record<string, number | null> = {};
+      for (const col of columns) {
+        const v = Object.prototype.hasOwnProperty.call(r.values, col.key)
+          ? (r.values[col.key] as number | null)
+          : null;
+        Object.defineProperty(cleanValues, col.key, {
+          value: v,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+      rows.push({
+        id: r.id,
+        label: r.label,
+        input: r.input,
+        values: cleanValues,
+      });
+    }
+
+    const label = checkHydratedStr(raw.label, MAX_ASSAY_LABEL_CHARS) ? raw.label : undefined;
+    // Always pin hydrated code-transform PropertyTable sourceModelId to 'code-transform'
+    const sourceModelId = 'code-transform';
+    const rawProv = isPlainRecord(raw.provenance) ? raw.provenance : undefined;
+    const rawScriptProv = rawProv && isPlainRecord(rawProv.script) ? rawProv.script : undefined;
+    let provenance: ArtifactProvenance | undefined;
+    if (
+      rawScriptProv &&
+      typeof rawScriptProv.sha256 === 'string' &&
+      rawScriptProv.sha256.length === 64 &&
+      rawScriptProv.runtime === 'quickjs-v1' &&
+      typeof rawScriptProv.runtimePackage === 'string' &&
+      typeof rawScriptProv.helperLib === 'string' &&
+      typeof rawScriptProv.inputSha256 === 'string' &&
+      typeof rawScriptProv.seed === 'number' &&
+      Number.isFinite(rawScriptProv.seed) &&
+      typeof rawScriptProv.fuelUsed === 'number' &&
+      Number.isFinite(rawScriptProv.fuelUsed)
+    ) {
+      const logs = sanitizeLogs(rawScriptProv.logs);
+      provenance = {
+        script: {
+          sha256: rawScriptProv.sha256,
+          runtime: rawScriptProv.runtime,
+          runtimePackage: rawScriptProv.runtimePackage,
+          helperLib: rawScriptProv.helperLib,
+          inputSha256: rawScriptProv.inputSha256,
+          seed: rawScriptProv.seed,
+          fuelUsed: rawScriptProv.fuelUsed,
+          ...(logs ? { logs } : {}),
+        },
+      };
+    }
+
+    return {
+      kind: 'PropertyTable',
+      id,
+      ...(label ? { label } : {}),
+      sourceModelId,
+      entityKind: entityKind as PropertyTableArtifact['entityKind'],
+      columns,
+      rows,
+      ...(provenance ? { provenance } : {}),
     };
   }
 

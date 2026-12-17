@@ -149,6 +149,13 @@
     <p class="ct-hint">
       Globals: <code>input</code>, <code>bio.seq</code>, <code>bio.pdb</code>,
       <code>bio.math</code>, <code>bio.rng(seed)</code>, <code>console.log</code>. Zero network/storage.
+      {#if mode === 'assay'}
+        <br />
+        Assay receives all wired ports on <code>input</code> (<code>folds</code>, <code>counterFolds</code>,
+        <code>structure</code>, <code>sequences</code>, <code>metrics</code>, <code>table</code>,
+        <code>mutations</code>, <code>track</code>) and returns <code>&#123; pass, composite?, gates? &#125;</code>
+        or <code>&#123; rows, columns?, label? &#125;</code>.
+      {/if}
     </p>
   </div>
 

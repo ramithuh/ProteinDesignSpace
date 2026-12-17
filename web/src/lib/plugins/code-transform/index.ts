@@ -116,8 +116,20 @@ export const codeTransformPlugin: ModelPlugin = {
   },
   catalog: {
     categoryId: 'score',
-    conciseRole: 'Filter, mutate, or score candidates with a sandboxed QuickJS-WASM script',
-    searchKeywords: ['code', 'script', 'transform', 'filter', 'custom', 'quickjs', 'wasm', 'js'],
+    conciseRole: 'Filter, mutate, score, or run multi-input assays with a sandboxed QuickJS-WASM script',
+    searchKeywords: [
+      'code',
+      'script',
+      'transform',
+      'filter',
+      'assay',
+      'verdict',
+      'bindclaw',
+      'custom',
+      'quickjs',
+      'wasm',
+      'js',
+    ],
   },
   display: {
     formatCanvasSummary: (params) => {
@@ -130,6 +142,7 @@ export const codeTransformPlugin: ModelPlugin = {
         'filter-folds': 'Filter folds',
         'filter-metrics': 'Filter metrics',
         'score-residues': 'Score residues',
+        assay: 'Assay',
       };
       return `${modeLabel[mode] ?? mode} · ${lines}L`;
     },
@@ -148,7 +161,9 @@ export const codeTransformPlugin: ModelPlugin = {
           ? { folds: upFolds }
           : mode === 'filter-metrics'
             ? { metrics: upMetrics }
-            : { track: 1 };
+            : mode === 'assay'
+              ? { table: 1 }
+              : { track: 1 };
     return {
       estimatedVramMB: 0,
       estimatedDownloadMB: 0,

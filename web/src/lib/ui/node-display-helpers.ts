@@ -590,6 +590,7 @@ export function formatNodeParamSummary(
         'filter-folds': 'Filter folds',
         'filter-metrics': 'Filter metrics',
         'score-residues': 'Score residues',
+        assay: 'Assay',
       };
       return `${modeLabel[mode] ?? mode} · ${lines}L`;
     }

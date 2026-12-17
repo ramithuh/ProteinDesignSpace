@@ -828,6 +828,7 @@ export function deserializeGistSession(rawText: string): GistSessionPayload {
             if (m === 'filter-folds') return 'folds';
             if (m === 'filter-metrics') return 'metrics';
             if (m === 'score-residues') return 'track';
+            if (m === 'assay') return 'table';
             return null;
           })()
         : null;

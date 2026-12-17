@@ -74,6 +74,7 @@ export interface ArtifactProvenance {
     inputSha256: string;
     seed: number;
     fuelUsed: number;
+    logs?: string[];
   };
 }
 
@@ -781,7 +782,7 @@ export interface PropertyTableArtifact {
   id: string;
   label?: string;
   sourceModelId: string;
-  entityKind: 'small-molecule' | 'mutation';
+  entityKind: 'small-molecule' | 'mutation' | 'candidate';
   columns: PropertyTableColumn[];
   rows: PropertyTableRow[];
   provenance?: ArtifactProvenance;

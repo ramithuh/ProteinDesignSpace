@@ -53,6 +53,7 @@ export function resolveCodeTransformMode(params: Record<string, unknown>): CodeT
     case 'filter-folds':
     case 'filter-metrics':
     case 'score-residues':
+    case 'assay':
       return raw;
     default:
       throw new Error(`Unsupported code-transform mode "${raw}".`);
@@ -142,6 +143,7 @@ export async function runCodeTransformCpu(
     inputSha256: projected.inputSha256,
     seed,
     fuelUsed: res.fuelUsed,
+    ...(res.logs.length > 0 ? { logs: res.logs } : {}),
     ...(trackLabel ? { trackLabel } : {}),
     ...(projected.structureMeta ? { structureMeta: projected.structureMeta } : {}),
   });

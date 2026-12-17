@@ -17,7 +17,8 @@ export type CodeTransformMode =
   | 'transform-sequences'
   | 'filter-folds'
   | 'filter-metrics'
-  | 'score-residues';
+  | 'score-residues'
+  | 'assay';
 
 export interface SandboxRequest {
   runtime: SandboxRuntimeId;

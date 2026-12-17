@@ -2312,6 +2312,7 @@ function resolveFlowEdgePorts(
       outKeys = outKeys.filter((k) => fromModeSpec.activeOutputs!.includes(k));
     }
   }
+  let toCodeTransformMode: string | undefined;
   if (!explicitToPort && toNode.adapterId === 'code-transform' && toManifest.modeParamKey && toManifest.modes?.length) {
     const rawToMode = toNode.params?.[toManifest.modeParamKey];
     const toDefault = toManifest.paramSchema?.find(
@@ -2323,6 +2324,7 @@ function resolveFlowEdgePorts(
         : typeof toDefault === 'string'
           ? toDefault
           : toManifest.modes[0]?.id;
+    toCodeTransformMode = toModeId;
     const toModeSpec = toManifest.modes.find((m) => m.id === toModeId);
     if (toModeSpec?.requiredInputs?.length) {
       inKeys = inKeys.filter((k) => toModeSpec.requiredInputs!.includes(k));
@@ -2331,7 +2333,18 @@ function resolveFlowEdgePorts(
 
   const preferredPairs: Array<[string, string]> = [];
   if (!explicitFromPort && !explicitToPort) {
-    if (toNode.adapterId === 'designability-scorer') {
+    if (toNode.adapterId === 'code-transform' && toCodeTransformMode === 'assay') {
+      preferredPairs.push(
+        ['folds', 'folds'],
+        ['folds', 'counterFolds'],
+        ['metrics', 'metrics'],
+        ['table', 'table'],
+        ['mutations', 'mutations'],
+        ['track', 'track'],
+        ['sequences', 'sequences'],
+        ['structure', 'structure'],
+      );
+    } else if (toNode.adapterId === 'designability-scorer') {
       if (fromNode.adapterId === 'localfold-af2') preferredPairs.push(['folds', 'folds']);
       preferredPairs.push(['folds', 'folds'], ['structure', 'structure']);
     } else if (toNode.adapterId === 'structure-compare') {
@@ -3205,6 +3218,9 @@ export function encodeGraphToFlow(
     const dst = nodesById.get(toId);
     if (!src || !dst) continue;
     const multiBetweenSamePair = (pairEdgeCount.get(`${fromId}->${toId}`) ?? 0) > 1;
+    const isAssayTarget =
+      dst.adapterId === 'code-transform' &&
+      String(dst.params?.mode ?? '').trim() === 'assay';
     if (multiBetweenSamePair) {
       edgePortFlags.set(e, { showFrom: true, showTo: true });
       simulatedEdges.push(e);
@@ -3213,7 +3229,12 @@ export function encodeGraphToFlow(
     const trial = resolveFlowEdgePorts(src, dst, undefined, undefined, simulatedEdges, catalog);
     const matchesDefault =
       trial.edge && trial.edge.fromPort === fromPort && trial.edge.toPort === toPort;
-    edgePortFlags.set(e, { showFrom: !matchesDefault, showTo: !matchesDefault });
+    // Always pin explicit toPort on multi-input assay targets so folds/counterFolds
+    // can never silently swap if greedy chain order differs from topological order.
+    edgePortFlags.set(e, {
+      showFrom: !matchesDefault,
+      showTo: isAssayTarget || !matchesDefault,
+    });
     simulatedEdges.push(e);
   }
 

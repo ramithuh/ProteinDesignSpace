@@ -8,6 +8,9 @@ import type {
   CanonicalArtifact,
   DesignabilityMetrics,
   FoldedStructure,
+  MutationMatrixArtifact,
+  PropertyTableArtifact,
+  ResidueTrackArtifact,
   SequenceSet,
   StructureArtifact,
 } from '$lib/engine/types';
@@ -56,30 +59,76 @@ function projectStructureForGuest(struct: StructureArtifact): {
 
   if (typeof struct.pdbText === 'string' && struct.pdbText.trim().length > 0) {
     try {
-      const parsed = parseStructureText(struct.pdbText);
+      // Try nucleic-inclusive parse first (handles RNA/DNA and full complexes), then fall back
+      // to protein-only parse (handles pdb-input artifacts on protein+RNA complexes where
+      // struct.length counts protein residues only).
+      let parsed = parseStructureText(struct.pdbText, { includeNucleic: true });
+      if (!parsed || parsed.nResidues !== numResidues) {
+        const proteinOnly = parseStructureText(struct.pdbText, { includeNucleic: false });
+        if (proteinOnly && proteinOnly.nResidues === numResidues) {
+          parsed = proteinOnly;
+        }
+      }
       if (parsed && parsed.nResidues === numResidues) {
         parsedChainIds = parsed.chainIds;
         parsedResNums = parsed.resNums;
         parsedICodes = parsed.insCodes ?? null;
         parsedSeq = parsed.sequence;
-        // Extract primary-altLoc polymer ATOM CA B-factors (excluding HETATM calcium ions / altLoc B+)
-        const bList = new Float32Array(numResidues);
-        const seenRes = new Set<string>();
-        let bIdx = 0;
+        // Extract primary-altLoc polymer B-factors aligned to parsed (chain, resNum, insCode):
+        // CA for protein residues, C1'/C1* (fallback C4'/C4* -> P) for RNA/DNA residues.
+        // Stop at ENDMDL so multi-model PDBs never mix Model 2 atoms into Model 1.
+        const altScore = (ch: string): number => {
+          if (ch === ' ') return 5;
+          if (ch === 'A') return 4;
+          if (ch === '1') return 3;
+          if (ch === 'B') return 2;
+          if (ch === '2') return 1;
+          return 0;
+        };
+        const bByResKey = new Map<string, { prio: number; b: number }>();
         const lines = struct.pdbText.split(/\r?\n/);
         for (const line of lines) {
-          if (bIdx >= numResidues) break;
-          if (!line.startsWith('ATOM  ')) continue;
-          if (line.slice(12, 16).trim() !== 'CA') continue;
+          if (line.startsWith('ENDMDL')) break;
+          const isAtom = line.startsWith('ATOM  ');
+          const isHet = !isAtom && line.startsWith('HETATM');
+          if (!isAtom && !isHet) continue;
+          const atomName = line.slice(12, 16).trim();
+          let atomPrio = 0;
+          if (atomName === 'CA' || atomName === "C1'" || atomName === 'C1*') atomPrio = 3;
+          else if (atomName === "C4'" || atomName === 'C4*') atomPrio = 2;
+          else if (atomName === 'P') atomPrio = 1;
+          else continue;
           const altLoc = line[16] ?? ' ';
-          if (altLoc !== ' ' && altLoc !== 'A') continue;
-          const resKey = `${line[21] ?? ' '}:${line.slice(22, 27)}`;
-          if (seenRes.has(resKey)) continue;
-          seenRes.add(resKey);
-          const b = Number(line.slice(60, 66).trim());
-          bList[bIdx++] = Number.isFinite(b) ? b : 0;
+          const aScore = altScore(altLoc);
+          if (aScore === 0) continue;
+          const chain = line[21]?.trim() || 'A';
+          const rawResNumStr = line.slice(22, 26).trim();
+          const parsedResNum = parseInt(rawResNumStr, 10);
+          const normResNum = Number.isFinite(parsedResNum) ? String(parsedResNum) : rawResNumStr;
+          const insCode = (line[26] ?? ' ').trim();
+          const resKey = `${chain}:${normResNum}:${insCode}`;
+          const bRaw = Number(line.slice(60, 66).trim());
+          const b = Number.isFinite(bRaw) ? bRaw : 0;
+          // Prefer ATOM over HETATM, then higher atom priority, then higher altLoc priority
+          const prio = (isAtom ? 1000 : 0) + atomPrio * 100 + aScore;
+          const prev = bByResKey.get(resKey);
+          if (!prev || prio > prev.prio) {
+            bByResKey.set(resKey, { prio, b });
+          }
         }
-        if (bIdx === numResidues) parsedBfactors = bList;
+        let matched = 0;
+        const bList = new Float32Array(numResidues);
+        for (let k = 0; k < numResidues; k++) {
+          const resKey = `${parsed.chainIds[k] ?? 'A'}:${parsed.resNums[k]}:${parsed.insCodes?.[k] ?? ''}`;
+          const hit = bByResKey.get(resKey);
+          if (hit) {
+            bList[k] = hit.b;
+            matched++;
+          }
+        }
+        if (matched === numResidues) {
+          parsedBfactors = bList;
+        }
       }
     } catch {
       // Fallback to artifact fields directly
@@ -160,6 +209,177 @@ function projectStructureForGuest(struct: StructureArtifact): {
   };
 }
 
+function projectSequencesForGuest(seqArt: SequenceSet): Array<Record<string, unknown>> {
+  return seqArt.candidates.map((c, index) => ({
+    index,
+    id: c.id,
+    sequence: c.sequence,
+    score: finiteOrNull(c.score),
+    globalScore: finiteOrNull(c.globalScore),
+    backboneId: c.sourceStructureId ?? seqArt.parentStructureId ?? null,
+    designIndex: finiteOrNull(c.designIndex),
+    sampleIndex: finiteOrNull(c.sampleIndex),
+    chainLengths: Array.isArray(c.chainLengths) ? c.chainLengths.map(Number) : null,
+    chainIds: Array.isArray(c.chainIds) ? c.chainIds.map(String) : null,
+  }));
+}
+
+function projectFoldsForGuest(
+  foldArt: FoldedStructure,
+  opts: { includePdbText?: boolean; maxTotalPdbBytes?: number } = {},
+): Array<Record<string, unknown>> {
+  const maxTotalPdbBytes = opts.maxTotalPdbBytes ?? 2 * 1024 * 1024;
+  let pdbBytesUsed = 0;
+  return foldArt.folds.map((f, index) => {
+    let pdbText: string | undefined;
+    let pdbTextOmitted = false;
+    if (opts.includePdbText && typeof f.pdbText === 'string' && f.pdbText.length > 0) {
+      const sz = f.pdbText.length;
+      if (pdbBytesUsed + sz <= maxTotalPdbBytes) {
+        pdbText = f.pdbText;
+        pdbBytesUsed += sz;
+      } else {
+        pdbTextOmitted = true;
+      }
+    }
+    return {
+      index,
+      sequenceId: f.sequenceId,
+      sequence: f.sequence,
+      meanPlddt: finiteOrNull(f.meanPlddt),
+      ptm: finiteOrNull(f.ptm),
+      ptmRna: finiteOrNull(f.ptmRna),
+      iptm: finiteOrNull(f.iptm),
+      ipsae: finiteOrNull(f.ipsae),
+      multimerScore: finiteOrNull(f.multimerScore),
+      foldModelId: f.foldModelId,
+      sourceStructureId: f.sourceStructureId ?? foldArt.parentStructureId ?? null,
+      ca: f.caCoords ? Array.from(f.caCoords, Number) : [],
+      plddt: f.plddt ? Array.from(f.plddt, Number) : [],
+      chainLengths: Array.isArray(f.chainLengths) ? f.chainLengths.map(Number) : null,
+      chainIds: Array.isArray(f.chainIds) ? f.chainIds.map(String) : null,
+      ...(f.chainPtm && typeof f.chainPtm === 'object'
+        ? {
+            chainPtm: Object.fromEntries(
+              Object.entries(f.chainPtm).map(([k, v]) => [String(k), finiteOrNull(v)]),
+            ),
+          }
+        : {}),
+      ...(f.chainIptm && typeof f.chainIptm === 'object'
+        ? {
+            chainIptm: Object.fromEntries(
+              Object.entries(f.chainIptm).map(([k, v]) => [String(k), finiteOrNull(v)]),
+            ),
+          }
+        : {}),
+      ...(pdbText !== undefined ? { pdbText } : {}),
+      ...(pdbTextOmitted ? { pdbTextOmitted: true } : {}),
+    };
+  });
+}
+
+function projectMetricsForGuest(metricsArt: DesignabilityMetrics): Array<Record<string, unknown>> {
+  return metricsArt.rows.map((r, index) => ({
+    index,
+    structureId: r.structureId,
+    sequenceId: r.sequenceId,
+    sequence: r.sequence,
+    scRmsd: finiteOrNull(r.scRmsd),
+    scTm: finiteOrNull(r.scTm),
+    meanPlddt: finiteOrNull(r.meanPlddt),
+    ptm: finiteOrNull(r.ptm),
+    iptm: finiteOrNull(r.iptm),
+    ipae: finiteOrNull(r.ipae),
+    ipsae: finiteOrNull(r.ipsae),
+    binderPlddt: finiteOrNull(r.binderPlddt),
+    targetPlddt: finiteOrNull(r.targetPlddt),
+    binderScRmsd: finiteOrNull(r.binderScRmsd),
+    targetAlignedBinderRmsd: finiteOrNull(r.targetAlignedBinderRmsd),
+    genMotifRmsd: finiteOrNull(r.genMotifRmsd),
+    refoldMotifRmsd: finiteOrNull(r.refoldMotifRmsd),
+    designable: Boolean(r.designable),
+    failedGates: Array.isArray(r.failedGates) ? r.failedGates.map(String) : [],
+    chainLengths: Array.isArray(r.chainLengths) ? r.chainLengths.map(Number) : null,
+  }));
+}
+
+function projectPropertyTableForGuest(tableArt: PropertyTableArtifact): Record<string, unknown> {
+  return {
+    id: tableArt.id,
+    label: tableArt.label ?? null,
+    sourceModelId: tableArt.sourceModelId,
+    entityKind: tableArt.entityKind,
+    columns: tableArt.columns.map((c) => ({
+      key: c.key,
+      label: c.label,
+      ...(c.category ? { category: c.category } : {}),
+      type: c.type,
+      ...(c.units ? { units: c.units } : {}),
+    })),
+    rows: tableArt.rows.map((r, index) => ({
+      index,
+      id: r.id,
+      label: r.label,
+      input: r.input,
+      values: Object.fromEntries(
+        Object.entries(r.values ?? {}).map(([k, v]) => [String(k), finiteOrNull(v)]),
+      ),
+    })),
+  };
+}
+
+function projectMutationMatrixForGuest(mutArt: MutationMatrixArtifact): Record<string, unknown> {
+  const numVals = mutArt.values ? mutArt.values.length : 0;
+  // Cap dense matrix projection at 120,000 entries (~6,000 residues x 20 AA) to stay within JSON budget
+  const includeDense = numVals > 0 && numVals <= 120_000;
+  return {
+    id: mutArt.id,
+    label: mutArt.label ?? null,
+    sourceModelId: mutArt.sourceModelId,
+    metric: mutArt.metric,
+    unit: mutArt.unit ?? null,
+    direction: mutArt.direction,
+    residues: mutArt.residues,
+    residueIds: Array.isArray(mutArt.residueIds) ? mutArt.residueIds.map(String) : [],
+    alphabet: mutArt.alphabet,
+    ...(mutArt.meanPerPosition
+      ? { meanPerPosition: Array.from(mutArt.meanPerPosition, (v) => finiteOrNull(v)) }
+      : {}),
+    ...(Array.isArray(mutArt.targetedMutations)
+      ? {
+          targetedMutations: mutArt.targetedMutations.map((tm) => ({
+            mutation: tm.mutation,
+            ...(tm.chainId ? { chainId: tm.chainId } : {}),
+            ...(tm.residueId ? { residueId: tm.residueId } : {}),
+            wildType: tm.wildType,
+            mutant: tm.mutant,
+            score: finiteOrNull(tm.score),
+          })),
+        }
+      : {}),
+    ...(includeDense
+      ? { values: Array.from(mutArt.values, (v) => finiteOrNull(v)) }
+      : numVals > 120_000
+        ? { valuesOmitted: true }
+        : {}),
+  };
+}
+
+function projectResidueTrackForGuest(trackArt: ResidueTrackArtifact): Record<string, unknown> {
+  return {
+    id: trackArt.id,
+    label: trackArt.label ?? null,
+    sourceModelId: trackArt.sourceModelId,
+    quantity: trackArt.quantity,
+    unit: trackArt.unit ?? null,
+    range: Array.isArray(trackArt.range) ? [Number(trackArt.range[0]), Number(trackArt.range[1])] : null,
+    threshold: finiteOrNull(trackArt.threshold),
+    residues: trackArt.residues,
+    residueIds: Array.isArray(trackArt.residueIds) ? trackArt.residueIds.map(String) : [],
+    values: trackArt.values ? Array.from(trackArt.values, (v) => finiteOrNull(v)) : [],
+  };
+}
+
 export function buildSandboxInputProjection(
   mode: CodeTransformMode,
   inputs: Record<string, CanonicalArtifact>,
@@ -175,18 +395,7 @@ export function buildSandboxInputProjection(
     }
     root = {
       mode,
-      sequences: seqArt.candidates.map((c, index) => ({
-        index,
-        id: c.id,
-        sequence: c.sequence,
-        score: finiteOrNull(c.score),
-        globalScore: finiteOrNull(c.globalScore),
-        backboneId: c.sourceStructureId ?? seqArt.parentStructureId ?? null,
-        designIndex: finiteOrNull(c.designIndex),
-        sampleIndex: finiteOrNull(c.sampleIndex),
-        chainLengths: Array.isArray(c.chainLengths) ? c.chainLengths.map(Number) : null,
-        chainIds: Array.isArray(c.chainIds) ? c.chainIds.map(String) : null,
-      })),
+      sequences: projectSequencesForGuest(seqArt),
     };
   } else if (mode === 'filter-folds') {
     const foldArt = inputs.folds as FoldedStructure | undefined;
@@ -195,22 +404,7 @@ export function buildSandboxInputProjection(
     }
     root = {
       mode,
-      folds: foldArt.folds.map((f, index) => ({
-        index,
-        sequenceId: f.sequenceId,
-        sequence: f.sequence,
-        meanPlddt: finiteOrNull(f.meanPlddt),
-        ptm: finiteOrNull(f.ptm),
-        iptm: finiteOrNull(f.iptm),
-        ipsae: finiteOrNull(f.ipsae),
-        multimerScore: finiteOrNull(f.multimerScore),
-        foldModelId: f.foldModelId,
-        sourceStructureId: f.sourceStructureId ?? foldArt.parentStructureId ?? null,
-        ca: f.caCoords ? Array.from(f.caCoords, Number) : [],
-        plddt: f.plddt ? Array.from(f.plddt, Number) : [],
-        chainLengths: Array.isArray(f.chainLengths) ? f.chainLengths.map(Number) : null,
-        chainIds: Array.isArray(f.chainIds) ? f.chainIds.map(String) : null,
-      })),
+      folds: projectFoldsForGuest(foldArt),
     };
   } else if (mode === 'filter-metrics') {
     const metricsArt = inputs.metrics as DesignabilityMetrics | undefined;
@@ -221,28 +415,7 @@ export function buildSandboxInputProjection(
     }
     root = {
       mode,
-      rows: metricsArt.rows.map((r, index) => ({
-        index,
-        structureId: r.structureId,
-        sequenceId: r.sequenceId,
-        sequence: r.sequence,
-        scRmsd: finiteOrNull(r.scRmsd),
-        scTm: finiteOrNull(r.scTm),
-        meanPlddt: finiteOrNull(r.meanPlddt),
-        ptm: finiteOrNull(r.ptm),
-        iptm: finiteOrNull(r.iptm),
-        ipae: finiteOrNull(r.ipae),
-        ipsae: finiteOrNull(r.ipsae),
-        binderPlddt: finiteOrNull(r.binderPlddt),
-        targetPlddt: finiteOrNull(r.targetPlddt),
-        binderScRmsd: finiteOrNull(r.binderScRmsd),
-        targetAlignedBinderRmsd: finiteOrNull(r.targetAlignedBinderRmsd),
-        genMotifRmsd: finiteOrNull(r.genMotifRmsd),
-        refoldMotifRmsd: finiteOrNull(r.refoldMotifRmsd),
-        designable: Boolean(r.designable),
-        failedGates: Array.isArray(r.failedGates) ? r.failedGates.map(String) : [],
-        chainLengths: Array.isArray(r.chainLengths) ? r.chainLengths.map(Number) : null,
-      })),
+      rows: projectMetricsForGuest(metricsArt),
     };
   } else if (mode === 'score-residues') {
     const structArt = inputs.structure as StructureArtifact | undefined;
@@ -257,6 +430,59 @@ export function buildSandboxInputProjection(
       mode,
       structure: projected.payload,
     };
+  } else if (mode === 'assay') {
+    const connected: string[] = [];
+    const assayRoot: Record<string, unknown> = { mode, connected };
+
+    const seqArt = inputs.sequences as SequenceSet | undefined;
+    if (seqArt && seqArt.kind === 'SequenceSet') {
+      connected.push('sequences');
+      assayRoot.sequences = projectSequencesForGuest(seqArt);
+    }
+    const structArt = inputs.structure as StructureArtifact | undefined;
+    if (structArt && structArt.kind === 'StructureArtifact') {
+      connected.push('structure');
+      const projected = projectStructureForGuest(structArt);
+      structureMeta = projected.meta;
+      assayRoot.structure = projected.payload;
+    }
+    const foldArt = inputs.folds as FoldedStructure | undefined;
+    if (foldArt && foldArt.kind === 'FoldedStructure') {
+      connected.push('folds');
+      assayRoot.folds = projectFoldsForGuest(foldArt, { includePdbText: true, maxTotalPdbBytes: 1_500_000 });
+    }
+    const counterFoldArt = inputs.counterFolds as FoldedStructure | undefined;
+    if (counterFoldArt && counterFoldArt.kind === 'FoldedStructure') {
+      connected.push('counterFolds');
+      assayRoot.counterFolds = projectFoldsForGuest(counterFoldArt, { includePdbText: true, maxTotalPdbBytes: 1_500_000 });
+    }
+    const metricsArt = inputs.metrics as DesignabilityMetrics | undefined;
+    if (metricsArt && metricsArt.kind === 'DesignabilityMetrics') {
+      connected.push('metrics');
+      assayRoot.metrics = projectMetricsForGuest(metricsArt);
+    }
+    const tableArt = inputs.table as PropertyTableArtifact | undefined;
+    if (tableArt && tableArt.kind === 'PropertyTable') {
+      connected.push('table');
+      assayRoot.table = projectPropertyTableForGuest(tableArt);
+    }
+    const mutArt = inputs.mutations as MutationMatrixArtifact | undefined;
+    if (mutArt && mutArt.kind === 'MutationMatrix') {
+      connected.push('mutations');
+      assayRoot.mutations = projectMutationMatrixForGuest(mutArt);
+    }
+    const trackArt = inputs.track as ResidueTrackArtifact | undefined;
+    if (trackArt && trackArt.kind === 'ResidueTrack') {
+      connected.push('track');
+      assayRoot.track = projectResidueTrackForGuest(trackArt);
+    }
+
+    if (connected.length === 0) {
+      throw new Error(
+        'Mode "assay" requires at least one connected input port (folds, counterFolds, structure, sequences, metrics, table, mutations, or track).',
+      );
+    }
+    root = assayRoot;
   } else {
     throw new Error(`Unsupported code-transform mode "${String(mode)}".`);
   }

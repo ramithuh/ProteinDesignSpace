@@ -4093,13 +4093,18 @@ export const ADAPTER_REGISTRY: Record<string, AdapterManifest> = {
       sequences: { type: 'SequenceSet', required: false },
       structure: { type: 'StructureArtifact', required: false },
       folds: { type: 'FoldedStructure', required: false },
+      counterFolds: { type: 'FoldedStructure', required: false },
       metrics: { type: 'DesignabilityMetrics', required: false },
+      table: { type: 'PropertyTable', required: false },
+      mutations: { type: 'MutationMatrix', required: false },
+      track: { type: 'ResidueTrack', required: false },
     },
     outputs: {
       sequences: { type: 'SequenceSet', required: false },
       folds: { type: 'FoldedStructure', required: false },
       metrics: { type: 'DesignabilityMetrics', required: false },
       track: { type: 'ResidueTrack', required: false },
+      table: { type: 'PropertyTable', required: false },
     },
     modeParamKey: 'mode',
     modes: [
@@ -4138,6 +4143,14 @@ export const ADAPTER_REGISTRY: Record<string, AdapterManifest> = {
         requiredInputs: ['structure'],
         activeOutputs: ['track'],
       },
+      {
+        id: 'assay',
+        label: 'Assay / Verdict',
+        description:
+          'Combine any subset of connected upstream artifacts (holo/apo folds, structures, metrics, tables, mutations, tracks) into a structured PropertyTable verdict.',
+        requiredInputs: [],
+        activeOutputs: ['table'],
+      },
     ],
     paramSchema: [
       {
@@ -4152,6 +4165,7 @@ export const ADAPTER_REGISTRY: Record<string, AdapterManifest> = {
           { value: 'filter-folds', label: 'Filter folds (FoldedStructure → FoldedStructure)' },
           { value: 'filter-metrics', label: 'Filter metrics (DesignabilityMetrics → DesignabilityMetrics)' },
           { value: 'score-residues', label: 'Score residues (Structure → ResidueTrack)' },
+          { value: 'assay', label: 'Assay / Verdict (Multi-input → PropertyTable)' },
         ],
         description: 'Controls the required input port, active output port, and return-object contract.',
       },
@@ -4214,6 +4228,10 @@ export const ADAPTER_REGISTRY: Record<string, AdapterManifest> = {
         const reqPort = reqMap[mode];
         if (reqPort && !ctx.connectedInputs.has(reqPort)) {
           errs.push(`Mode "${mode}" requires a connected "${reqPort}" input.`);
+        } else if (mode === 'assay' && ctx.connectedInputs.size === 0) {
+          errs.push(
+            'Mode "assay" requires at least one connected input (folds, counterFolds, structure, sequences, metrics, table, mutations, or track).',
+          );
         }
       }
       return errs;

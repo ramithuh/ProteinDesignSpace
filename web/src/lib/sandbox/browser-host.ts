@@ -115,10 +115,15 @@ export class BrowserSandboxHost implements SandboxHost {
       };
 
       worker.onerror = (ev: ErrorEvent) => {
+        const raw = typeof ev.message === 'string' ? ev.message.trim() : '';
+        const looksLikeLoadFailure =
+          !raw || /failed to fetch|imported module|load failed|network|syntaxerror/i.test(raw);
         finish({
           ok: false,
           code: 'SANDBOX_THROW',
-          message: ev.message || 'Sandbox worker crashed.',
+          message: looksLikeLoadFailure
+            ? `Sandbox worker failed to load — if denovo.run was just updated, reload the page and re-run.${raw ? ` (${raw})` : ''}`
+            : raw,
         });
       };
 

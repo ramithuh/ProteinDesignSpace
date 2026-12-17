@@ -375,6 +375,7 @@ export function generateLlmsTxt(options: GenerateLlmsTxtOptions = {}): string {
       '  - `filter-folds` (`folds` -> `folds`): `return { keep: int[] };`',
       '  - `filter-metrics` (`metrics` -> `metrics`): `return { keep: int[] };`',
       '  - `score-residues` (`structure` -> `track`): `return { values: number[], unit?: string, range?: [number, number] };`',
+      '  - `assay` (any subset of `folds`, `counterFolds`, `structure`, `sequences`, `metrics`, `table`, `mutations`, `track` -> `table`): `return { pass: boolean, composite?: number, gates?: Record<string, boolean|number|null>, label?, summary? }` or `return { rows: [{ id?, label?, input?, pass?, composite?, values: Record<string, number|boolean|null> }], columns?, label?, entityKind? };`',
     ].join('\n'),
   );
 
