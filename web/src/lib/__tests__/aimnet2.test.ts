@@ -23,6 +23,12 @@ import {
   parseChargeOverride,
   splitXyzFrames,
 } from '$lib/plugins/aimnet2/helpers';
+import {
+  isRcsbCcdCode,
+  protonateHeavyLigand,
+  selectPrimaryPdbLigand,
+  type AimnetMolLike,
+} from '$lib/plugins/aimnet2/protonate';
 
 describe('aimnet2 Layer 3 plugin wiring, helpers & vendored runtime', () => {
   it('registers cleanly in PluginRegistry, ADAPTER_REGISTRY, ModelCard, Flow DSL, and selfhost allowlist', () => {
@@ -94,5 +100,132 @@ describe('aimnet2 Layer 3 plugin wiring, helpers & vendored runtime', () => {
     for (const m of mols) {
       expect(mod.validateExplicitHydrogens(m).ok).toBe(true);
     }
+  });
+
+  it('selects primary organic PDB ligand, auto-protonates heavy-atom poses via CCD template or geometry, and wires PDB -> GNINA -> AIMNet2 Flow DSL', async () => {
+    expect(isRcsbCcdCode('STI')).toBe(true);
+    expect(isRcsbCcdCode('MK1')).toBe(true);
+    expect(isRcsbCcdCode('LIG')).toBe(false);
+    expect(isRcsbCcdCode('UNL')).toBe(false);
+
+    const samplePdb = [
+      'MODEL        1',
+      'HETATM    1  O   HOH A 101       1.000   2.000   3.000  1.00  0.00           O',
+      'HETATM    2  S   SO4 A 102       4.000   5.000   6.000  1.00  0.00           S',
+      'HETATM    3  C1  STI A 201       0.000   0.000   0.000  1.00  0.00           C',
+      'HETATM    4  C2  STI A 201       1.400   0.000   0.000  1.00  0.00           C',
+      'HETATM    5  N1  STI A 201       2.800   0.000   0.000  1.00  0.00           N',
+      'HETATM    6  C1  EDO A 202       9.000   9.000   9.000  1.00  0.00           C',
+      'ENDMDL',
+      'MODEL        2',
+      'HETATM    7  C1  BIG B 301       0.000   0.000   0.000  1.00  0.00           C',
+      'HETATM    8  C2  BIG B 301       1.400   0.000   0.000  1.00  0.00           C',
+      'HETATM    9  C3  BIG B 301       2.800   0.000   0.000  1.00  0.00           C',
+      'HETATM   10  C4  BIG B 301       4.200   0.000   0.000  1.00  0.00           C',
+      'ENDMDL',
+    ].join('\n');
+
+    expect(selectPrimaryPdbLigand(samplePdb)).toEqual({
+      resName: 'STI',
+      chainId: 'A',
+      resSeq: 201,
+      heavyCount: 3,
+    });
+    expect(selectPrimaryPdbLigand(samplePdb, 'SO4')?.resName).toBe('SO4');
+
+    // Strip hydrogens AND reverse heavy-atom order from each default molecule, then protonate
+    // using the original SDF as the RCSB CCD template (proves isomorphism + formal charge + 3D H placement).
+    const vendorPath = resolve(import.meta.dirname, '../../../static/vendor/aimnet2/index.js');
+    const mod = await import(/* @vite-ignore */ vendorPath);
+    const fullMols: AimnetMolLike[] = mod.parseSDFAll(AIMNET2_DEFAULT_SDF);
+
+    for (const full of fullMols) {
+      const heavyIndices: number[] = [];
+      for (let i = 0; i < full.numbers.length; i++) {
+        if (full.numbers[i] !== 1) heavyIndices.push(i);
+      }
+      // Reverse heavy-atom order to mimic GNINA / PDB atom reordering
+      const rev = [...heavyIndices].reverse();
+      const heavyCoords = new Float64Array(rev.length * 3);
+      rev.forEach((origIdx, newIdx) => {
+        heavyCoords[3 * newIdx] = full.coords[3 * origIdx];
+        heavyCoords[3 * newIdx + 1] = full.coords[3 * origIdx + 1];
+        heavyCoords[3 * newIdx + 2] = full.coords[3 * origIdx + 2];
+      });
+      const stripped: AimnetMolLike = {
+        title: full.title,
+        numbers: rev.map((i) => full.numbers[i]),
+        symbols: rev.map((i) => full.symbols[i]),
+        coords: heavyCoords,
+        charge: 0,
+        formalCharges: new Array(rev.length).fill(0),
+        bonds: [],
+        properties: {},
+      };
+
+      const res = protonateHeavyLigand(stripped, full, mod.zToSymbol);
+      expect(res.method).toBe('rcsb-ccd');
+      expect(res.mol.numbers.length).toBe(full.numbers.length);
+      expect(res.mol.charge).toBe(full.charge);
+      expect(res.addedHydrogens).toBe(full.numbers.length - rev.length);
+      expect(mod.validateExplicitHydrogens(res.mol).ok).toBe(true);
+
+      // Heavy atoms remain bit-exact locked at input coordinates
+      for (let k = 0; k < rev.length * 3; k++) {
+        expect(res.mol.coords[k]).toBe(heavyCoords[k]);
+      }
+
+      // No steric clashes among placed atoms
+      let minDist = Number.POSITIVE_INFINITY;
+      for (let a = 0; a < res.mol.numbers.length; a++) {
+        for (let b = a + 1; b < res.mol.numbers.length; b++) {
+          const dx = res.mol.coords[3 * a] - res.mol.coords[3 * b];
+          const dy = res.mol.coords[3 * a + 1] - res.mol.coords[3 * b + 1];
+          const dz = res.mol.coords[3 * a + 2] - res.mol.coords[3 * b + 2];
+          minDist = Math.min(minDist, Math.hypot(dx, dy, dz));
+        }
+      }
+      expect(minDist).toBeGreaterThan(0.85);
+    }
+
+    // Geometric fallback path (novel ligand without CCD template) on H-stripped Aspirin
+    const aspirin = fullMols[0];
+    const aspHeavyIdx = aspirin.numbers.map((z, i) => (z !== 1 ? i : -1)).filter((i) => i >= 0);
+    const aspCoords = new Float64Array(aspHeavyIdx.length * 3);
+    aspHeavyIdx.forEach((orig, j) => {
+      aspCoords[3 * j] = aspirin.coords[3 * orig];
+      aspCoords[3 * j + 1] = aspirin.coords[3 * orig + 1];
+      aspCoords[3 * j + 2] = aspirin.coords[3 * orig + 2];
+    });
+    const geomRes = protonateHeavyLigand(
+      {
+        title: 'novel-aspirin',
+        numbers: aspHeavyIdx.map((i) => aspirin.numbers[i]),
+        symbols: aspHeavyIdx.map((i) => aspirin.symbols[i]),
+        coords: aspCoords,
+        charge: 0,
+        formalCharges: new Array(aspHeavyIdx.length).fill(0),
+        bonds: [],
+        properties: {},
+      },
+      null,
+      mod.zToSymbol,
+    );
+    expect(geomRes.method).toBe('geometric');
+    expect(geomRes.mol.numbers.length).toBe(aspirin.numbers.length);
+    expect(mod.validateExplicitHydrogens(geomRes.mol).ok).toBe(true);
+
+    // 2-branch Flow DSL: crystal ligand -> AIMNet2 alongside GNINA dock -> AIMNet2
+    const dag = parseFlowDsl(
+      'src:p:mode=pdb-id,pdbId=1IEP;src~cryst:am2:taskMode=relax;src~gn:taskMode=dock~docked:am2:taskMode=relax',
+    );
+    expect(dag.ok).toBe(true);
+    expect(dag.graph!.nodes.map((n) => n.adapterId)).toEqual([
+      'pdb-input',
+      'aimnet2',
+      'gnina',
+      'aimnet2',
+    ]);
+    expect(dag.graph!.edges).toHaveLength(3);
   });
 });

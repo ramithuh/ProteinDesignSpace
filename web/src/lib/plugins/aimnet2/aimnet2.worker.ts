@@ -20,6 +20,12 @@ import {
   splitXyzFrames,
 } from './helpers';
 import { AIMNET2_WEIGHTS_BASE_URL } from './manifest';
+import {
+  isRcsbCcdCode,
+  protonateHeavyLigand,
+  selectPrimaryPdbLigand,
+  type AimnetMolLike,
+} from './protonate';
 
 declare const self: DedicatedWorkerGlobalScope;
 
@@ -231,12 +237,44 @@ async function ensureEngine(
   return engine;
 }
 
-function parseInputMolecules(
+const ccdSdfCache = new Map<string, string>();
+
+async function fetchRcsbCcdTemplate(
+  mod: any,
+  resName: string,
+  signal: AbortSignal,
+): Promise<AimnetMolLike | null> {
+  const ccd = resName.trim().toUpperCase();
+  if (!isRcsbCcdCode(ccd)) return null;
+  let sdf = ccdSdfCache.get(ccd);
+  if (!sdf) {
+    try {
+      const url = `https://files.rcsb.org/ligands/download/${encodeURIComponent(ccd)}_ideal.sdf`;
+      const resp = await fetch(url, { signal });
+      if (!resp.ok) return null;
+      const text = await resp.text();
+      if (!text.includes('V2000')) return null;
+      sdf = text;
+      ccdSdfCache.set(ccd, sdf);
+    } catch {
+      return null;
+    }
+  }
+  try {
+    return mod.parseSDF(sdf) as AimnetMolLike;
+  } catch {
+    return null;
+  }
+}
+
+async function parseInputMolecules(
+  ctx: WorkerRunContext,
   mod: any,
   inputs: Record<string, any>,
   params: Record<string, unknown>,
   chargeOverride: number | null,
-): any[] {
+  addHydrogens: 'auto' | 'never',
+): Promise<any[]> {
   const upstreamStruct = inputs.structure as StructureArtifact | undefined;
   const ligandResName = String(params.ligandResName ?? '').trim().toUpperCase() || undefined;
   const mols: any[] = [];
@@ -246,12 +284,40 @@ function parseInputMolecules(
     if (!pdbText.trim()) {
       throw new Error('Upstream StructureArtifact has no PDB coordinate text for AIMNet2.');
     }
-    const mol = mod.parsePDBLigand(pdbText, {
-      ...(ligandResName ? { resName: ligandResName } : {}),
-      ...(chargeOverride !== null ? { charge: chargeOverride } : {}),
+    const picked = selectPrimaryPdbLigand(pdbText, ligandResName);
+    if (!picked) {
+      throw new Error(
+        `No organic HETATM ligand found in upstream StructureArtifact${ligandResName ? ` matching "${ligandResName}"` : ''}.`,
+      );
+    }
+    let mol: any = mod.parsePDBLigand(pdbText, {
+      resName: picked.resName,
+      chainId: picked.chainId,
+      resSeq: picked.resSeq,
     });
     if (!mol.title) {
-      mol.title = mol.resName || upstreamStruct.label || 'Ligand';
+      mol.title = picked.resName || upstreamStruct.label || 'Ligand';
+    }
+
+    // Upstream PDBs / GNINA docked poses usually omit explicit hydrogens.
+    // Auto-protonate using exact RCSB CCD bond orders/charges (or geometric fallback)
+    // and flag for frozen-heavy-atom H-pre-relaxation before strain measurement.
+    const preCheck = mod.validateExplicitHydrogens(mol);
+    if (!preCheck.ok && addHydrogens === 'auto') {
+      ctx.progress(
+        'init',
+        0.57,
+        `Adding explicit hydrogens to ${picked.resName} (${picked.heavyCount} heavy atoms)...`,
+      );
+      const ccdTpl = await fetchRcsbCcdTemplate(mod, picked.resName, ctx.signal);
+      const prot = protonateHeavyLigand(mol, ccdTpl, mod.zToSymbol);
+      mol = prot.mol;
+      mol._needsHydrogenPreRelax = prot.addedHydrogens > 0;
+      mol._protonationMethod = prot.method;
+      mol.title = `${picked.resName} (${prot.method === 'rcsb-ccd' ? 'CCD+H' : '+H'})`;
+    }
+    if (chargeOverride !== null) {
+      mol.charge = chargeOverride;
     }
     mols.push(mol);
   } else {
@@ -302,6 +368,43 @@ function parseInputMolecules(
   return mols;
 }
 
+/**
+ * Relax ONLY explicit hydrogens (Z === 1) with heavy atoms strictly frozen (gradient masked to 0),
+ * establishing a physically clean bound-pose baseline before measuring heavy-atom conformational strain.
+ */
+async function preRelaxHydrogensFrozenHeavy(
+  mod: any,
+  model: any,
+  mol: any,
+  opts: { ensemble: boolean; withD3: boolean; signal: AbortSignal },
+): Promise<Float64Array> {
+  const nums: number[] = mol.numbers;
+  const frozenEngine = {
+    async evaluate(input: any) {
+      const res = await model.evaluate(input);
+      const maskedForces = Float64Array.from(res.forces);
+      for (let i = 0; i < nums.length; i++) {
+        if (nums[i] !== 1) {
+          maskedForces[3 * i] = 0;
+          maskedForces[3 * i + 1] = 0;
+          maskedForces[3 * i + 2] = 0;
+        }
+      }
+      return { ...res, forces: maskedForces };
+    },
+  };
+  const hRes = await mod.minimize(frozenEngine, mol, {
+    method: 'lbfgs',
+    maxSteps: 60,
+    maxForceTol: 0.02,
+    maxStep: 0.15,
+    ensemble: opts.ensemble,
+    withD3: opts.withD3,
+    onStep: () => (opts.signal.aborted ? false : undefined),
+  });
+  return Float64Array.from(hRes.coords);
+}
+
 createWorkerHarness({
   async run(ctx) {
     const taskModeRaw = String(ctx.params.taskMode ?? 'relax').trim().toLowerCase();
@@ -316,6 +419,8 @@ createWorkerHarness({
       Math.min(0.5, Number(ctx.params.maxForceTol ?? 0.01) || 0.01),
     );
     const withD3 = ctx.params.withD3 !== false;
+    const addHydrogensRaw = String(ctx.params.addHydrogens ?? 'auto').trim().toLowerCase();
+    const addHydrogens: 'auto' | 'never' = addHydrogensRaw === 'never' ? 'never' : 'auto';
     const chargeOverride = parseChargeOverride(ctx.params.charge);
     const baseUrl = resolveBaseUrl(ctx.params);
 
@@ -326,7 +431,14 @@ createWorkerHarness({
       const model = await ensureEngine(ctx, baseUrl, ensembleMode);
       ctx.signal.throwIfAborted();
 
-      const mols = parseInputMolecules(aimnetMod, ctx.inputs ?? {}, ctx.params, chargeOverride);
+      const mols = await parseInputMolecules(
+        ctx,
+        aimnetMod,
+        ctx.inputs ?? {},
+        ctx.params,
+        chargeOverride,
+        addHydrogens,
+      );
       const useEnsemble = ensembleMode === 'ensemble';
       const EV_TO_KCAL = aimnetMod.EV_TO_KCAL_MOL as number;
 
@@ -356,6 +468,20 @@ createWorkerHarness({
         const mol = mols[i];
         const fracBase = 0.58 + (i / mols.length) * 0.38;
         const fracSpan = 0.38 / mols.length;
+
+        if (mol._needsHydrogenPreRelax) {
+          ctx.progress(
+            'predict',
+            fracBase,
+            `Pre-relaxing added hydrogens on ${mol.title} (heavy atoms frozen)...`,
+          );
+          mol.coords = await preRelaxHydrogensFrozenHeavy(aimnetMod, model, mol, {
+            ensemble: useEnsemble,
+            withD3,
+            signal: ctx.signal,
+          });
+          ctx.signal.throwIfAborted();
+        }
 
         if (taskMode === 'relax') {
           ctx.progress(

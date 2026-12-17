@@ -121,7 +121,20 @@ export const AIMNET2_MANIFEST: AdapterManifest = {
       defaultValue: '',
       placeholder: 'Auto (largest HETATM ligand)',
       description:
-        'Optional 3-letter HETATM residue name when extracting a protonated ligand from an upstream StructureArtifact.',
+        'Optional 3-letter HETATM residue name when extracting a ligand from an upstream StructureArtifact (e.g., PDB or GNINA pose).',
+    },
+    {
+      key: 'addHydrogens',
+      label: 'Add Hydrogens (Upstream PDB/GNINA)',
+      kind: 'select',
+      tier: 'advanced',
+      defaultValue: 'auto',
+      options: [
+        { value: 'auto', label: 'Auto (RCSB CCD + frozen-heavy H-relax · default)' },
+        { value: 'never', label: 'Never (require pre-protonated input)' },
+      ],
+      description:
+        'When an upstream PDB or GNINA StructureArtifact lacks explicit hydrogens, fetch exact RCSB CCD bond orders/charges (or geometric fallback), place H atoms, and relax H-only with heavy atoms frozen before measuring strain.',
     },
     {
       key: 'withD3',
