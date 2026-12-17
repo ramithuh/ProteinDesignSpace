@@ -4295,10 +4295,22 @@ function validateBioCapabilitiesCore(
       }
 
       if (!src || !up) continue;
+      const srcPolymerType =
+        src.adapterId === 'sequence-input'
+          ? String(src.params.polymerType ?? 'protein').trim().toLowerCase()
+          : 'protein';
       const nonProtEntities = new Set<BioEntityKind>([
         ...[...up.entities].filter((e) => e !== 'protein'),
         ...(up.strippedNonProtein ?? []),
       ]);
+      // A primary RNA/DNA Sequence Input feeding an AF3/Nucleo model is folded natively
+      // via the primary `sequences` port — never warn that the folder is "apo (protein-only)".
+      if (supportsHolo && srcPolymerType === 'rna' && !(up.strippedNonProtein ?? []).includes('rna')) {
+        nonProtEntities.delete('rna');
+      }
+      if (supportsHolo && srcPolymerType === 'dna' && !(up.strippedNonProtein ?? []).includes('dna')) {
+        nonProtEntities.delete('dna');
+      }
 
       if (nonProtEntities.size > 0 && !hasExplicitAf3NonProt) {
         const nonProt = [...nonProtEntities].join('/');

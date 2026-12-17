@@ -16,6 +16,7 @@ import { CATALOG_CATEGORIES } from '$lib/engine/catalog';
 import { isLocalFoldTemplateCapable, localFoldTemplateFamily } from '$lib/engine/localfold-template';
 import { resolveLocalFoldEffectiveConfig } from '$lib/engine/conditioning';
 import { encodeGraphToFlow, parseFlowDsl } from '$lib/engine/flow-dsl';
+import { validateBioCapabilities } from '$lib/engine/bio-capabilities';
 import { summarizeArtifactForMcp } from '$lib/engine/mcp-live-bridge';
 import type { FoldedStructure, StructureArtifact, WorkflowNode } from '$lib/engine/types';
 
@@ -229,6 +230,10 @@ describe('Nucleo & first-class RNA support', () => {
     const reparsed = parseFlowDsl(encoded.dsl);
     expect(reparsed.errors).toEqual([]);
     expect(reparsed.graph!.nodes[1].params.model).toBe('nucleo1');
+
+    // Primary RNA Sequence Input -> Nucleo must not emit false-positive "set to apo (protein-only)" warning
+    const bioIssues = validateBioCapabilities(parsed.graph!);
+    expect(bioIssues.some((i) => i.code === 'af3-apo-refold-note')).toBe(false);
 
     // Registry, config, template-free, model card, and catalog checks
     const opt = LOCALFOLD_MODEL_OPTIONS.find((m) => m.id === 'nucleo1');
