@@ -200,6 +200,7 @@ const LOCALFOLD_CHECKPOINT_META: Record<string, LocalFoldCheckpointMeta> = {
       'Protenix-v2 (Apache-2.0, ByteDance): all-atom AF3-class diffusion supporting proteins, nucleic acids, and CCD ligands.',
     citation:
       'ByteDance AML AI4Science Team (2025) "Protenix: Advancing Structure Prediction Through a Comprehensive AlphaFold3 Reproduction", bioRxiv. WebGPU runtime: Ovchinnikov, S. (sokrypton/localfold).',
+    paperUrl: 'https://doi.org/10.1101/2025.01.08.631967',
   },
   opendde: {
     weightsRevision: '068c905dfb0f',
@@ -342,8 +343,9 @@ export const MODEL_CARDS: Record<string, ModelCardSpec> = {
     upstreamCommit: '0c53b2e5b49d18f3c6d7722952ed1287a116509a',
     weightsRepo: 'https://huggingface.co/ramithuh/genie3-webgpu',
     license: 'Apache-2.0 (aqlaboratory/genie3 & ramithuh/genie3-webgpu)',
+    paperUrl: 'https://www.biorxiv.org/content/10.64898/2026.05.01.722168v1',
     citation:
-      'Lin et al., Genie 3 (AlQuraishi Lab, Columbia University; weights yeqinglin/genie3 step=600000); WebGPU port ramithuh/genie3-webgpu.',
+      'Lin et al. (2026) "Fast and Ultra-Capable Protein Design: Advancing the Frontier Through Atomistic SE(3)-Equivariance with Genie 3", bioRxiv (AlQuraishi Lab; weights yeqinglin/genie3 step=600000); WebGPU port ramithuh/genie3-webgpu.',
     limitations: [
       'Cα-only protein backbone diffusion model (23.3M params); pair with Cα-ProteinMPNN for sequence design.',
       'Cannot condition on small-molecule ligands, metals, or nucleic acids (use RFD4-Proteina for all-atom conditioning).',
@@ -381,6 +383,7 @@ export const MODEL_CARDS: Record<string, ModelCardSpec> = {
     upstreamCommit: '8907e6671bfbfc92303b5f79c4b5e6ce47cdef57',
     weightsRepo: 'https://huggingface.co/MurrellLab/webports/tree/main/webProteinMPNN',
     license: 'MIT (MurrellGroup/webProteinMPNN & dauparas/ProteinMPNN)',
+    paperUrl: 'https://doi.org/10.1126/science.add2187',
     citation:
       'Dauparas et al. (2022) Robust deep learning-based protein sequence design using ProteinMPNN, Science 378(6615):49–56; browser port MurrellGroup/webProteinMPNN.',
     limitations: [
@@ -492,6 +495,7 @@ export const MODEL_CARDS: Record<string, ModelCardSpec> = {
     weightsRepo: 'https://huggingface.co/ramithuh/thermompnn-webgpu',
     weightsRevision: '9adab6c70209',
     license: 'MIT',
+    paperUrl: 'https://doi.org/10.1073/pnas.2314853121',
     citation:
       'Dieckhaus et al. (2024) Transfer learning to leverage larger datasets for improving prediction of protein stability changes, PNAS 121(6):e2314853121.',
     limitations: [
@@ -544,6 +548,7 @@ export const MODEL_CARDS: Record<string, ModelCardSpec> = {
     weightsRepo: 'https://huggingface.co/ramithuh/cg2all-webgpu',
     weightsRevision: 'ab35079b1fab667ec00a23f6a6cf3fd863cb01e1',
     license: 'Apache-2.0 (code) · MIT (SE3Transformer) · CC-BY-4.0 (weights, Zenodo 8393343)',
+    paperUrl: 'https://doi.org/10.1016/j.str.2023.10.013',
     citation:
       'Heo & Feig (2024) One particle per residue is sufficient to describe all-atom protein structures, Structure 32(1):97–111.e6.',
     limitations: [
@@ -612,6 +617,7 @@ export const MODEL_CARDS: Record<string, ModelCardSpec> = {
     weightsRepo: 'https://huggingface.co/ramithuh/ligandmpnn-webgpu',
     weightsRevision: 'cecd9ee340dc',
     license: 'MIT',
+    paperUrl: 'https://doi.org/10.1038/s41592-025-02626-1',
     citation:
       'Dauparas et al. (2025) Atomic context-conditioned protein sequence design using LigandMPNN, Nature Methods 22:717–723.',
     limitations: [
@@ -817,8 +823,9 @@ export const MODEL_CARDS: Record<string, ModelCardSpec> = {
     weightsRepo: 'https://huggingface.co/ramithuh/lasermpnn-webgpu',
     weightsRevision: 'a9ae906fc718',
     license: 'MIT',
+    paperUrl: 'https://www.nature.com/articles/s41586-026-10670-w',
     citation:
-      'Polizzi Lab (polizzilab/LASErMPNN), checkpoint laser_weights_0p1A_nothing_heldout.pt with embedded SPICE ligand encoder.',
+      'Fry, B. N. et al. (2026) "Zero-shot design of drug-binding proteins via neural iterative selection–expansion" (LASErMPNN, Polizzi Lab), Nature; checkpoint laser_weights_0p1A_nothing_heldout.pt.',
     limitations: [
       'Requires pre-protonated ligand coordinates matching upstream input expectations; no automatic protonation or bond-order inference is performed.',
       'Sequence and χ scores are untempered natural-log probabilities (over discrete 5° χ bins, not continuous offsets) and are not physical binding-energy predictions.',
@@ -884,8 +891,9 @@ export const MODEL_CARDS: Record<string, ModelCardSpec> = {
     weightsRepo: 'https://huggingface.co/ramithuh/antifold-esmif1-webgpu',
     weightsRevision: 'a85f8071d594',
     license: 'BSD-3-Clause (AntiFold) · MIT (Meta ESM-IF1 & GVP)',
+    paperUrl: 'https://doi.org/10.1093/bioadv/vbae202',
     citation:
-      'Høie et al. (2024) AntiFold: Improved antibody structure-based design using inverse folding, Bioinformatics; Hsu et al. (2022) Learning inverse folding from millions of predicted structures (ESM-IF1), ICML.',
+      'Høie et al. (2024) AntiFold: Improved antibody structure-based design using inverse folding, Bioinformatics Advances; Hsu et al. (2022) Learning inverse folding from millions of predicted structures (ESM-IF1), ICML.',
     limitations: [
       'Backbone-only (N, CA, C); ligands, waters, ions, nucleic acids, hydrogens, and sidechain atoms do not enter the model.',
       'IMGT or Kabat numbering must be supplied by the caller (--skip_anarcii_numbering contract); ANARCII auto-numbering is not bundled.',
@@ -1020,6 +1028,7 @@ export const MODEL_CARDS: Record<string, ModelCardSpec> = {
     weightsRepo: 'https://huggingface.co/ramithuh/protpardelle-webgpu',
     weightsRevision: 'dc2e820def02',
     license: 'MIT (code) · CC-BY-4.0 (ProtPardelle-1c weights)',
+    paperUrl: 'https://doi.org/10.1073/pnas.2311500121',
     citation:
       'Chu et al. (2024) An all-atom protein generative model (ProtPardelle), PNAS / ProteinDesignLab protpardelle-1c.',
     limitations: [
@@ -1088,6 +1097,7 @@ export const MODEL_CARDS: Record<string, ModelCardSpec> = {
     weightsRepo: 'https://huggingface.co/ramithuh/dyna1-webgpu',
     weightsRevision: 'eec62e7debef',
     license: 'MIT (Dyna-1 classifier & port) · ESM-3 small open v1 backbone terms',
+    paperUrl: 'https://doi.org/10.1038/s41586-026-10989-4',
     citation:
       'Wayment-Steele et al. (2026) Learning millisecond protein dynamics from what is missing in NMR spectra, Nature, doi:10.1038/s41586-026-10989-4.',
     limitations: [
@@ -1154,6 +1164,7 @@ export const MODEL_CARDS: Record<string, ModelCardSpec> = {
     weightsRepo: 'https://huggingface.co/ramithuh/gnina-webgpu',
     weightsRevision: 'a08e4c569af1',
     license: 'Dual Apache-2.0 / GPLv2 (gnina/gnina 1.3 · WebGPU port ramithuh/gnina-webgpu)',
+    paperUrl: 'https://doi.org/10.1186/s13321-025-00973-x',
     citation:
       'McNutt, Li, Meli, Aggarwal & Koes (2025) GNINA 1.3: the next increment in molecular docking with deep learning, Journal of Cheminformatics 17, 28.',
     limitations: [
@@ -1217,6 +1228,7 @@ export const MODEL_CARDS: Record<string, ModelCardSpec> = {
     weightsRepo: 'https://huggingface.co/ramithuh/rfdiffusion-webgpu',
     weightsRevision: 'd98f06bf8256',
     license: 'BSD (University of Washington / Institute for Protein Design)',
+    paperUrl: 'https://doi.org/10.1038/s41586-023-06415-8',
     citation:
       'Watson et al. (2023) De novo design of protein structure and function with RFdiffusion, Nature 620, 1089–1100.',
     limitations: [
@@ -1283,6 +1295,7 @@ export const MODEL_CARDS: Record<string, ModelCardSpec> = {
     weightsRepo: 'https://huggingface.co/ramithuh/rfd3-webgpu',
     weightsRevision: 'd318c4b6acb601f56b85b1a3e8fb565682cd7360',
     license: 'BSD-3-Clause (RosettaCommons Foundry / Baker Lab, IPD) · Apache-2.0 (kernel utilities)',
+    paperUrl: 'https://doi.org/10.1101/2025.09.18.676967',
     citation:
       'Butcher et al. (2025) De novo design of all-atom biomolecular interactions with RFdiffusion3 (Baker Lab / RosettaCommons Foundry).',
     limitations: [
@@ -1347,6 +1360,7 @@ export const MODEL_CARDS: Record<string, ModelCardSpec> = {
     weightsRepo: 'https://huggingface.co/ramithuh/boltzgen-webgpu',
     weightsRevision: '6193f31710d0',
     license: 'MIT (Hannes Stärk / BoltzGen)',
+    paperUrl: 'https://doi.org/10.1101/2025.11.20.689494',
     citation:
       'Stärk et al. (2025) BoltzGen: Toward Universal Binder Design (HannesStark/boltzgen).',
     limitations: [
@@ -1468,6 +1482,7 @@ export const MODEL_CARDS: Record<string, ModelCardSpec> = {
     weightsRepo: 'https://huggingface.co/ramithuh/evodiff-webgpu',
     weightsRevision: '682460d4262d',
     license: 'MIT (Microsoft EvoDiff code) · CC-BY-4.0 (OA_DM_38M weights, Zenodo 8045076)',
+    paperUrl: 'https://doi.org/10.7554/elife.112029',
     citation:
       'Alamdari et al. (2023) Protein generation with evolutionary diffusion: sequence is all you need, bioRxiv / Microsoft Research.',
     limitations: [
@@ -1528,6 +1543,7 @@ export const MODEL_CARDS: Record<string, ModelCardSpec> = {
     weightsRepo: 'https://huggingface.co/ramithuh/la-proteina-webgpu',
     weightsRevision: '62b86a5f4531',
     license: 'Apache-2.0 (code) · NVIDIA Open Model License (weights)',
+    paperUrl: 'https://arxiv.org/abs/2507.09466',
     citation: 'Geffner et al. (2025) La-Proteina: Atomistic Protein Generation via Partially Latent Flow Matching (NVIDIA BioNeMo).',
     limitations: [
       'Single-chain all-atom co-design (LD1 + AE1) and indexed/unindexed all-atom & tip-atom motif scaffolding (LD4–LD7 + AE3); triangular-attention LD2/LD3 checkpoints are outside this package.',
@@ -1587,6 +1603,7 @@ export const MODEL_CARDS: Record<string, ModelCardSpec> = {
     weightsRepo: 'https://huggingface.co/ramithuh/proteina-webgpu',
     weightsRevision: '0f8cef02cec6',
     license: 'NVIDIA Source Code License (Non-Commercial Research / Evaluation)',
+    paperUrl: 'https://arxiv.org/abs/2503.00710',
     citation: 'Geffner et al. (2025) Proteina: Scaling Flow-based Protein Structure Generative Models (NVIDIA BioNeMo).',
     limitations: [
       'Non-commercial research/evaluation license per NVIDIA Source Code License section 3.3.',
@@ -1646,6 +1663,7 @@ export const MODEL_CARDS: Record<string, ModelCardSpec> = {
     weightsRepo: 'https://huggingface.co/ramithuh/sid-protein-webgpu',
     weightsRevision: 'd70503f83396',
     license: 'SiD-Protein / Proteina License (see LICENSE_SID and LICENSE_PROTEINA)',
+    paperUrl: 'https://arxiv.org/abs/2510.03095',
     citation: 'Xie et al. (2025) SPID / SiD-Protein: Distilled Protein Backbone Generation, arXiv:2510.03095.',
     limitations: [
       'Generates Cα-only backbones; pair with Cα-ProteinMPNN (family="ca") downstream for sequence design.',
@@ -1705,6 +1723,7 @@ export const MODEL_CARDS: Record<string, ModelCardSpec> = {
     weightsRepo: 'https://huggingface.co/ramithuh/genie2-webgpu',
     weightsRevision: 'a0417d6d5d71',
     license: 'Apache-2.0 (AlQuraishi Lab / Genie 2)',
+    paperUrl: 'https://arxiv.org/abs/2405.15489',
     citation: 'Lin et al. (2024) Out of Many, One: Designing and Scaffolding Proteins at the Scale of the Structural Universe with Genie 2, arXiv:2405.15489.',
     limitations: [
       'Generates Cα-only backbones; pair with Cα-ProteinMPNN (family="ca") downstream for sequence design.',
@@ -1764,6 +1783,7 @@ export const MODEL_CARDS: Record<string, ModelCardSpec> = {
     weightsRepo: 'https://huggingface.co/ramithuh/frameflow-webgpu',
     weightsRevision: '33f69a3d1e66',
     license: 'MIT (Microsoft FrameFlow) · Apache-2.0 (OpenFold utilities)',
+    paperUrl: 'https://arxiv.org/abs/2310.05297',
     citation: 'Yim et al. (2023) Fast protein backbone generation with SE(3) flow matching, arXiv:2310.05297.',
     limitations: [
       'Outputs 5-atom alanine backbones (N, CA, C, O, CB); wire ProteinMPNN / SolubleMPNN downstream to design sequences.',
@@ -1823,6 +1843,7 @@ export const MODEL_CARDS: Record<string, ModelCardSpec> = {
     weightsRepo: 'https://huggingface.co/ramithuh/foldflow2-webgpu',
     weightsRevision: '59cd75ae7a8a',
     license: 'CC BY-NC 4.0 (DreamFold FoldFlow 2 weights) · MIT (ESM-2 650M)',
+    paperUrl: 'https://doi.org/10.52202/079017-1039',
     citation: 'Huguet et al. (2024) Sequence-Augmented SE(3)-Flow Matching For Conditional Protein Generation, NeurIPS 2024.',
     limitations: [
       'Non-commercial CC BY-NC 4.0 license per DreamFold/FoldFlow.',
@@ -1883,6 +1904,7 @@ export const MODEL_CARDS: Record<string, ModelCardSpec> = {
     weightsRepo: 'https://huggingface.co/ramithuh/admet-ai-webgpu',
     weightsRevision: 'cd5944faf439',
     license: 'MIT (swansonk14/admet_ai · WebGPU port ramithuh/admet-ai-webgpu)',
+    paperUrl: 'https://doi.org/10.1093/bioinformatics/btae416',
     citation:
       'Swanson et al. (2024) ADMET-AI: a machine learning ADMET platform for evaluation of large-scale chemical libraries, Bioinformatics 40(7), btae416.',
     limitations: [
@@ -1944,8 +1966,9 @@ export const MODEL_CARDS: Record<string, ModelCardSpec> = {
     weightsRepo: 'https://huggingface.co/ramithuh/stab-ddg-webgpu',
     weightsRevision: 'd94bd1d5a15d',
     license: 'MIT (StaB-ddG · WebGPU port ramithuh/stab-ddg-webgpu)',
+    paperUrl: 'https://arxiv.org/abs/2507.05502',
     citation:
-      'StaB-ddG: ProteinMPNN-based zero-shot & fine-tuned prediction of protein–protein binding and folding ΔΔG.',
+      'Deng, A. et al. (2025) "Predicting mutational effects on protein binding from folding energy" (StaB-ddG), arXiv:2507.05502.',
     limitations: [
       'Mutation indices use 1-based positions within each parsed chain sequence (matching upstream PPIDataset.mutations_to_seq), not PDB author residue numbers when chains have gaps.',
       'Backbone-only estimator (N, Cα, C, O); does not model explicit sidechain repacking or non-protein ligands.',
@@ -1993,8 +2016,9 @@ export const MODEL_CARDS: Record<string, ModelCardSpec> = {
     weightsRepo: 'https://huggingface.co/ramithuh/palm-webgpu',
     weightsRevision: 'c82deba84ae5',
     license: 'MIT (novonordisk-research/PALM · facebook/esm2_t6_8M_UR50D · WebGPU port ramithuh/palm-webgpu)',
+    paperUrl: 'https://pubs.acs.org/doi/10.1021/acs.jcim.6c00577',
     citation:
-      'PALM: Peptide Amyloidogenicity prediction with LightAttention Models (Novo Nordisk Research).',
+      'Eschbach, E., Deibler, K., Korani, D. & Swanson, S. R. (2025/2026) "Predicting peptide aggregation with protein language model embeddings" (PALM, Novo Nordisk Research), J. Chem. Inf. Model. / bioRxiv.',
     limitations: [
       'Hosted on Hugging Face in FP16 (default) and INT8 precisions across PALM (WaltzDB), PALM_NNK (CANYA), and PALM_NNK_OH (OneHot).',
       'Faithfully reproduces upstream ESM-2 [:seq_len] slicing and eval-mode token_dropout scaling for exact parity with upstream inference.py.',
@@ -2040,6 +2064,7 @@ export const MODEL_CARDS: Record<string, ModelCardSpec> = {
     weightsRepo: 'https://huggingface.co/ramithuh/ablang2-webgpu',
     weightsRevision: 'f8d2fc71bd47',
     license: 'BSD-3-Clause (oxpig/AbLang2 · WebGPU port ramithuh/ablang2-webgpu)',
+    paperUrl: 'https://doi.org/10.1093/bioinformatics/btae618',
     citation:
       'Olsen, Moal & Deane (2024) Addressing the antibody germline bias and its effect on language models for improved antibody design, Bioinformatics 40(11), btae618.',
     limitations: [
@@ -2202,9 +2227,15 @@ export function getLegacyModelCardForAdapter(
     if (params.variant === 'esmif1') {
       resolved.displayName = 'ESM-IF1';
       resolved.license = 'MIT (Meta ESM-IF1 & GVP · WebGPU port)';
+      resolved.paperUrl = 'https://doi.org/10.1101/2022.04.10.487779';
+      resolved.citation =
+        'Hsu, C. et al. (2022) "Learning inverse folding from millions of predicted structures" (ESM-IF1), ICML.';
     } else if (params.variant === 'antifold') {
       resolved.displayName = 'AntiFold (Antibody CDRs)';
       resolved.license = 'BSD-3-Clause (AntiFold) · MIT (GVP & WebGPU port)';
+      resolved.paperUrl = 'https://doi.org/10.1093/bioadv/vbae202';
+      resolved.citation =
+        'Høie, M. H. et al. (2024) "AntiFold: Improved antibody structure-based design using inverse folding", Bioinformatics Advances.';
     }
   } else if (
     (adapterId === 'ligandmpnn' || adapterId === 'ligandmpnn-webgpu') &&
