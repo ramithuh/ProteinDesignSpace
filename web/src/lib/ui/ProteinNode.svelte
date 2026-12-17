@@ -168,12 +168,16 @@
     return null;
   });
   let displayTitle = $derived.by((): string => {
-    if (data.label) return data.label;
+    const trimmedLabel = data.label?.trim() ?? '';
     if (data.adapterId === 'localfold-af2') {
       const modelId = String(data.params?.model ?? 'monomer').trim();
       const meta = LOCALFOLD_MODEL_OPTIONS.find((m) => m.id === modelId) ?? LOCALFOLD_MODEL_OPTIONS[0];
-      return meta.shortLabel;
+      if (!trimmedLabel || trimmedLabel === 'LocalFold' || trimmedLabel === manifest?.shortName) {
+        return meta.shortLabel;
+      }
+      return trimmedLabel;
     }
+    if (trimmedLabel) return trimmedLabel;
     return manifest?.shortName || data.adapterId;
   });
 

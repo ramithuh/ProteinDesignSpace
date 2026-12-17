@@ -16,13 +16,20 @@ import {
   filterCatalogCategories,
 } from '$lib/engine/catalog';
 import {
+  CASP17_RNA_TARGETS,
+  CASP_BENCHMARK_EDITIONS,
+  buildCaspTargetInsertRequest,
+  formatCaspLengthMeta,
+  getCaspInsertedSequence,
+} from '$lib/engine/casp-benchmarks';
+import {
   PORT_COLORS,
   STAGE_LABELS,
   defaultParamsForAdapter,
   insertBlockSmart,
   validateGraph,
 } from '$lib/engine/graph-utils';
-import { validateNodeParams } from '$lib/engine/param-validation';
+import { validateNodeParams, validateSequenceText } from '$lib/engine/param-validation';
 import type { WorkflowGraph } from '$lib/engine/types';
 
 describe('engine/catalog & biologist terminology', () => {
@@ -418,5 +425,66 @@ describe('engine/catalog & biologist terminology', () => {
     const solOpt = MPNN_VARIANT_OPTIONS.find((v) => v.id === 'solublempnn')!;
     expect(solOpt.description).toContain('recommended for soluble proteins');
     expect(solOpt.description).not.toMatch(/\(recommended\)/);
+  });
+
+  it('exposes verified CASP17 RNA benchmark targets under Inputs -> CASP -> CASP17 -> RNA with dimer expansion and search support', () => {
+    const inputsCat = CATALOG_CATEGORIES.find((c) => c.id === 'inputs')!;
+    const caspGroup = inputsCat.subGroups.find((g) => g.title === 'CASP');
+    expect(caspGroup).toBeDefined();
+    expect(caspGroup!.nestedFlyout).toBe('casp');
+    expect(caspGroup!.items).toHaveLength(CASP17_RNA_TARGETS.length);
+
+    expect(CASP_BENCHMARK_EDITIONS.map((e) => e.id)).toEqual(['CASP17']);
+    expect(CASP_BENCHMARK_EDITIONS[0].tracks.map((t) => t.id)).toEqual(['RNA']);
+    expect(CASP17_RNA_TARGETS.length).toBeGreaterThanOrEqual(25);
+    expect(new Set(CASP17_RNA_TARGETS.map((t) => t.id)).size).toBe(CASP17_RNA_TARGETS.length);
+
+    const dimers = CASP17_RNA_TARGETS.filter((t) => t.stoichiometry === 'A2');
+    expect(dimers.map((d) => d.id)).toEqual(['R2303', 'R2305', 'R2323', 'R2457']);
+
+    for (const target of CASP17_RNA_TARGETS) {
+      expect(target.edition).toBe('CASP17');
+      expect(target.track).toBe('RNA');
+      expect(target.sequence).toMatch(/^[ACGU]+$/);
+      expect(target.sequence).toHaveLength(target.length);
+      expect(target.length).toBeLessThanOrEqual(200);
+      expect(target.tier).toBe(target.length <= 80 ? 'fast' : 'standard');
+      expect(target.sourceUrl).toBe(`https://predictioncenter.org/casp17/target.cgi?target=${target.id}`);
+
+      const insert = buildCaspTargetInsertRequest(target);
+      expect(insert.adapterId).toBe('sequence-input');
+      expect(insert.params?.polymerType).toBe('rna');
+      const expectedSeq =
+        target.stoichiometry === 'A2' ? `${target.sequence}:${target.sequence}` : target.sequence;
+      expect(getCaspInsertedSequence(target)).toBe(expectedSeq);
+      expect(insert.params?.sequence).toBe(expectedSeq);
+
+      const seqCheck = validateSequenceText(String(insert.params?.sequence ?? ''), 'rna');
+      expect(seqCheck.status, `${target.id} sequence should validate as RNA`).toBe('ok');
+      expect(seqCheck.chainsInFirst).toBe(target.stoichiometry === 'A2' ? 2 : 1);
+
+      if (target.stoichiometry === 'A2') {
+        expect(formatCaspLengthMeta(target)).toBe(`2×${target.length} nt · A2`);
+      } else {
+        expect(formatCaspLengthMeta(target)).toBe(`${target.length} nt · ${target.stoichiometry}`);
+      }
+    }
+
+    const r2328 = CASP17_RNA_TARGETS.find((t) => t.id === 'R2328')!;
+    expect(buildCaspTargetInsertRequest(r2328).label).toBe('CASP17 R2328 (32 nt)');
+
+    // Catalog search matches CASP17, specific target IDs, and dimers
+    const caspHits = filterCatalogCategories('CASP17').find((c) => c.category.id === 'inputs');
+    expect(caspHits).toBeDefined();
+    expect(caspHits!.matchingSubItems).toHaveLength(CASP17_RNA_TARGETS.length);
+
+    const r2328Hits = filterCatalogCategories('R2328').find((c) => c.category.id === 'inputs');
+    expect(r2328Hits).toBeDefined();
+    expect(r2328Hits!.matchingSubItems.map((i) => i.key)).toEqual(['casp-casp17-r2328']);
+    expect(r2328Hits!.matchingSubItems[0].insert.params?.polymerType).toBe('rna');
+
+    const dimerHits = filterCatalogCategories('casp dimer').find((c) => c.category.id === 'inputs');
+    expect(dimerHits).toBeDefined();
+    expect(dimerHits!.matchingSubItems).toHaveLength(4);
   });
 });

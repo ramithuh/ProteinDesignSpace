@@ -15,6 +15,11 @@ import {
   AME_BENCHMARK_TARGETS,
   BENCHMARK_TARGETS,
 } from './benchmarks';
+import {
+  CASP_BENCHMARK_EDITIONS,
+  buildCaspTargetInsertRequest,
+  formatCaspLengthMeta,
+} from './casp-benchmarks';
 import { DEFAULT_ALPHAFOLD_DB_UNIPROT_ID, QUICK_ALPHAFOLD_DB_EXAMPLES } from '$lib/protein-ops/alphafold-db';
 import { PORT_COLORS } from './graph-utils';
 
@@ -41,7 +46,7 @@ export interface CatalogSubGroup {
   collapsible?: boolean;
   defaultCollapsed?: boolean;
   /** Render as a compact nested hover/click flyout submenu when not actively searching. */
-  nestedFlyout?: 'ame41' | 'benchmarks';
+  nestedFlyout?: 'ame41' | 'benchmarks' | 'casp';
 }
 
 export interface CatalogItem {
@@ -888,14 +893,49 @@ export const CATALOG_CATEGORIES: CatalogCategory[] = [
       makeBenchmarkItem(b, 'ame enzyme mcsa catalytic tip-atom ligand'),
     );
 
+    const caspBenchItems: CatalogSubItem[] = CASP_BENCHMARK_EDITIONS.flatMap((edition) =>
+      edition.tracks.flatMap((track) =>
+        track.targets.map((target) => ({
+          key: `casp-${edition.id.toLowerCase()}-${target.id.toLowerCase()}`,
+          label: `${edition.id} ${target.id}`,
+          subtitle: target.description,
+          meta: `${formatCaspLengthMeta(target)} · ${target.category}`,
+          badge: target.tier === 'fast' ? 'Fast' : 'Standard',
+          insert: buildCaspTargetInsertRequest(target),
+          searchBlob: [
+            'casp',
+            edition.id,
+            track.id,
+            target.id,
+            target.category,
+            target.stoichiometry,
+            target.stoichiometry === 'A2' ? 'dimer homodimer' : 'monomer',
+            `${target.length} nt`,
+            target.description,
+            'sequence benchmark',
+          ]
+            .join(' ')
+            .toLowerCase(),
+        })),
+      ),
+    );
+
     const subGroups: CatalogSubGroup[] = [
       { title: 'Starting Inputs', items },
       { title: 'PPI Binders', items: binderBenchItems, nestedFlyout: 'benchmarks' },
       { title: 'Motif Scaffolding', items: motifBenchItems, nestedFlyout: 'benchmarks' },
       { title: 'Ligands & DNA', items: ligandDnaBenchItems, nestedFlyout: 'benchmarks' },
       { title: 'AME 41 Benchmarks', items: ame41BenchItems, nestedFlyout: 'ame41' },
+      { title: 'CASP', items: caspBenchItems, nestedFlyout: 'casp' },
     ];
-    const allItems = [...items, ...binderBenchItems, ...motifBenchItems, ...ligandDnaBenchItems, ...ame41BenchItems];
+    const allItems = [
+      ...items,
+      ...binderBenchItems,
+      ...motifBenchItems,
+      ...ligandDnaBenchItems,
+      ...ame41BenchItems,
+      ...caspBenchItems,
+    ];
     const identityBlob = 'inputs input source pdb sequence fasta mmcif benchmark';
     const searchBlob = `${identityBlob} ${allItems.map((i) => i.searchBlob).join(' ')}`;
     return {

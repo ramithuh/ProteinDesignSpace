@@ -1,12 +1,8 @@
-<script module lang="ts">
-  // Ensure only one nested benchmark flyout is open at a time (no stacked shadows).
-  let closeActiveFlyout: (() => void) | null = null;
-</script>
-
 <script lang="ts">
   import { tick } from 'svelte';
   import { AME_BENCHMARK_TARGETS, type BenchmarkTargetMeta } from '$lib/engine/benchmarks';
   import type { CatalogSubItem } from '$lib/engine/catalog';
+  import { claimActiveNestedFlyout, releaseActiveNestedFlyout } from './nested-flyout';
 
   interface Props {
     selectedId?: string;
@@ -162,10 +158,7 @@
   function openMenu(pin: boolean) {
     if (disabled) return;
     clearCloseTimer();
-    if (closeActiveFlyout && closeActiveFlyout !== closeMenu) {
-      closeActiveFlyout();
-    }
-    closeActiveFlyout = closeMenu;
+    claimActiveNestedFlyout(closeMenu);
     open = true;
     if (pin) pinnedByClick = true;
     void tick().then(() => {
@@ -176,7 +169,7 @@
 
   function closeMenu() {
     clearCloseTimer();
-    if (closeActiveFlyout === closeMenu) closeActiveFlyout = null;
+    releaseActiveNestedFlyout(closeMenu);
     open = false;
     pinnedByClick = false;
   }

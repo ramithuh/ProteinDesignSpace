@@ -8,7 +8,9 @@
   } from '$lib/engine/catalog';
   import { STAGE_COLORS } from '$lib/engine/graph-utils';
   import type { BenchmarkTargetMeta } from '$lib/engine/benchmarks';
+  import { buildCaspTargetInsertRequest } from '$lib/engine/casp-benchmarks';
   import AmeBenchmarkSubmenu from './AmeBenchmarkSubmenu.svelte';
+  import CaspBenchmarkSubmenu from './CaspBenchmarkSubmenu.svelte';
 
   interface Props {
     disabled?: boolean;
@@ -59,7 +61,7 @@
 
   function isSubGroupOpen(
     catId: string,
-    subGrp: { title: string; collapsible?: boolean; defaultCollapsed?: boolean; nestedFlyout?: 'ame41' | 'benchmarks' },
+    subGrp: { title: string; collapsible?: boolean; defaultCollapsed?: boolean; nestedFlyout?: 'ame41' | 'benchmarks' | 'casp' },
   ): boolean {
     if (subGrp.nestedFlyout) return query.trim().length > 0;
     if (!subGrp.collapsible) return true;
@@ -273,7 +275,7 @@
       if (!target) return;
       if (shellEl?.contains(target)) return;
       if (triggerEl?.contains(target)) return;
-      if (target instanceof Element && target.closest('[data-ame-flyout]')) return;
+      if (target instanceof Element && target.closest('[data-ame-flyout], [data-casp-flyout]')) return;
       onClose();
     }
     window.addEventListener('pointerdown', handlePointerDown);
@@ -570,6 +572,24 @@
                 ? (ev, item) => {
                     searchInputEl?.focus();
                     onDragStart(ev, item.insert);
+                  }
+                : undefined}
+              onFlyoutMouseEnter={clearCloseTimer}
+              onFlyoutMouseLeave={scheduleFlyoutClose}
+            />
+          {:else if subGrp.nestedFlyout === 'casp' && !query.trim()}
+            <CaspBenchmarkSubmenu
+              compact={true}
+              {disabled}
+              triggerLabel={subGrp.title}
+              onSelect={(target) => {
+                if (disabled) return;
+                onInsert(buildCaspTargetInsertRequest(target));
+              }}
+              onDragStart={onDragStart
+                ? (ev, target) => {
+                    searchInputEl?.focus();
+                    onDragStart(ev, buildCaspTargetInsertRequest(target));
                   }
                 : undefined}
               onFlyoutMouseEnter={clearCloseTimer}
