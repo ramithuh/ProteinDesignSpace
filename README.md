@@ -18,11 +18,11 @@ Run 40+ generative, inverse-folding, co-folding, docking, and biophysical scorin
 
 ---
 
-## Why `denovo.run`
+## Why `denovo.run`?
 
-- **100% local GPU execution:** Sharded weights stream on demand from Hugging Face and cache in browser storage. Your sequences and structures stay on your machine (except optional, user-confirmed ColabFold MMseqs2 lookups).
-- **Composable visual DAGs:** Chain structure generators, sequence designers, all-atom co-folders, property predictors, and sandboxed JavaScript (`bio@2` QuickJS-WASM) blocks with live intermediate peeking and diffusion trajectory playback.
-- **Reproducible by URL & agent-ready:** Share lightweight `?flow=` / `#g=` recipes, E2E-encrypted 3D result snapshots (`?s=...#k=...`), editable YAML, or connect Claude Code / Antigravity / Cursor / Codex via MCP.
+During a meeting with a master's thesis student, using [localfold.org](https://localfold.org) in a browser tab made me realize how much friction disappears when you can test an idea on the spot instead of setting up conda environments or queueing cluster jobs.
+
+`denovo.run` extends that same zero-install loop to full **biomolecular design** — chain structure generation, sequence design, co-folding, and scoring on your local GPU, inspect 3D results live, and share the whole pipeline (and encrypted outputs) as a single link.
 
 ---
 
