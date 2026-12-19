@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   parseMmcifBackbone,
   parsePdbBackbone,
@@ -10,9 +10,12 @@ import { validateNodeParams, validateSequenceText } from '$lib/engine/param-vali
 import { materializeSequenceInputNode } from '$lib/plugins/sequence-input/cpu-runner';
 import { runPdbInputCpu } from '$lib/plugins/pdb-input/cpu-runner';
 import {
+  createMsaSearchCache,
   parseCandidatePolymerChains,
   prepareAf3AlignmentForBatch,
+  resolveMsaForCandidate,
   validateAndParseA3mText,
+  type MmseqsApi,
 } from '$lib/engine/localfold-msa';
 import { LOCALFOLD_MODEL_OPTIONS } from '$lib/engine/registry';
 import { getLegacyModelCardForAdapter } from '$lib/engine/model-cards';
@@ -562,5 +565,452 @@ describe('Nucleo & first-class RNA support', () => {
       sidePrefixes.push(Array.from(sideBatch.msa.slice(r * Ts, r * Ts + 8)));
     }
     expect(sidePrefixes).toContainEqual([25, 24, 22, 23, 24, 23, 25, 23]);
+  });
+
+  it('P0-F1: preserves RNA U (no U -> C rewrite) across # and NUL per-chain blocks and mmseqs2/target-only merges', async () => {
+    const mmseqsModPath = '../../../static/vendor/localfold/shared/input/mmseqs2-api.js';
+    const a3mModPath = '../../../static/vendor/localfold/shared/input/a3m.js';
+    const manifestsModPath = '../../../static/vendor/localfold/shared/bundles/manifests/index.js';
+    const batchModPath = '../../../static/vendor/localfold/shared/af3/featurise/batch.js';
+    const dialectModPath = '../../../static/vendor/localfold/shared/af3/dialect.js';
+    const [mmseqsMod, a3mMod, manifestsMod, batchMod, dialectMod] = await Promise.all([
+      import(/* @vite-ignore */ mmseqsModPath),
+      import(/* @vite-ignore */ a3mModPath),
+      import(/* @vite-ignore */ manifestsModPath),
+      import(/* @vite-ignore */ batchModPath),
+      import(/* @vite-ignore */ dialectModPath),
+    ]);
+
+    const rnaA = 'GGCGUAAGCU';
+    const rnaB = 'UUCGAUGCCA';
+    const protA = 'MKTAYIAKQR';
+    const protB = 'ACDEFGHIKL';
+
+    const makeMmseqsApi = (overrides: Partial<MmseqsApi> = {}): MmseqsApi => ({
+      generateMmseqs2Msa: vi.fn(async (seq: string) => ({
+        a3m: `>101\n${seq}\n>hit1\n${seq.slice(0, -1)}A\n`,
+        depth: 2,
+      })),
+      generateMmseqs2ComplexMsa: vi.fn(async (seqs: readonly string[]) => {
+        const chainA3ms = seqs.map((s) => `>101\n${s}\n>hit1\n${s.slice(0, -1)}A\n`);
+        const pairedA3ms = new Map(
+          seqs.map((s) => [s, `>101\n${s}\n>sp1\n${s.slice(0, -1)}V\n`]),
+        );
+        return {
+          a3m: chainA3ms[0],
+          chainA3ms,
+          pairedA3ms,
+          depth: 2,
+          pairedDepth: 2,
+        };
+      }),
+      expandSearchedChains: mmseqsMod.expandSearchedChains,
+      mergeSearchedChains: mmseqsMod.mergeSearchedChains,
+      singleSequenceA3m: mmseqsMod.singleSequenceA3m,
+      parseA3m: a3mMod.parseA3m,
+      graphFamily: manifestsMod.graphFamily,
+      ...overrides,
+    });
+
+    // 1. `#`-separated per-chain RNA blocks: U must stay U (and U-vs-C homologs stay distinct)
+    const hashPerChainRna = [
+      '#chain A',
+      '>qA',
+      rnaA,
+      '>hA_u',
+      'GGCGUUAGCU',
+      '>hA_c',
+      'GGCGUCAGCU',
+      '#chain B',
+      '>qB',
+      rnaB,
+      '>hB_u',
+      'UUCGUUGCCA',
+    ].join('\n');
+    const resHash = await resolveMsaForCandidate({
+      msaMode: 'a3m',
+      modelKey: 'nucleo1',
+      chainSeqs: [rnaA, rnaB],
+      chainIds: ['A', 'B'],
+      chainKinds: ['rna', 'rna'],
+      msaA3mText: hashPerChainRna,
+      mmseqsApi: makeMmseqsApi(),
+    });
+    expect(resHash.a3m).toContain(`${rnaA}${rnaB}`);
+    expect(resHash.a3m).toContain('GGCGUUAGCU');
+    expect(resHash.a3m).toContain('UUCGUUGCCA');
+    expect(resHash.msaDepth).toBe(3);
+    expect(resHash.distinctDepth).toBe(3);
+
+    // 2. NUL (`\0`)-separated per-chain RNA blocks: U stays U through merge & af3BatchFromA3m(NUCLEO1)
+    const nulPerChainRna = `>qA\n${rnaA}\n>hA1\nAGCGUAAGCU\n\0>qB\n${rnaB}\n>hB1\nAUCGAUGCCA\n`;
+    const resNul = await resolveMsaForCandidate({
+      msaMode: 'a3m',
+      modelKey: 'nucleo1',
+      chainSeqs: [rnaA, rnaB],
+      chainIds: ['A', 'B'],
+      chainKinds: ['rna', 'rna'],
+      msaA3mText: nulPerChainRna,
+      mmseqsApi: makeMmseqsApi(),
+    });
+    expect(resNul.a3m).toContain(`${rnaA}${rnaB}`);
+    expect(resNul.a3m).toContain('AGCGUAAGCU');
+    expect(resNul.a3m).toContain('AUCGAUGCCA');
+    const preparedNul = prepareAf3AlignmentForBatch({
+      msaMode: 'a3m',
+      af3Alignment: resNul.af3Alignment,
+      candChainSeqs: [rnaA, rnaB],
+      candChainKinds: ['rna', 'rna'],
+    });
+    const { batch: nulBatch } = batchMod.af3BatchFromA3m(`${rnaA}:${rnaB}`, preparedNul.alignment, {
+      ...dialectMod.featuriserDialect(dialectMod.NUCLEO1),
+      chainKinds: ['rna', 'rna'],
+      msaColumnKinds: preparedNul.msaColumnKinds,
+      modelName: 'nucleo1',
+    });
+    // Position 4 of rnaA is 'U' (RNA code 25, NOT 'C' = 24); position 10 (start of rnaB) is 'U' (25)
+    expect(nulBatch.msa[4]).toBe(25);
+    expect(nulBatch.msa[10]).toBe(25);
+
+    // 3. `mmseqs2` on RNA:protein (1 searched protein + 1 skipped RNA) preserves U in merged A3M
+    const resMmseqsMix = await resolveMsaForCandidate({
+      msaMode: 'mmseqs2',
+      modelKey: 'nucleo1',
+      chainSeqs: [rnaA, protA],
+      chainIds: ['A', 'B'],
+      chainKinds: ['rna', 'protein'],
+      mmseqsApi: makeMmseqsApi(),
+      cache: createMsaSearchCache(),
+    });
+    expect(resMmseqsMix.offMask).toEqual([true, false]);
+    expect(resMmseqsMix.a3m).toContain(`${rnaA}${protA}`);
+    expect(resMmseqsMix.a3m).not.toContain(rnaA.replaceAll('U', 'C'));
+
+    // 4. `mmseqs2` on protein1:protein2:RNA (2 searched proteins + 1 skipped RNA) preserves U
+    const resMmseqsTri = await resolveMsaForCandidate({
+      msaMode: 'mmseqs2',
+      modelKey: 'nucleo1',
+      chainSeqs: [protA, protB, rnaA],
+      chainIds: ['A', 'B', 'C'],
+      chainKinds: ['protein', 'protein', 'rna'],
+      mmseqsApi: makeMmseqsApi(),
+      cache: createMsaSearchCache(),
+    });
+    expect(resMmseqsTri.offMask).toEqual([false, false, true]);
+    expect(resMmseqsTri.a3m).toContain(`${protA}${protB}${rnaA}`);
+    expect(resMmseqsTri.a3m).not.toContain(rnaA.replaceAll('U', 'C'));
+  });
+
+  it('P0-F2: emits msaColumnKinds across mmseqs2 & target-only for both RNA:protein and protein:RNA orders and extra nucleic chains', async () => {
+    const mmseqsModPath = '../../../static/vendor/localfold/shared/input/mmseqs2-api.js';
+    const a3mModPath = '../../../static/vendor/localfold/shared/input/a3m.js';
+    const manifestsModPath = '../../../static/vendor/localfold/shared/bundles/manifests/index.js';
+    const batchModPath = '../../../static/vendor/localfold/shared/af3/featurise/batch.js';
+    const dialectModPath = '../../../static/vendor/localfold/shared/af3/dialect.js';
+    const [mmseqsMod, a3mMod, manifestsMod, batchMod, dialectMod] = await Promise.all([
+      import(/* @vite-ignore */ mmseqsModPath),
+      import(/* @vite-ignore */ a3mModPath),
+      import(/* @vite-ignore */ manifestsModPath),
+      import(/* @vite-ignore */ batchModPath),
+      import(/* @vite-ignore */ dialectModPath),
+    ]);
+
+    const rna = 'GGCGUAAGCU'; // 10 nt (G=23, C=24, U=25, A=22)
+    const prot = 'MKTAYIAKQR'; // 10 aa; homolog substitutes pos 9 R(1) -> V(19)
+    const protHit = 'MKTAYIAKQV';
+
+    const mmseqsApi: MmseqsApi = {
+      generateMmseqs2Msa: vi.fn(async () => ({
+        a3m: `>101\n${prot}\n>hit1\n${protHit}\n`,
+        depth: 2,
+      })),
+      generateMmseqs2ComplexMsa: vi.fn(),
+      expandSearchedChains: mmseqsMod.expandSearchedChains,
+      mergeSearchedChains: mmseqsMod.mergeSearchedChains,
+      singleSequenceA3m: mmseqsMod.singleSequenceA3m,
+      parseA3m: a3mMod.parseA3m,
+      graphFamily: manifestsMod.graphFamily,
+    };
+
+    for (const mode of ['mmseqs2', 'target-only'] as const) {
+      // Case A: RNA:protein order
+      const rnaProtMsa = await resolveMsaForCandidate({
+        msaMode: mode,
+        modelKey: 'nucleo1',
+        chainSeqs: [rna, prot],
+        chainIds: ['A', 'B'],
+        chainKinds: ['rna', 'protein'],
+        ...(mode === 'target-only' ? { lockedChains: ['B'], chainRoles: { A: 'binder', B: 'target' } } : {}),
+        mmseqsApi,
+        cache: createMsaSearchCache(),
+      });
+      const prepRp = prepareAf3AlignmentForBatch({
+        msaMode: mode,
+        af3Alignment: rnaProtMsa.af3Alignment,
+        candChainSeqs: [rna, prot],
+        candChainKinds: ['rna', 'protein'],
+      });
+      expect(prepRp.msaColumnKinds).toEqual([
+        ...Array(rna.length).fill('rna'),
+        ...Array(prot.length).fill('protein'),
+      ]);
+      const { batch: batchRp } = batchMod.af3BatchFromA3m(`${rna}:${prot}`, prepRp.alignment, {
+        ...dialectMod.featuriserDialect(dialectMod.NUCLEO1),
+        chainKinds: ['rna', 'protein'],
+        msaColumnKinds: prepRp.msaColumnKinds,
+        modelName: 'nucleo1',
+      });
+      const T = batchRp.shape.tokens;
+      expect(T).toBe(20);
+      // Row 0: RNA cols 0..9 are RNA codes (22..25), protein col 10 is M(12), col 19 is R(1)
+      const rnaQueryCodes = [23, 23, 24, 23, 25, 22, 22, 23, 24, 25];
+      expect(Array.from(batchRp.msa.slice(0, 10))).toEqual(rnaQueryCodes);
+      expect(batchRp.msa[10]).toBe(12); // M
+      expect(batchRp.msa[19]).toBe(1); // R
+      // Homolog row: Nucleo repeats unaligned RNA query IDs (NOT protein amino acid IDs!), protein col 19 is V(19)
+      const rpRows: number[][] = [];
+      for (let r = 0; r < batchRp.msa.length / T; r += 1) {
+        rpRows.push(Array.from(batchRp.msa.slice(r * T, (r + 1) * T)));
+      }
+      expect(
+        rpRows.some(
+          (row) =>
+            row.slice(0, 10).every((v, idx) => v === rnaQueryCodes[idx]) &&
+            row[10] === 12 &&
+            row[19] === 19,
+        ),
+      ).toBe(true);
+      // Stock AF3 (nativeNonproteinMsa=false) gaps RNA cols on the protein homolog row (21) and aligns protein cols
+      const { batch: batchRpAf3 } = batchMod.af3BatchFromA3m(`${rna}:${prot}`, prepRp.alignment, {
+        ...dialectMod.featuriserDialect(dialectMod.ALPHAFOLD3),
+        chainKinds: ['rna', 'protein'],
+        msaColumnKinds: prepRp.msaColumnKinds,
+        modelName: 'af3',
+      });
+      const rpAf3Rows: number[][] = [];
+      for (let r = 0; r < batchRpAf3.msa.length / T; r += 1) {
+        rpAf3Rows.push(Array.from(batchRpAf3.msa.slice(r * T, (r + 1) * T)));
+      }
+      expect(
+        rpAf3Rows.some(
+          (row) =>
+            row.slice(0, 10).every((v) => v === 21) && row[10] === 12 && row[19] === 19,
+        ),
+      ).toBe(true);
+
+      // Case B: protein:RNA order
+      const protRnaMsa = await resolveMsaForCandidate({
+        msaMode: mode,
+        modelKey: 'nucleo1',
+        chainSeqs: [prot, rna],
+        chainIds: ['A', 'B'],
+        chainKinds: ['protein', 'rna'],
+        ...(mode === 'target-only' ? { lockedChains: ['A'], chainRoles: { A: 'target', B: 'binder' } } : {}),
+        mmseqsApi,
+        cache: createMsaSearchCache(),
+      });
+      const prepPr = prepareAf3AlignmentForBatch({
+        msaMode: mode,
+        af3Alignment: protRnaMsa.af3Alignment,
+        candChainSeqs: [prot, rna],
+        candChainKinds: ['protein', 'rna'],
+      });
+      expect(prepPr.msaColumnKinds).toEqual([
+        ...Array(prot.length).fill('protein'),
+        ...Array(rna.length).fill('rna'),
+      ]);
+      const { batch: batchPr } = batchMod.af3BatchFromA3m(`${prot}:${rna}`, prepPr.alignment, {
+        ...dialectMod.featuriserDialect(dialectMod.NUCLEO1),
+        chainKinds: ['protein', 'rna'],
+        msaColumnKinds: prepPr.msaColumnKinds,
+        modelName: 'nucleo1',
+      });
+      expect(batchPr.msa[0]).toBe(12); // M
+      expect(batchPr.msa[9]).toBe(1); // R
+      expect(Array.from(batchPr.msa.slice(10, 20))).toEqual(rnaQueryCodes);
+      const prRows: number[][] = [];
+      for (let r = 0; r < batchPr.msa.length / T; r += 1) {
+        prRows.push(Array.from(batchPr.msa.slice(r * T, (r + 1) * T)));
+      }
+      expect(
+        prRows.some(
+          (row) =>
+            row[0] === 12 &&
+            row[9] === 19 &&
+            row.slice(10, 20).every((v, idx) => v === rnaQueryCodes[idx]),
+        ),
+      ).toBe(true);
+    }
+
+    // Case C: Pure-protein candidate + extraRnaSeqs under mmseqs2 emits msaColumnKinds & trims trailing insertions
+    const extraRna = 'GGCCUUAA';
+    const prepExtra = prepareAf3AlignmentForBatch({
+      msaMode: 'mmseqs2',
+      af3Alignment: `>101\n${prot}\n>hit1\n${protHit}abc.\n`,
+      candChainSeqs: [prot],
+      candChainKinds: ['protein'],
+      extraRnaSeqs: [extraRna],
+    });
+    expect(prepExtra.msaColumnKinds).toEqual([
+      ...Array(prot.length).fill('protein'),
+      ...Array(extraRna.length).fill('rna'),
+    ]);
+    expect(typeof prepExtra.alignment).toBe('string');
+    expect(prepExtra.alignment).toContain(`${prot}${extraRna}`);
+    expect(prepExtra.alignment).toContain(`${protHit}${'-'.repeat(extraRna.length)}`);
+    const { batch: batchExtra } = batchMod.af3BatchFromA3m(`${prot}:${extraRna}`, prepExtra.alignment, {
+      ...dialectMod.featuriserDialect(dialectMod.NUCLEO1),
+      chainKinds: ['protein', 'rna'],
+      msaColumnKinds: prepExtra.msaColumnKinds,
+      modelName: 'nucleo1',
+    });
+    expect(batchExtra.shape.tokens).toBe(prot.length + extraRna.length);
+    // Trailing insertions on chain 1 must not bleed into chain 2 col 0 deletion count
+    const Te = batchExtra.shape.tokens;
+    for (let r = 0; r < batchExtra.deletionMatrix.length / Te; r += 1) {
+      expect(batchExtra.deletionMatrix[r * Te + prot.length]).toBe(0);
+    }
+  });
+
+  it('P1-F8, P1-F9, P2-a: accepts Stockholm . markers, >-split RNA blocks, RNA with N auto-detect, and single-seq RNA U preservation', async () => {
+    const mmseqsModPath = '../../../static/vendor/localfold/shared/input/mmseqs2-api.js';
+    const a3mModPath = '../../../static/vendor/localfold/shared/input/a3m.js';
+    const manifestsModPath = '../../../static/vendor/localfold/shared/bundles/manifests/index.js';
+    const batchModPath = '../../../static/vendor/localfold/shared/af3/featurise/batch.js';
+    const dialectModPath = '../../../static/vendor/localfold/shared/af3/dialect.js';
+    const [mmseqsMod, a3mMod, manifestsMod, batchMod, dialectMod] = await Promise.all([
+      import(/* @vite-ignore */ mmseqsModPath),
+      import(/* @vite-ignore */ a3mModPath),
+      import(/* @vite-ignore */ manifestsModPath),
+      import(/* @vite-ignore */ batchModPath),
+      import(/* @vite-ignore */ dialectModPath),
+    ]);
+
+    // P1-F8: Stockholm/Infernal '.' markers are accepted, do not advance aligned columns, and match upstream deletions
+    const qDot = 'GGCGUAAG';
+    const a3mWithDots = [
+      '>query',
+      qDot,
+      '>h_dot',
+      'G.Gu.CGaa.UAAG',
+      '>h_dots_only',
+      'G..GC..GUAAG..',
+    ].join('\n');
+    const parsedDot = validateAndParseA3mText(a3mWithDots, [qDot], { preserveUracil: true });
+    expect(parsedDot.query).toBe(qDot);
+    expect(parsedDot.length).toBe(8);
+    expect(parsedDot.depth).toBe(3);
+    expect(parsedDot.a3m).toContain('G.Gu.CGaa.UAAG');
+
+    const prepDot = prepareAf3AlignmentForBatch({
+      msaMode: 'a3m',
+      af3Alignment: parsedDot.a3m,
+      candChainSeqs: [qDot],
+      candChainKinds: ['rna'],
+    });
+    const { batch: bDot } = batchMod.af3BatchFromA3m(qDot, prepDot.alignment, {
+      ...dialectMod.featuriserDialect(dialectMod.NUCLEO1),
+      chainKinds: ['rna'],
+      msaColumnKinds: prepDot.msaColumnKinds,
+      modelName: 'nucleo1',
+    });
+    // Upstream Nucleo MSACore.sequences_to_array counts both lowercase letters and preserved '.' as deletions:
+    // h_dot ('G.Gu.CGaa.UAAG') -> [0, 1, 2, 0, 3, 0, 0, 0]; h_dots_only ('G..GC..GUAAG..') -> [0, 2, 0, 2, 0, 0, 0, 0]
+    const delRows: number[][] = [];
+    for (let r = 0; r < bDot.deletionMatrix.length / 8; r += 1) {
+      delRows.push(Array.from(bDot.deletionMatrix.slice(r * 8, (r + 1) * 8)));
+    }
+    expect(delRows).toContainEqual([0, 1, 2, 0, 3, 0, 0, 0]);
+    expect(delRows).toContainEqual([0, 2, 0, 2, 0, 0, 0, 0]);
+
+    // P1-F9a: `>`-split per-chain RNA blocks preserve U without falling back to mismatch error
+    const rna1 = 'GGCGUAAG';
+    const rna2 = 'UUCGAUGCCA';
+    const fastaSplitRna = `>q1\n${rna1}\n>h1\nAGCGUAAG\n>q2\n${rna2}\n>h2\nAUCGAUGCCA\n`;
+    const parsedFastaRna = validateAndParseA3mText(fastaSplitRna, [rna1, rna2], { preserveUracil: true });
+    expect(parsedFastaRna.wasPerChainBlocks).toBe(true);
+    expect(parsedFastaRna.perChainA3ms).toHaveLength(2);
+    expect(parsedFastaRna.query).toBe(`${rna1}${rna2}`);
+    expect(parsedFastaRna.perChainA3ms![0]).toContain(rna1);
+    expect(parsedFastaRna.perChainA3ms![1]).toContain(rna2);
+
+    // P1-F9b: RNA containing unknown N is auto-detected as 'rna' (not misclassified as 'protein' turning U -> X)
+    const rnaWithN = parseCandidatePolymerChains('NACGNUACGUN');
+    expect(rnaWithN.chainKinds).toEqual(['rna']);
+    expect(rnaWithN.polymerType).toBe('rna');
+    expect(rnaWithN.chainSeqs).toEqual(['NACGNUACGUN']);
+
+    const mixedWithN = parseCandidatePolymerChains('MKTAYIAKQR:NACGNUACGUN');
+    expect(mixedWithN.chainKinds).toEqual(['protein', 'rna']);
+    expect(mixedWithN.polymerType).toBe('mixed');
+    expect(mixedWithN.chainSeqs).toEqual(['MKTAYIAKQR', 'NACGNUACGUN']);
+
+    // P2-a: single-sequence and pure-RNA mmseqs2 (keptSeqs=0) preserve U on multi-chain RNA & mixed complexes
+    const spyMmseqs = vi.fn();
+    const mmseqsApi: MmseqsApi = {
+      generateMmseqs2Msa: spyMmseqs,
+      generateMmseqs2ComplexMsa: spyMmseqs,
+      expandSearchedChains: mmseqsMod.expandSearchedChains,
+      mergeSearchedChains: mmseqsMod.mergeSearchedChains,
+      singleSequenceA3m: mmseqsMod.singleSequenceA3m,
+      parseA3m: a3mMod.parseA3m,
+      graphFamily: manifestsMod.graphFamily,
+    };
+
+    const singleRnaComplex = await resolveMsaForCandidate({
+      msaMode: 'single',
+      modelKey: 'nucleo1',
+      chainSeqs: [rna1, rna2],
+      chainIds: ['A', 'B'],
+      chainKinds: ['rna', 'rna'],
+      mmseqsApi,
+    });
+    expect(singleRnaComplex.af3Alignment).toBeNull();
+    expect(singleRnaComplex.a3m).toContain(`${rna1}${rna2}`);
+    expect(singleRnaComplex.a3m).not.toContain(rna1.replaceAll('U', 'C'));
+
+    const pureRnaMmseqs = await resolveMsaForCandidate({
+      msaMode: 'mmseqs2',
+      modelKey: 'nucleo1',
+      chainSeqs: [rna1, rna2],
+      chainIds: ['A', 'B'],
+      chainKinds: ['rna', 'rna'],
+      mmseqsApi,
+    });
+    expect(spyMmseqs).not.toHaveBeenCalled();
+    expect(pureRnaMmseqs.af3Alignment).toBeNull();
+    expect(pureRnaMmseqs.offMask).toEqual([true, true]);
+    expect(pureRnaMmseqs.a3m).toContain(`${rna1}${rna2}`);
+    expect(pureRnaMmseqs.a3m).not.toContain(rna2.replaceAll('U', 'C'));
+  });
+
+  it('vendored af3BatchFromA3m(NUCLEO1) selects C1’ representative atoms [11,11,11,12,12,12] on NACGNTACGTN:NACGNUACGUN', async () => {
+    const batchModPath = '../../../static/vendor/localfold/shared/af3/featurise/batch.js';
+    const dialectModPath = '../../../static/vendor/localfold/shared/af3/dialect.js';
+    const [{ af3BatchFromA3m }, { ALPHAFOLD3, NUCLEO1, PROTENIX2, featuriserDialect }] = await Promise.all([
+      import(/* @vite-ignore */ batchModPath),
+      import(/* @vite-ignore */ dialectModPath),
+    ]);
+
+    const seq = 'NACGNTACGTN:NACGNUACGUN';
+    const nTokenIndices = [0, 4, 10, 11, 15, 21];
+    const slotOf = (b: { tokenAtomsToPseudoBeta: { indices: ArrayLike<number> }; dense: number }, tok: number) =>
+      Number(b.tokenAtomsToPseudoBeta.indices[tok]) - tok * b.dense;
+
+    const { batch: nucleoBatch } = af3BatchFromA3m(seq, null, {
+      ...featuriserDialect(NUCLEO1),
+      chainKinds: ['dna', 'rna'],
+      modelName: 'nucleo1',
+    });
+    expect(nTokenIndices.map((t) => slotOf(nucleoBatch, t))).toEqual([11, 11, 11, 12, 12, 12]);
+
+    // Stock AF3 & Protenix-2 remain unchanged (5'/internal/3' P/O5' slots [0, 1, 1, 0, 1, 1])
+    for (const dialect of [ALPHAFOLD3, PROTENIX2]) {
+      const { batch } = af3BatchFromA3m(seq, null, {
+        ...featuriserDialect(dialect),
+        chainKinds: ['dna', 'rna'],
+      });
+      expect(nTokenIndices.map((t) => slotOf(batch, t))).toEqual([0, 1, 1, 0, 1, 1]);
+    }
   });
 });

@@ -89,6 +89,7 @@ export interface MmseqsApi {
     chainA3ms: string[];
     pairedA3ms?: Map<string, string>;
     model: string;
+    anyLetter?: boolean;
   }) => {
     a3m: string;
     blocks: {
@@ -98,7 +99,7 @@ export interface MmseqsApi {
     };
   };
   singleSequenceA3m: (sequences: string[], model: string) => string;
-  parseA3m?: (text: string) => ParsedA3mLike;
+  parseA3m?: (text: string, opts?: { anyLetter?: boolean }) => ParsedA3mLike;
   graphFamily?: (model: string) => string;
 }
 
@@ -235,6 +236,11 @@ function extractAlignedSequence(
       normalizedRaw += ch;
       continue;
     }
+    // Stockholm/Infernal/rMSA gap-in-insertion marker: not an aligned residue and not an insertion.
+    if (ch === '.') {
+      normalizedRaw += ch;
+      continue;
+    }
     const mapped = normalizeResidueCode(ch, preserveUracil);
     if (!validRe.test(mapped) && !(preserveUracil && VALID_ALIGNED_RE.test(mapped))) {
       throw new Error(`A3M sequence "${description}" contains invalid residue ${JSON.stringify(ch)}`);
@@ -349,7 +355,11 @@ function splitByHashBlocks(text: string): string[] {
  * Split concatenated FASTA records into per-chain blocks when the user pasted
  * chain A's A3M directly followed by chain B's A3M (`>` boundary without `#`).
  */
-function splitByFastaChainBoundaries(text: string, expectedChains: readonly string[]): string[] | null {
+function splitByFastaChainBoundaries(
+  text: string,
+  expectedChains: readonly string[],
+  preserveUracil = false,
+): string[] | null {
   if (expectedChains.length <= 1) return null;
 
   const records: Array<{ desc: string; raw: string }> = [];
@@ -382,7 +392,7 @@ function splitByFastaChainBoundaries(text: string, expectedChains: readonly stri
   for (const rec of records) {
     let aligned: string;
     try {
-      aligned = extractAlignedSequence(rec.raw, rec.desc).aligned;
+      aligned = extractAlignedSequence(rec.raw, rec.desc, preserveUracil).aligned;
     } catch {
       return null;
     }
@@ -538,7 +548,7 @@ export function validateAndParseA3mText(
 
   // 4. Concatenated per-chain A3M blocks separated only by `>` FASTA headers
   if (normalizedChains.length > 1) {
-    const fastaBlocks = splitByFastaChainBoundaries(rawText, normalizedChains);
+    const fastaBlocks = splitByFastaChainBoundaries(rawText, normalizedChains, preserveUracil);
     if (fastaBlocks) {
       const matched = tryPerChainBlocks(fastaBlocks);
       if (matched) return matched;
@@ -646,7 +656,7 @@ export function parseCandidatePolymerChains(
       kind = declaredChainKinds[i];
     } else if (declaredPolymerType === 'rna' || declaredPolymerType === 'dna' || declaredPolymerType === 'protein') {
       kind = declaredPolymerType;
-    } else if (seg.includes('U') && /^[ACGU]+$/.test(seg)) {
+    } else if (seg.includes('U') && /^[ACGUN]+$/.test(seg)) {
       kind = 'rna';
     } else {
       kind = 'protein';
@@ -779,16 +789,17 @@ function isMonomerGraphModel(modelKey: string, graphFamilyFn?: (model: string) =
 
 function countRowsAndDistinct(
   a3m: string,
-  parseA3mFn?: (text: string) => ParsedA3mLike,
+  parseA3mFn?: (text: string, opts?: { anyLetter?: boolean }) => ParsedA3mLike,
+  anyLetter = false,
 ): { depth: number; distinctDepth: number } {
   if (parseA3mFn) {
-    const parsed = parseA3mFn(a3m);
+    const parsed = anyLetter ? parseA3mFn(a3m, { anyLetter: true }) : parseA3mFn(a3m);
     return {
       depth: parsed.depth,
       distinctDepth: new Set(parsed.sequences).size,
     };
   }
-  const parsed = parseSingleA3mBlock(a3m);
+  const parsed = parseSingleA3mBlock(a3m, anyLetter);
   return {
     depth: parsed.depth,
     distinctDepth: parsed.distinctDepth,
@@ -829,15 +840,26 @@ export async function resolveMsaForCandidate(opts: ResolveMsaOptions): Promise<R
 
   const seqs = Array.from(chainSeqs);
   if (seqs.length === 0) {
-    throw new Error('resolveMsaForCandidate requires at least one protein chain sequence');
+    throw new Error('resolveMsaForCandidate requires at least one polymer chain sequence');
   }
+  const hasNonProtein = Boolean(opts.chainKinds?.some((k) => k !== 'protein'));
+  const hasRnaChain = Boolean(opts.chainKinds?.some((k) => k === 'rna'));
+  const formatSingleSequenceA3m = (): string => {
+    if (seqs.length <= 1) return `>query\n${seqs[0]}\n`;
+    if (hasNonProtein) {
+      return mmseqsApi.mergeSearchedChains({
+        sequences: seqs,
+        chainA3ms: seqs.map((s) => `>101\n${s}\n`),
+        model: modelKey,
+        anyLetter: true,
+      }).a3m;
+    }
+    return mmseqsApi.singleSequenceA3m(seqs, modelKey);
+  };
 
   // 1. Single-sequence mode (100% local, zero external calls)
   if (msaMode === 'single') {
-    const a3m =
-      seqs.length > 1
-        ? mmseqsApi.singleSequenceA3m(seqs, modelKey)
-        : `>query\n${seqs[0]}\n`;
+    const a3m = formatSingleSequenceA3m();
     return {
       msaMode: 'single',
       a3m,
@@ -852,7 +874,6 @@ export async function resolveMsaForCandidate(opts: ResolveMsaOptions): Promise<R
 
   // 2. Custom user-supplied .a3m alignment (100% local)
   if (msaMode === 'a3m') {
-    const hasRnaChain = Boolean(opts.chainKinds?.some((k) => k === 'rna'));
     const validated = validateAndParseA3mText(msaA3mText ?? '', seqs, {
       preserveUracil: hasRnaChain,
     });
@@ -861,8 +882,9 @@ export async function resolveMsaForCandidate(opts: ResolveMsaOptions): Promise<R
         sequences: seqs,
         chainA3ms: validated.perChainA3ms,
         model: modelKey,
+        ...(hasNonProtein ? { anyLetter: true } : {}),
       });
-      const counts = countRowsAndDistinct(merged.a3m, mmseqsApi.parseA3m);
+      const counts = countRowsAndDistinct(merged.a3m, mmseqsApi.parseA3m, hasNonProtein);
       onProgress?.({
         phase: 'msa',
         detail: `MSA depth: ${counts.depth} seqs (.a3m)`,
@@ -879,7 +901,7 @@ export async function resolveMsaForCandidate(opts: ResolveMsaOptions): Promise<R
       };
     }
 
-    const counts = hasRnaChain
+    const counts = hasNonProtein
       ? { depth: validated.depth, distinctDepth: validated.distinctDepth }
       : countRowsAndDistinct(validated.a3m, mmseqsApi.parseA3m);
     onProgress?.({
@@ -908,10 +930,7 @@ export async function resolveMsaForCandidate(opts: ResolveMsaOptions): Promise<R
   const keptSeqs = seqs.filter((_, idx) => !offMask[idx]);
 
   if (keptSeqs.length === 0) {
-    const a3m =
-      seqs.length > 1
-        ? mmseqsApi.singleSequenceA3m(seqs, modelKey)
-        : `>query\n${seqs[0]}\n`;
+    const a3m = formatSingleSequenceA3m();
     onProgress?.({
       phase: 'msa',
       detail: 'MSA depth: 1 seqs (all chains de novo; skipped MMseqs2)',
@@ -985,8 +1004,9 @@ export async function resolveMsaForCandidate(opts: ResolveMsaOptions): Promise<R
       chainA3ms: expanded.chainA3ms,
       pairedA3ms: expanded.pairedA3ms,
       model: modelKey,
+      ...(hasNonProtein ? { anyLetter: true } : {}),
     });
-    const counts = countRowsAndDistinct(merged.a3m, mmseqsApi.parseA3m);
+    const counts = countRowsAndDistinct(merged.a3m, mmseqsApi.parseA3m, hasNonProtein);
     onProgress?.({
       phase: 'msa',
       detail: `MSA depth: ${counts.depth} seqs${cacheHit ? ' (cached)' : ''}`,
@@ -1048,8 +1068,9 @@ export async function resolveMsaForCandidate(opts: ResolveMsaOptions): Promise<R
     chainA3ms: expanded.chainA3ms,
     pairedA3ms: expanded.pairedA3ms,
     model: modelKey,
+    ...(hasNonProtein ? { anyLetter: true } : {}),
   });
-  const counts = countRowsAndDistinct(merged.a3m, mmseqsApi.parseA3m);
+  const counts = countRowsAndDistinct(merged.a3m, mmseqsApi.parseA3m, hasNonProtein);
   onProgress?.({
     phase: 'msa',
     detail: `MSA depth: ${counts.depth} seqs${cacheHit ? ' (cached)' : ''}`,
@@ -1194,7 +1215,9 @@ function appendUnalignedChainsToA3m(a3m: string, extraSeqs: readonly string[]): 
   let seqBuf: string[] = [];
   const flush = () => {
     if (recordIdx < 0) return;
-    const seq = seqBuf.join('');
+    const rawSeq = seqBuf.join('');
+    // Trim trailing insertions on the preceding chain so they cannot bleed into the appended chain's column 0.
+    const seq = recordIdx === 0 ? rawSeq : rawSeq.replace(/[a-z.]+$/, '');
     out.push(seq + (recordIdx === 0 ? extraQuery : extraGaps));
     seqBuf = [];
   };
@@ -1216,8 +1239,9 @@ function appendUnalignedChainsToA3m(a3m: string, extraSeqs: readonly string[]): 
 /**
  * Prepare `af3BatchFromA3m` alignment + `msaColumnKinds` for AF3/Nucleo batches.
  * Upstream `af3BatchFromA3m` defaults to protein-only MSA columns unless `msaColumnKinds`
- * is provided, which silently drops RNA/DNA homolog rows on custom `.a3m` uploads.
- * Preserves protein-only / MMseqs2 / single-sequence behavior verbatim.
+ * is provided, which either drops RNA/DNA homolog rows or misaligns mixed RNA:protein /
+ * protein:RNA alignments across `a3m`, `mmseqs2`, and `target-only` modes.
+ * Preserves pure protein-only and single-sequence (`af3Alignment === null`) behavior verbatim.
  */
 export function prepareAf3AlignmentForBatch(opts: {
   msaMode: MsaMode;
@@ -1230,13 +1254,15 @@ export function prepareAf3AlignmentForBatch(opts: {
   alignment: Af3AlignmentInput;
   msaColumnKinds?: Array<'protein' | 'dna' | 'rna'>;
 } {
-  const { msaMode, af3Alignment, candChainSeqs, candChainKinds } = opts;
-  if (af3Alignment === null || msaMode !== 'a3m' || !candChainKinds.some((k) => k !== 'protein')) {
-    return { alignment: af3Alignment };
-  }
+  const { af3Alignment, candChainSeqs, candChainKinds } = opts;
   const extraDnaSeqs = opts.extraDnaSeqs ?? [];
   const extraRnaSeqs = opts.extraRnaSeqs ?? [];
   const extraSeqs = [...extraDnaSeqs, ...extraRnaSeqs];
+  const hasNonProtein =
+    candChainKinds.some((k) => k !== 'protein') || extraSeqs.length > 0;
+  if (af3Alignment === null || !hasNonProtein) {
+    return { alignment: af3Alignment };
+  }
   const allSeqs = [...candChainSeqs, ...extraSeqs];
   const allKinds: Array<'protein' | 'dna' | 'rna'> = [
     ...candChainKinds,
