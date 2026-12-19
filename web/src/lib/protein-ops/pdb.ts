@@ -488,14 +488,14 @@ const WATER_RESNAMES = new Set([
   'MPD', 'TRS', 'CIT', 'FMT', 'MES', 'EPE', 'HEP', 'IPA', 'BME', 'UNX',
 ]);
 const RNA_RESNAME_TO_1: Readonly<Record<string, string>> = {
-  A: 'A', C: 'C', G: 'G', U: 'U', I: 'G',
+  A: 'A', C: 'C', G: 'G', U: 'U', I: 'G', N: 'N',
   ADE: 'A', CYT: 'C', GUA: 'G', URA: 'U',
   // Common modified RNA nucleotides
   PSU: 'U', H2U: 'U', '5MU': 'U', '4SU': 'U',
   OMG: 'G', OMC: 'C', M2G: 'G', '1MA': 'A', '5MC': 'C', '7MG': 'G',
 };
 const DNA_RESNAME_TO_1: Readonly<Record<string, string>> = {
-  DA: 'A', DC: 'C', DG: 'G', DT: 'T', DU: 'U', DI: 'G',
+  DA: 'A', DC: 'C', DG: 'G', DT: 'T', DU: 'U', DI: 'G', DN: 'N',
   T: 'T', THY: 'T',
 };
 const NUCLEIC_RESNAMES = new Set([

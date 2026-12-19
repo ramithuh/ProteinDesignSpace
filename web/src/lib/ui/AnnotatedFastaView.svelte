@@ -810,9 +810,16 @@
   <!-- MAIN CONTENT: Annotated Sequence View OR Multi-Candidate Alignment Tab -->
   {#if viewMode === 'alignment' && hasMultiFasta}
     {@const refEntry = fastaEntries[0]}
+    {@const alignUnit =
+      normalizedChains.length > 0 &&
+      normalizedChains.every((nc) => nc.chain.entityKind === 'rna' || nc.chain.entityKind === 'dna')
+        ? 'nt'
+        : normalizedChains.some((nc) => nc.chain.entityKind === 'rna' || nc.chain.entityKind === 'dna')
+          ? 'res'
+          : 'aa'}
     <div class="align-wrap">
       <div class="align-legend">
-        <span>Reference: <b>{refEntry.header.replace(/^>/, '')}</b> ({refEntry.sequence.length} aa)</span>
+        <span>Reference: <b>{refEntry.header.replace(/^>/, '')}</b> ({refEntry.sequence.length} {alignUnit})</span>
         <span class="align-hint">Dots (<code>.</code>) match candidate #1 · highlighted letters show mutations</span>
       </div>
       <div class="align-scroll">
@@ -894,7 +901,7 @@
                   MSA: {ch.msaStatus}{#if typeof ch.msaDepth === 'number'} ({ch.msaDepth}){/if}
                 </span>
               {/if}
-              <span class="len-pill">{nc.residues.length} aa</span>
+              <span class="len-pill">{nc.residues.length} {ch.entityKind === 'rna' || ch.entityKind === 'dna' ? 'nt' : 'aa'}</span>
             </div>
           </div>
         {:else}

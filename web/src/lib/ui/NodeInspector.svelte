@@ -1579,8 +1579,8 @@
         >
           <option value="auto">Auto (Protein / RNA)</option>
           <option value="protein">Protein (20 AA)</option>
-          <option value="rna">RNA (A/C/G/U)</option>
-          <option value="dna">DNA (A/C/G/T)</option>
+          <option value="rna">RNA (A/C/G/U/N)</option>
+          <option value="dna">DNA (A/C/G/T/N)</option>
         </select>
       </label>
       <div class="full">

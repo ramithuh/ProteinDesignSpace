@@ -221,6 +221,8 @@ function projectSequencesForGuest(seqArt: SequenceSet): Array<Record<string, unk
     sampleIndex: finiteOrNull(c.sampleIndex),
     chainLengths: Array.isArray(c.chainLengths) ? c.chainLengths.map(Number) : null,
     chainIds: Array.isArray(c.chainIds) ? c.chainIds.map(String) : null,
+    polymerType: c.polymerType ?? seqArt.polymerType ?? 'protein',
+    chainKinds: Array.isArray(c.chainKinds) ? c.chainKinds.map(String) : null,
   }));
 }
 

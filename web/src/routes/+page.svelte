@@ -156,7 +156,11 @@
     extractFirstContiguousMotifRange,
     formatRfdiffusionContig,
   } from '$lib/engine/benchmark-sync';
-  import { computeUpstreamLockSummary } from '$lib/ui/node-display-helpers';
+  import {
+    computeUpstreamLockSummary,
+    resolveSequenceSetUnit,
+    resolveStructureArtifactUnit,
+  } from '$lib/ui/node-display-helpers';
   import { compileNodeInputPreview } from '$lib/engine/input-preview';
   import {
     formatWebGpuAdapterSummary,
@@ -3251,7 +3255,7 @@
             [node.id]: {
               nodeId: node.id,
               status: 'done',
-              detail: `L=${structure.length} aa`,
+              detail: `L=${structure.length} ${resolveStructureArtifactUnit(structure)}`,
             },
           };
         })
@@ -4703,7 +4707,8 @@
     if (isPeekingSequenceSlot && peekSequences && !showSeqParentBackbone) {
       const n = peekSequences.candidates.length;
       const len = peekSequences.candidates[0]?.sequence.length ?? 0;
-      const seqNote = n > 0 ? `${n} sequence${n === 1 ? '' : 's'}${len > 0 ? ` · ${len} aa` : ''}` : 'sequences';
+      const unit = resolveSequenceSetUnit(peekSequences, peekSequences.candidates[0]);
+      const seqNote = n > 0 ? `${n} sequence${n === 1 ? '' : 's'}${len > 0 ? ` · ${len} ${unit}` : ''}` : 'sequences';
       return `Sequence-only connection (${seqNote}) — no 3D coordinates flow on this wire.`;
     }
     if (peekLigands && !peekLigands3dPdb) {
@@ -6385,7 +6390,7 @@
             <span class="geom-lbl">
               {formatGeomStripLabel(activePeekSlot?.viewportRole, viewerStructureMeta.sourceModelId, Boolean(peekMetrics))}
             </span>
-            <span>L = <b>{viewerStructureMeta.length} aa</b></span>
+            <span>L = <b>{viewerStructureMeta.length} {resolveStructureArtifactUnit(viewerStructureMeta)}</b></span>
             <span>R<sub>g</sub> = <b>{viewerStructureMeta.geometry.rg.toFixed(1)} Å</b></span>
             <span>Cα breaks: <b>{viewerStructureMeta.geometry.chainBreaks}</b></span>
             <span>Clashes: <b>{viewerStructureMeta.geometry.clashes}</b></span>

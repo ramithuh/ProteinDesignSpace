@@ -1601,7 +1601,7 @@ export function compileNodeInputPreview(
       pushIssue({
         severity: 'error',
         source: 'compiler',
-        message: 'Sequence Input requires at least one valid amino acid sequence (>= 5 aa).',
+        message: 'Sequence Input requires at least one valid biopolymer sequence (>= 5 residues).',
       });
       payload = {
         format: 'raw-input',
@@ -1611,30 +1611,49 @@ export function compileNodeInputPreview(
       };
     } else {
       const first = seqSet.candidates[0];
-      const chainLengths = first.chainLengths ?? [first.sequence.length];
+      const parsedFirst = parseCandidatePolymerChains(
+        first.sequence,
+        first.chainLengths,
+        first.chainKinds,
+        first.polymerType ?? seqSet.polymerType,
+      );
+      const chainLengths = parsedFirst.chainLengths;
       const chainLetters = [...new Set(chainIdsFromLengths(chainLengths))];
+      const firstUnit =
+        parsedFirst.chainKinds.length > 0 &&
+        parsedFirst.chainKinds.every((k) => k === 'rna' || k === 'dna')
+          ? 'nt'
+          : parsedFirst.chainKinds.some((k) => k !== 'protein')
+            ? 'res'
+            : 'aa';
       let offset = 0;
       chains = chainLengths.map((len, idx) => {
         const chId = chainLetters[idx] ?? String.fromCharCode(65 + idx);
-        const subSeq = first.sequence.slice(offset, offset + len);
+        const subSeq = parsedFirst.chainSeqs[idx] ?? first.sequence.slice(offset, offset + len);
+        const entityKind = parsedFirst.chainKinds[idx] ?? 'protein';
         const residues: PreviewResidue[] = [];
         for (let k = 0; k < subSeq.length; k++) {
-          const aa1 = subSeq[k];
+          const ch = subSeq[k];
           residues.push({
             flatIndex: offset + k,
             authChain: chId,
             authSeqId: k + 1,
             insCode: '',
             token: formatResidueToken(chId, k + 1),
-            aa1,
-            resName: AA1_TO_AA3[aa1] ?? 'UNK',
-            roles: ['designable'],
+            aa1: ch,
+            resName:
+              entityKind === 'dna'
+                ? `D${ch}`
+                : entityKind === 'rna'
+                  ? ch
+                  : (AA1_TO_AA3[ch] ?? 'UNK'),
+            roles: entityKind === 'protein' ? ['designable'] : ['nucleic'],
           });
         }
         offset += len;
         return {
           chainId: chId,
-          entityKind: 'protein',
+          entityKind,
           sequence: subSeq,
           residues,
         };
@@ -1656,7 +1675,7 @@ export function compileNodeInputPreview(
       const rawFasta = seqSet.candidates.map((c) => `>${c.id}\n${c.sequence}`).join('\n');
       payload = {
         format: 'raw-input',
-        headline: `Sequence Input · ${seqSet.candidates.length} sequence${seqSet.candidates.length === 1 ? '' : 's'} · ${first.sequence.length} aa`,
+        headline: `Sequence Input · ${seqSet.candidates.length} sequence${seqSet.candidates.length === 1 ? '' : 's'} · ${first.sequence.length} ${firstUnit}`,
         compiledSummary: {
           sequences: seqSet.candidates.length,
           firstLength: first.sequence.length,
@@ -2849,24 +2868,21 @@ export function compileNodeInputPreview(
       let chainLengths: number[] = [];
 
       if (rep && (!isEsmFold || validInputs)) {
-        const cleanSeq = rep.sequence
-          .toUpperCase()
-          .replace(/[\s/:,]+/g, '')
-          .replace(/[^ACDEFGHIKLMNPQRSTVWYX]/g, 'X');
-        chainLengths = isEsmFold
-          ? esmfold2Chains(rep, resolvedFoldLimit).map((chain) => chain.length)
-          : Array.isArray(rep.chainLengths) &&
-          rep.chainLengths.length > 0 &&
-          rep.chainLengths.every((n) => Number.isInteger(n) && n > 0) &&
-          rep.chainLengths.reduce((a, b) => a + b, 0) === cleanSeq.length
-            ? rep.chainLengths
-            : [cleanSeq.length];
-        const chainSeqs: string[] = [];
-        let cursor = 0;
-        for (const len of chainLengths) {
-          chainSeqs.push(cleanSeq.slice(cursor, cursor + len));
-          cursor += len;
-        }
+        const parsedRepChains = isEsmFold
+          ? null
+          : parseCandidatePolymerChains(
+              rep.sequence,
+              rep.chainLengths,
+              rep.chainKinds,
+              rep.polymerType ?? seqSet.polymerType,
+            );
+        const chainSeqs: string[] = isEsmFold
+          ? esmfold2Chains(rep, resolvedFoldLimit)
+          : parsedRepChains!.chainSeqs;
+        const primaryChainKinds: Array<'protein' | 'rna' | 'dna'> = isEsmFold
+          ? chainSeqs.map(() => 'protein' as const)
+          : parsedRepChains!.chainKinds;
+        chainLengths = chainSeqs.map((s) => s.length);
         uniqueChains = [...new Set(chainIdsFromLengths(chainLengths))];
 
         if (msaMode === 'target-only') {
@@ -2879,7 +2895,12 @@ export function compileNodeInputPreview(
 
         if (msaMode === 'a3m') {
           try {
-            const validated = validateAndParseA3mText(msaA3mText, chainSeqs);
+            const hasNucleicPrimary = primaryChainKinds.some((k) => k !== 'protein');
+            const validated = validateAndParseA3mText(
+              msaA3mText,
+              chainSeqs,
+              hasNucleicPrimary ? { preserveUracil: true } : undefined,
+            );
             a3mDepth = validated.depth;
             a3mDistinctDepth = validated.distinctDepth;
           } catch (err) {
@@ -2899,6 +2920,7 @@ export function compileNodeInputPreview(
         for (let c = 0; c < chainSeqs.length; c++) {
           const chId = uniqueChains[c] ?? String.fromCharCode(65 + c);
           const seq = chainSeqs[c];
+          const entityKind = primaryChainKinds[c] ?? 'protein';
           const isLocked = lockedSet.has(chId) || chainRoles?.[chId] === 'target';
           const msaStatus: PreviewChainTrack['msaStatus'] =
             msaMode === 'single'
@@ -2919,23 +2941,33 @@ export function compileNodeInputPreview(
 
           const residues: PreviewResidue[] = [];
           for (let k = 0; k < seq.length; k++) {
-            const aa1 = seq[k];
+            const ch = seq[k];
             residues.push({
               flatIndex: flatOffset + k,
               authChain: chId,
               authSeqId: k + 1,
               insCode: '',
               token: formatResidueToken(chId, k + 1),
-              aa1,
-              resName: AA1_TO_AA3[aa1] ?? 'UNK',
-              roles: isLocked ? ['fixed-sequence'] : ['designable'],
+              aa1: ch,
+              resName:
+                entityKind === 'dna'
+                  ? `D${ch}`
+                  : entityKind === 'rna'
+                    ? ch
+                    : (AA1_TO_AA3[ch] ?? 'UNK'),
+              roles:
+                entityKind !== 'protein'
+                  ? ['nucleic']
+                  : isLocked
+                    ? ['fixed-sequence']
+                    : ['designable'],
             });
           }
           flatOffset += seq.length;
 
           tracks.push({
             chainId: chId,
-            entityKind: 'protein',
+            entityKind,
             ...(chainRoles?.[chId] ? { roleTag: chainRoles[chId] } : {}),
             sequence: seq,
             residues,

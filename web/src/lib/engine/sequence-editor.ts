@@ -47,6 +47,7 @@ export const STANDARD_RNA_BASES: AminoAcidMeta[] = [
   { code: 'C', three: 'Cyt', name: 'Cytidine', group: 'polar' },
   { code: 'G', three: 'Gua', name: 'Guanosine', group: 'aromatic' },
   { code: 'U', three: 'Ura', name: 'Uridine', group: 'negative' },
+  { code: 'N', three: 'Nuc', name: 'Unknown nucleotide (N)', group: 'special' },
 ];
 
 export const STANDARD_DNA_BASES: AminoAcidMeta[] = [
@@ -54,6 +55,7 @@ export const STANDARD_DNA_BASES: AminoAcidMeta[] = [
   { code: 'C', three: 'dC', name: 'Deoxycytidine', group: 'polar' },
   { code: 'G', three: 'dG', name: 'Deoxyguanosine', group: 'aromatic' },
   { code: 'T', three: 'dT', name: 'Thymidine', group: 'negative' },
+  { code: 'N', three: 'dN', name: 'Unknown deoxynucleotide (N)', group: 'special' },
 ];
 
 export const RNA_BASE_BY_CODE: Record<string, AminoAcidMeta> = Object.fromEntries(

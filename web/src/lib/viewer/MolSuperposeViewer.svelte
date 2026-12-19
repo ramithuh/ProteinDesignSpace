@@ -135,9 +135,9 @@
     LEU: 'L', LYS: 'K', MET: 'M', PHE: 'F', PRO: 'P',
     SER: 'S', THR: 'T', TRP: 'W', TYR: 'Y', VAL: 'V',
     MSE: 'M', SEC: 'U', PYL: 'O',
-    // RNA & DNA nucleotides (including common modified RNA pseudouridine)
-    A: 'A', C: 'C', G: 'G', U: 'U',
-    DA: 'A', DC: 'C', DG: 'G', DT: 'T',
+    // RNA & DNA nucleotides (including unknown N/DN and common modified RNA pseudouridine)
+    A: 'A', C: 'C', G: 'G', U: 'U', N: 'N',
+    DA: 'A', DC: 'C', DG: 'G', DT: 'T', DN: 'N',
     PSU: 'U',
   };
 
@@ -610,7 +610,7 @@
           }
           return null;
         }
-        const DNA_COMP_IDS = new Set(['DA', 'DT', 'DG', 'DC', 'DI', 'T']);
+        const DNA_COMP_IDS = new Set(['DA', 'DT', 'DG', 'DC', 'DI', 'DU', 'DN', 'T']);
         const WATER_COMP_IDS = new Set(['HOH', 'WAT', 'DOD', 'H2O']);
 
         ctx.behaviors.interaction.hover.subscribe((ev) => {

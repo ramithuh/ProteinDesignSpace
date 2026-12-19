@@ -21,8 +21,8 @@ export const STANDARD_AA_RESNAMES: ReadonlySet<string> = new Set([
 
 /** Standard DNA/RNA nucleotide residue names. */
 export const NUCLEIC_ACID_RESNAMES: ReadonlySet<string> = new Set([
-  'DA', 'DC', 'DG', 'DT', 'DU', 'DI',
-  'A', 'C', 'G', 'U', 'T', 'I',
+  'DA', 'DC', 'DG', 'DT', 'DU', 'DI', 'DN',
+  'A', 'C', 'G', 'U', 'T', 'I', 'N',
   'ADE', 'CYT', 'GUA', 'THY', 'URA',
 ]);
 

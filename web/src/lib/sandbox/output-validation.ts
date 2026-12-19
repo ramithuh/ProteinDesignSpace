@@ -22,6 +22,9 @@ import type { CodeTransformMode } from './types';
 
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const VALID_AA_SEQUENCE_RE = /^[ACDEFGHIKLMNPQRSTVWYX]{1,4096}$/;
+const VALID_RNA_SEQUENCE_RE = /^[ACGUN]{1,4096}$/;
+const VALID_DNA_SEQUENCE_RE = /^[ACGTN]{1,4096}$/;
+const VALID_MIXED_POLYMER_SEQUENCE_RE = /^[ACDEFGHIKLMNPQRSTVWYUX]{1,4096}$/;
 const MAX_TRANSFORMED_SEQUENCES = 256;
 const MAX_TRACK_UNIT_CHARS = 16;
 const MAX_TRACK_LABEL_CHARS = 64;
@@ -255,6 +258,8 @@ function cloneSequenceCandidate(c: SequenceCandidate): SequenceCandidate {
     ...(c.seed !== undefined ? { seed: c.seed } : {}),
     ...(c.chainLengths ? { chainLengths: [...c.chainLengths] } : {}),
     ...(c.chainIds ? { chainIds: [...c.chainIds] } : {}),
+    ...(c.polymerType ? { polymerType: c.polymerType } : {}),
+    ...(c.chainKinds ? { chainKinds: [...c.chainKinds] } : {}),
   };
 }
 
@@ -347,6 +352,7 @@ export function validateSandboxOutput(
       ...(seqIn.sourceStructureId ? { sourceStructureId: seqIn.sourceStructureId } : {}),
       ...(seqIn.sourceStructureIds ? { sourceStructureIds: [...seqIn.sourceStructureIds] } : {}),
       sourceModelId: 'code-transform',
+      ...(seqIn.polymerType ? { polymerType: seqIn.polymerType } : {}),
       ...(seqIn.collectionKind ? { collectionKind: seqIn.collectionKind } : {}),
       ...(seqIn.lockedChains ? { lockedChains: [...seqIn.lockedChains] } : {}),
       ...(seqIn.chainRoles ? { chainRoles: { ...seqIn.chainRoles } } : {}),
@@ -407,13 +413,22 @@ export function validateSandboxOutput(
         );
       }
       const cleanSeq = rawSeq.toUpperCase();
-      if (!VALID_AA_SEQUENCE_RE.test(cleanSeq)) {
+      const base = cloneSequenceCandidate(seqIn.candidates[from]);
+      const candPolymer = base.polymerType ?? seqIn.polymerType;
+      const validSeqRe =
+        candPolymer === 'rna'
+          ? VALID_RNA_SEQUENCE_RE
+          : candPolymer === 'dna'
+            ? VALID_DNA_SEQUENCE_RE
+            : candPolymer === 'mixed' || Boolean(base.chainKinds?.some((k) => k !== 'protein'))
+              ? VALID_MIXED_POLYMER_SEQUENCE_RE
+              : VALID_AA_SEQUENCE_RE;
+      if (!validSeqRe.test(cleanSeq)) {
         throw new SandboxOutputValidationError(
-          `Mode "transform-sequences" sequences[${i}].sequence contains invalid residue characters or invalid length (must match ^[ACDEFGHIKLMNPQRSTVWYX]{1,4096}$).`,
+          `Mode "transform-sequences" sequences[${i}].sequence contains invalid residue characters or invalid length (must match ${validSeqRe.source}).`,
         );
       }
 
-      const base = cloneSequenceCandidate(seqIn.candidates[from]);
       const derivedId = `${base.id}-ct${i}`;
       candidates.push({
         ...base,
@@ -429,7 +444,7 @@ export function validateSandboxOutput(
         ...(base.chainLengths &&
         base.chainLengths.reduce((a, b) => a + b, 0) === cleanSeq.length
           ? { chainLengths: [...base.chainLengths] }
-          : { chainLengths: undefined, chainIds: undefined }),
+          : { chainLengths: undefined, chainIds: undefined, chainKinds: undefined }),
       });
     }
 
@@ -444,6 +459,7 @@ export function validateSandboxOutput(
       ...(seqIn.sourceStructureId ? { sourceStructureId: seqIn.sourceStructureId } : {}),
       ...(seqIn.sourceStructureIds ? { sourceStructureIds: [...seqIn.sourceStructureIds] } : {}),
       sourceModelId: 'code-transform',
+      ...(seqIn.polymerType ? { polymerType: seqIn.polymerType } : {}),
       ...(seqIn.collectionKind ? { collectionKind: seqIn.collectionKind } : {}),
       ...(seqIn.lockedChains ? { lockedChains: [...seqIn.lockedChains] } : {}),
       ...(seqIn.chainRoles ? { chainRoles: { ...seqIn.chainRoles } } : {}),

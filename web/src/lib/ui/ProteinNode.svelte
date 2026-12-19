@@ -12,6 +12,8 @@
   import {
     formatMutationMatrixBadge,
     formatNodeParamSummary,
+    resolveSequenceSetUnit,
+    resolveStructureArtifactUnit,
     type UpstreamLockSummary,
   } from './node-display-helpers';
   import ModelCardPopover from './ModelCardPopover.svelte';
@@ -129,7 +131,8 @@
           skipped > 0
             ? `${art.candidates.length}/${art.candidates.length + skipped} seqs`
             : `${art.candidates.length} seq${art.candidates.length > 1 ? 's' : ''}`;
-        return `${countTag} (${art.candidates[0]?.sequence.length ?? 0} aa)`;
+        const seqUnit = resolveSequenceSetUnit(art, art.candidates[0]);
+        return `${countTag} (${art.candidates[0]?.sequence.length ?? 0} ${seqUnit})`;
       }
       if (art.kind === 'SequenceEmbedding') {
         return `${art.sequence.length} aa · ${art.dim}d`;
@@ -155,7 +158,8 @@
         if (ligNames.length > 0) extras.push(ligNames.join(','));
         if (naChains.length > 0) extras.push(`NA:${naChains.join(',')}`);
         const extraTag = extras.length > 0 ? ` + ${extras.join(' + ')}` : '';
-        return `L=${art.length} aa${extraTag} · Rg ${art.geometry.rg.toFixed(1)} Å`;
+        const structUnit = resolveStructureArtifactUnit(art);
+        return `L=${art.length} ${structUnit}${extraTag} · Rg ${art.geometry.rg.toFixed(1)} Å`;
       }
       if (art.kind === 'ConditionSpec') {
         return art.summary;

@@ -8,6 +8,7 @@
   import SmallMoleculePeekView from './peek/SmallMoleculePeekView.svelte';
   import TrajectoryPeekView from './peek/TrajectoryPeekView.svelte';
   import { mmcifToPdb } from '$lib/protein-ops/pdb';
+  import { resolveSequenceSetUnit, resolveStructureArtifactUnit } from './node-display-helpers';
   import {
     analyzeSequence,
     foldModelSlug,
@@ -1702,6 +1703,7 @@
         {@const c = entry.cand}
         {@const i = entry.origIdx}
         {@const st = seqCandidateStats[i]}
+        {@const candUnit = resolveSequenceSetUnit(seqArt, c)}
         {@const displaySeq = formatCandidateSequence(c.sequence, c.chainLengths)}
         <div class="seq-box">
           <div class="seq-head">
@@ -1709,7 +1711,7 @@
               {#if seqMultiDesign && entry.designLabel}
                 <span class="design-tag">{entry.designLabel}</span>
               {/if}
-              <code>{c.id}</code> · {st.length} aa
+              <code>{c.id}</code> · {st.length} {candUnit}
               {#if c.chainLengths && c.chainLengths.length > 1}
                 · chains [{c.chainLengths.join('+')}]
               {/if}
@@ -1738,10 +1740,12 @@
             </button>
           </div>
           <div class="stat-chips">
-            <span class="stat-chip">{st.uniqueAaCount} unique AAs</span>
-            <span class="stat-chip">hydro {fmtNum(st.hydrophobicPct, 0, '%')}</span>
-            <span class="stat-chip">polar {fmtNum(st.polarPct, 0, '%')}</span>
-            <span class="stat-chip">charged {fmtNum(st.chargedPct, 0, '%')}</span>
+            <span class="stat-chip">{st.uniqueAaCount} unique {candUnit === 'nt' ? 'bases' : candUnit === 'res' ? 'residues' : 'AAs'}</span>
+            {#if candUnit !== 'nt'}
+              <span class="stat-chip">hydro {fmtNum(st.hydrophobicPct, 0, '%')}</span>
+              <span class="stat-chip">polar {fmtNum(st.polarPct, 0, '%')}</span>
+              <span class="stat-chip">charged {fmtNum(st.chargedPct, 0, '%')}</span>
+            {/if}
             {#if st.topAa}
               <span class="stat-chip">top: {st.topAa.aa} ({fmtNum(st.topAa.pct, 0, '%')})</span>
             {/if}
@@ -1846,7 +1850,7 @@
               <tr onclick={() => setDesignFilter(dk)}>
                 <td><span class="design-tag">Design {idx + 1}</span></td>
                 <td><code>{item.id}</code></td>
-                <td>{item.length} aa</td>
+                <td>{item.length} {resolveStructureArtifactUnit(item)}</td>
                 <td>{fmtNum(item.geometry?.rg, 1, ' Å')}</td>
                 <td>{item.geometry?.chainBreaks ?? '—'} / {item.geometry?.clashes ?? '—'}</td>
               </tr>
@@ -1960,8 +1964,9 @@
       {/key}
     {/if}
 
+    {@const activeStructUnit = resolveStructureArtifactUnit(activeStruct)}
     <div class="stat-chips">
-      <span class="stat-chip">L = {activeStruct.length} aa</span>
+      <span class="stat-chip">L = {activeStruct.length} {activeStructUnit}</span>
       {#if activeStruct.diagnostics?.chainCount && activeStruct.diagnostics.chainCount > 1}
         <span class="stat-chip">{activeStruct.diagnostics.chainCount} chains</span>
       {/if}
@@ -2014,7 +2019,7 @@
 
     <div class="seq-box">
       <div class="seq-head">
-        <span>Backbone residue sequence ({activeStruct.sequence.length} aa · {structSeqStats.uniqueAaCount} unique AAs)</span>
+        <span>Backbone residue sequence ({activeStruct.sequence.length} {activeStructUnit} · {structSeqStats.uniqueAaCount} unique {activeStructUnit === 'nt' ? 'bases' : activeStructUnit === 'res' ? 'residues' : 'AAs'})</span>
         <button class="link-btn" onclick={() => copyText(activeStruct.sequence, 'struct-seq')}>
           {copyBtnLabel('struct-seq', 'Copy seq')}
         </button>

@@ -696,20 +696,31 @@ export function splitMultiChainSequence(
     .filter((p) => p.length > 0);
   const chains: string[] = [];
   const chainKinds: Array<'protein' | 'rna' | 'dna'> = [];
+  const hasAutoRnaSibling =
+    polymerMode === 'auto' &&
+    rawParts.some((part) => part.includes('U') && /^[ACGUN]+$/.test(part));
   for (const part of rawParts) {
     let kind: 'protein' | 'rna' | 'dna';
     let cleaned: string;
     if (polymerMode === 'rna') {
       kind = 'rna';
-      cleaned = part.replace(/[^ACGU]/g, '');
+      cleaned = part.replace(/[^ACGUN]/g, '');
     } else if (polymerMode === 'dna') {
       kind = 'dna';
-      cleaned = part.replace(/[^ACGT]/g, '');
+      cleaned = part.replace(/[^ACGTN]/g, '');
     } else if (polymerMode === 'protein') {
       kind = 'protein';
       cleaned = part.replace(/[^ACDEFGHIKLMNPQRSTVWY]/g, '');
-    } else if (part.includes('U') && /^[ACGU]+$/.test(part)) {
+    } else if (part.includes('U') && /^[ACGUN]+$/.test(part)) {
       kind = 'rna';
+      cleaned = part;
+    } else if (
+      hasAutoRnaSibling &&
+      part.length >= 4 &&
+      part.includes('T') &&
+      /^[ACGTN]+$/.test(part)
+    ) {
+      kind = 'dna';
       cleaned = part;
     } else {
       kind = 'protein';
@@ -741,8 +752,11 @@ export function splitMultiChainSequence(
 
 function looksLikePureDna(seq: string): boolean {
   if (seq.length < 12) return false;
+  if (!/^[ACGTN]+$/.test(seq)) return false;
   const acgt = (seq.match(/[ACGT]/g) ?? []).length;
-  return acgt === seq.length;
+  if (acgt === seq.length) return true;
+  // DNA containing unknown 'N': require at least one 'T' and >= 50% canonical A/C/G/T
+  return seq.includes('T') && acgt / seq.length >= 0.5;
 }
 
 function parseLengthMidpoint(tok: string): number | null {
@@ -2131,7 +2145,10 @@ function inferNodeOutputProfile(
       ...(strippedNonProtein ? { strippedNonProtein } : {}),
       ...(hasLockedTarget ? { hasLockedTarget: true } : {}),
     };
-  } else if (node.adapterId === 'top-k-filter') {
+  } else if (
+    node.adapterId === 'top-k-filter' ||
+    (node.adapterId === 'code-transform' && Boolean(upstreamProfileForPort('sequences')))
+  ) {
     const seq = upstreamProfileForPort('sequences');
     profile = {
       entities: new Set<BioEntityKind>(seq ? [...seq.entities] : ['protein']),
@@ -2147,25 +2164,39 @@ function inferNodeOutputProfile(
     const seq = upstreamProfileForPort('sequences');
     const modelId = String(node.params.model ?? 'monomer').trim();
     const meta = LOCALFOLD_MODEL_OPTIONS.find((m) => m.id === modelId) ?? LOCALFOLD_MODEL_OPTIONS[0];
-    const supportsHolo = meta.family === 'af3' || meta.family === 'esmfold2' || meta.family === 'bioemu2';
+    const supportsHoloParams =
+      meta.family === 'af3' || meta.family === 'esmfold2' || meta.family === 'bioemu2';
+    const supportsPrimaryNucleicSequence = meta.family === 'af3';
     const liveStruct = outputsByNode?.[node.id]?.structure as StructureArtifact | undefined;
 
     if (liveStruct && liveStruct.kind === 'StructureArtifact' && liveStruct.diagnostics) {
       const diag = liveStruct.diagnostics;
-      const cfg = supportsHolo
+      const cfg = supportsHoloParams
         ? resolveLocalFoldEffectiveConfig({ modelKey: modelId, params: node.params })
         : null;
       const entities = new Set<BioEntityKind>();
-      if (liveStruct.length > 0 || (!diag.hasLigands && !diag.hasNucleicAcids)) {
-        entities.add('protein');
-      }
-      if (diag.hasLigands) entities.add('ligand');
-      if (diag.hasNucleicAcids) {
+      const hasRnaDiag = (diag.rnaChains?.length ?? 0) > 0;
+      const hasDnaDiag = (diag.dnaChains?.length ?? 0) > 0;
+      if (hasRnaDiag) entities.add('rna');
+      if (hasDnaDiag) entities.add('dna');
+      if (diag.hasNucleicAcids && !hasRnaDiag && !hasDnaDiag) {
         entities.add(cfg && cfg.rnaSeqs.length > 0 && cfg.dnaSeqs.length === 0 ? 'rna' : 'dna');
       }
+      if (diag.hasLigands) entities.add('ligand');
+      const pureNucleicLive =
+        (hasRnaDiag || hasDnaDiag) &&
+        diag.chainCount === (diag.rnaChains?.length ?? 0) + (diag.dnaChains?.length ?? 0) &&
+        (liveStruct.polymerType === 'rna' ||
+          liveStruct.polymerType === 'dna' ||
+          (liveStruct.polymerType === 'mixed' && seq?.proteinChainCount === 0));
+      if (!pureNucleicLive && (liveStruct.length > 0 || (!diag.hasLigands && !diag.hasNucleicAcids))) {
+        entities.add('protein');
+      }
+      if (entities.size === 0) entities.add('protein');
       const totalChains = Math.max(
         1,
-        diag.chainCount + (diag.hasNucleicAcids ? diag.nucleicAcidChains.length : 0),
+        diag.chainCount +
+          (diag.hasNucleicAcids && !hasRnaDiag && !hasDnaDiag ? diag.nucleicAcidChains.length : 0),
       );
       const coverage = inspectArtifactBackboneCoverage(liveStruct);
       const strippedSet = new Set<BioEntityKind>(seq?.strippedNonProtein ?? []);
@@ -2180,7 +2211,7 @@ function inferNodeOutputProfile(
         entities,
         stoichiometry: totalChains > 1 ? 'multimer' : 'monomer',
         chainCount: totalChains,
-        proteinChainCount: Math.max(1, diag.chainCount),
+        proteinChainCount: pureNucleicLive ? 0 : Math.max(1, diag.chainCount),
         estimatedTokens:
           (liveStruct.length > 0 ? liveStruct.length : (seq?.estimatedTokens ?? 80)) +
           diag.ligandNames.length,
@@ -2191,11 +2222,25 @@ function inferNodeOutputProfile(
         ...(seq?.fromNaturalProtein ? { fromNaturalProtein: true } : {}),
       };
     } else {
-      const entities = new Set<BioEntityKind>(['protein']);
-      const proteinChainCount = Math.max(1, seq?.proteinChainCount ?? seq?.chainCount ?? 1);
-      let chainCount = proteinChainCount;
+      const entities = new Set<BioEntityKind>();
+      if (supportsPrimaryNucleicSequence && seq) {
+        const seqStripped = seq.strippedNonProtein ?? [];
+        for (const nuc of ['rna', 'dna'] as const) {
+          if (seq.entities.has(nuc) && !seqStripped.includes(nuc)) {
+            entities.add(nuc);
+          }
+        }
+      }
+      const proteinChainCount =
+        seq?.proteinChainCount !== undefined
+          ? seq.proteinChainCount
+          : Math.max(1, seq?.chainCount ?? 1);
+      if (proteinChainCount > 0 || entities.size === 0) {
+        entities.add('protein');
+      }
+      let chainCount = Math.max(1, seq?.chainCount ?? proteinChainCount);
       let estimatedTokens = seq?.estimatedTokens ?? 80;
-      if (supportsHolo) {
+      if (supportsHoloParams) {
         const cfg = resolveLocalFoldEffectiveConfig({ modelKey: modelId, params: node.params });
         if (cfg.ligandCcdCodes.length > 0 || cfg.ligandSmiles.length > 0) {
           entities.add('ligand');
@@ -2244,11 +2289,13 @@ const NUCLEIC_RESNAME_TO_BASE: Readonly<Record<string, string>> = {
   DG: 'G',
   DT: 'T',
   DU: 'U',
+  DN: 'N',
   A: 'A',
   C: 'C',
   G: 'G',
   T: 'T',
   U: 'U',
+  N: 'N',
   ADE: 'A',
   CYT: 'C',
   GUA: 'G',
@@ -2455,6 +2502,124 @@ const STRUCTURE_ORIGIN_ADAPTERS = new Set([
   'localfold-af2',
 ]);
 
+const PROTEIN_ONLY_SEQUENCE_ADAPTERS = new Set([
+  'esmc',
+  'dyna1',
+  'ablang2',
+  'palm',
+  'evodiff',
+  'foldflow2',
+  'idpfold2',
+  'stab-ddg',
+]);
+
+function sequenceSetHasNucleic(seqSet: SequenceSet): boolean {
+  if (
+    seqSet.polymerType === 'rna' ||
+    seqSet.polymerType === 'dna' ||
+    seqSet.polymerType === 'mixed'
+  ) {
+    return true;
+  }
+  return seqSet.candidates.some(
+    (c) =>
+      c.polymerType === 'rna' ||
+      c.polymerType === 'dna' ||
+      c.polymerType === 'mixed' ||
+      Boolean(c.chainKinds?.some((k) => k !== 'protein')),
+  );
+}
+
+function sequenceCandidateHasUnknownNucleicN(
+  cand: SequenceCandidate,
+  fallbackPolymerType?: SequenceSet['polymerType'],
+): boolean {
+  const parsed = parseCandidatePolymerChains(
+    cand.sequence,
+    cand.chainLengths,
+    cand.chainKinds,
+    cand.polymerType ?? fallbackPolymerType,
+  );
+  // Inspect raw (pre-coercion) chain segments so invalid characters coerced to 'N'
+  // by parseCandidatePolymerChains do not spuriously trigger the unknown-'N' notice.
+  const rawStripped = cand.sequence.toUpperCase().replace(/[\s/:,]+/g, '');
+  let rawOffset = 0;
+  for (let i = 0; i < parsed.chainSeqs.length; i++) {
+    const len = parsed.chainSeqs[i].length;
+    const rawSeg =
+      rawOffset + len <= rawStripped.length
+        ? rawStripped.slice(rawOffset, rawOffset + len)
+        : parsed.chainSeqs[i];
+    rawOffset += len;
+    if (parsed.chainKinds[i] !== 'protein' && rawSeg.includes('N')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function upstreamGraphHasUnknownNucleicN(
+  graph: WorkflowGraph,
+  targetNodeId: string,
+  outputsByNode?: Record<string, Record<string, CanonicalArtifact>>,
+): boolean {
+  const visited = new Set<string>([targetNodeId]);
+  const queue: string[] = [];
+  const nodeById = new Map(graph.nodes.map((n) => [n.id, n]));
+  for (const e of graph.edges) {
+    if (e.toNode === targetNodeId && e.toPort === 'sequences' && !visited.has(e.fromNode)) {
+      queue.push(e.fromNode);
+    }
+  }
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    if (visited.has(cur)) continue;
+    visited.add(cur);
+    const liveSeqs = outputsByNode?.[cur]?.sequences as SequenceSet | undefined;
+    if (liveSeqs && liveSeqs.kind === 'SequenceSet') {
+      if (
+        liveSeqs.candidates.some((c) =>
+          sequenceCandidateHasUnknownNucleicN(c, liveSeqs.polymerType),
+        )
+      ) {
+        return true;
+      }
+      continue;
+    }
+    const n = nodeById.get(cur);
+    if (!n) continue;
+    if (n.adapterId === 'sequence-input') {
+      const raw = String(n.params.sequence ?? '').trim();
+      const rawPoly = String(n.params.polymerType ?? 'auto').trim().toLowerCase();
+      const polyMode: 'auto' | 'protein' | 'rna' | 'dna' =
+        rawPoly === 'protein' || rawPoly === 'rna' || rawPoly === 'dna' ? rawPoly : 'auto';
+      const blocks = raw.includes('>')
+        ? raw
+            .split(/^>/m)
+            .filter((b) => b.trim().length > 0)
+            .map((b) => b.split('\n').slice(1).join(''))
+        : [raw];
+      for (const blk of blocks) {
+        const split = splitMultiChainSequence(blk, polyMode);
+        for (let i = 0; i < split.chains.length; i++) {
+          if (split.chainKinds[i] !== 'protein' && split.chains[i].includes('N')) {
+            return true;
+          }
+        }
+      }
+      continue;
+    }
+    if (n.adapterId === 'top-k-filter' || n.adapterId === 'code-transform') {
+      for (const e of graph.edges) {
+        if (e.toNode === cur && e.toPort === 'sequences' && !visited.has(e.fromNode)) {
+          queue.push(e.fromNode);
+        }
+      }
+    }
+  }
+  return false;
+}
+
 function hasUpstreamStructureOrigin(
   graph: WorkflowGraph,
   targetNodeId: string,
@@ -2478,8 +2643,18 @@ function hasUpstreamStructureOrigin(
     visited.add(cur);
     const n = nodeById.get(cur);
     if (n && STRUCTURE_ORIGIN_ADAPTERS.has(n.adapterId)) return true;
+    // When tracing `sequences` provenance through a pass-through (`top-k-filter` or
+    // `code-transform`), follow ONLY its `sequences` input wire — ignore side inputs
+    // like `folds` or `metrics` from sibling structure-predicting branches.
+    const restrictToSequencesPort =
+      onlyToPort === 'sequences' &&
+      (n?.adapterId === 'top-k-filter' || n?.adapterId === 'code-transform');
     for (const e of graph.edges) {
-      if (e.toNode === cur && !visited.has(e.fromNode)) {
+      if (
+        e.toNode === cur &&
+        (!restrictToSequencesPort || e.toPort === 'sequences') &&
+        !visited.has(e.fromNode)
+      ) {
         queue.push(e.fromNode);
       }
     }
@@ -3763,6 +3938,27 @@ function validateBioCapabilitiesCore(
       }
     }
 
+    // P1 Track 3: Protein-only sequence consumers must block primary RNA/DNA SequenceSets
+    // (critical because DNA A/C/G/T/N are all valid 1-letter protein amino acid codes).
+    if (PROTEIN_ONLY_SEQUENCE_ADAPTERS.has(node.adapterId)) {
+      const seqEdge = graph.edges.find((e) => e.toNode === node.id && e.toPort === 'sequences');
+      const seqSrc = seqEdge ? graph.nodes.find((n) => n.id === seqEdge.fromNode) : null;
+      if (seqSrc && !hasUpstreamStructureOrigin(graph, node.id, 'sequences')) {
+        const up = inferNodeOutputProfile(seqSrc, graph, cache, visiting, outputsByNode);
+        const nucKinds = (['rna', 'dna'] as const).filter(
+          (k) => up.entities.has(k) && !(up.strippedNonProtein ?? []).includes(k),
+        );
+        if (nucKinds.length > 0) {
+          issues.push({
+            severity: 'error',
+            code: 'nucleic-into-protein-only',
+            nodeId: node.id,
+            message: `${node.label ?? node.adapterId} only accepts protein sequences, while upstream "${seqSrc.label ?? seqSrc.id}" carries ${nucKinds.join('/').toUpperCase()} chain(s). Use Nucleo (RNA) or an AF3-class folder for nucleic acids.`,
+          });
+        }
+      }
+    }
+
     // Wave 2 / CT-10: FoldFlow 2 single-candidate & single-chain conditioning notices
     if (node.adapterId === 'foldflow2') {
       const seqEdge = graph.edges.find((e) => e.toNode === node.id && e.toPort === 'sequences');
@@ -4144,8 +4340,11 @@ function validateBioCapabilitiesCore(
       const modelDisplay = nodeName.toLowerCase().includes(meta.shortLabel.toLowerCase())
         ? nodeName
         : `${nodeName} (${meta.shortLabel})`;
-      const supportsHolo = meta.family === 'af3' || meta.family === 'esmfold2' || meta.family === 'bioemu2';
-      const lfCfg = supportsHolo
+      const supportsHoloParams =
+        meta.family === 'af3' || meta.family === 'esmfold2' || meta.family === 'bioemu2';
+      const supportsPrimaryNucleicSequence = meta.family === 'af3';
+      const supportsHolo = supportsHoloParams;
+      const lfCfg = supportsHoloParams
         ? resolveLocalFoldEffectiveConfig({ modelKey: modelId, params: node.params })
         : null;
       const hasExplicitAf3NonProt = Boolean(lfCfg?.hasHoloContext);
@@ -4423,21 +4622,87 @@ function validateBioCapabilitiesCore(
       }
 
       if (!src || !up) continue;
-      const srcPolymerType =
-        src.adapterId === 'sequence-input'
-          ? String(src.params.polymerType ?? 'protein').trim().toLowerCase()
-          : 'protein';
+      const hasUpstreamStructOrigin = hasUpstreamStructureOrigin(graph, node.id, 'sequences');
+      const primaryNucleicKinds = (['rna', 'dna'] as const).filter(
+        (k) => !hasUpstreamStructOrigin && up.entities.has(k) && !(up.strippedNonProtein ?? []).includes(k),
+      );
       const nonProtEntities = new Set<BioEntityKind>([
         ...[...up.entities].filter((e) => e !== 'protein'),
         ...(up.strippedNonProtein ?? []),
       ]);
-      // A primary RNA/DNA Sequence Input feeding an AF3/Nucleo model is folded natively
-      // via the primary `sequences` port — never warn that the folder is "apo (protein-only)".
-      if (supportsHolo && srcPolymerType === 'rna' && !(up.strippedNonProtein ?? []).includes('rna')) {
-        nonProtEntities.delete('rna');
+      // Any primary RNA/DNA SequenceSet (including polymerType: 'auto' mixed RNA+protein like 9RVP
+      // or pass-throughs like top-k-filter) feeding an AF3-class model is folded natively via the
+      // primary `sequences` port — never emit a false "set to apo (protein-only)" warning.
+      if (supportsPrimaryNucleicSequence) {
+        for (const k of primaryNucleicKinds) {
+          nonProtEntities.delete(k);
+        }
       }
-      if (supportsHolo && srcPolymerType === 'dna' && !(up.strippedNonProtein ?? []).includes('dna')) {
-        nonProtEntities.delete('dna');
+
+      // Non-AF3 models (AF2, AF2-Multimer, ESMFold2, BioEmu2) cannot fold primary RNA/DNA chains
+      // from `SequenceSet.candidates` — emit an explicit error regardless of extra holo parameters.
+      if (!supportsPrimaryNucleicSequence && primaryNucleicKinds.length > 0) {
+        const nucLabel = primaryNucleicKinds.join('/').toUpperCase();
+        const preferNucleo = primaryNucleicKinds.includes('rna');
+        const suggestedModel = preferNucleo ? 'nucleo1' : 'rosettafold3';
+        const suggestedLabel = preferNucleo ? 'Nucleo (RNA)' : 'RoseTTAFold 3';
+        if (!supportsHoloParams) {
+          issues.push({
+            severity: 'error',
+            code: 'af2-non-protein-entity',
+            nodeId: node.id,
+            message: `${modelDisplay} only folds protein chains, while upstream carries primary ${nucLabel} sequence(s). Switch to ${suggestedLabel} to fold nucleic acids.`,
+            fix: {
+              label: `Switch to ${suggestedLabel}`,
+              nodeId: node.id,
+              paramsPatch: { model: suggestedModel },
+              nodeLabel: suggestedLabel,
+            },
+          });
+        } else {
+          issues.push({
+            severity: 'error',
+            code: 'localfold-primary-nucleic-unsupported',
+            nodeId: node.id,
+            message: `${modelDisplay} requires protein-only primary sequences on the "sequences" port (supply extra strands via DNA/RNA holo parameters, or switch to ${suggestedLabel} to fold primary ${nucLabel} sequences directly).`,
+            fix: {
+              label: `Switch to ${suggestedLabel}`,
+              nodeId: node.id,
+              paramsPatch: { model: suggestedModel },
+              nodeLabel: suggestedLabel,
+            },
+          });
+        }
+        // Avoid duplicating a confusing "apo (protein-only)" warning for the same primary nucleic chain(s).
+        for (const k of primaryNucleicKinds) {
+          nonProtEntities.delete(k);
+        }
+      }
+
+      // Non-Nucleo AF3 / ESMFold2 / BioEmu2 models do not enable `nucleicUnknownRepC1=true` (C1' rep atom).
+      if (supportsHoloParams && modelId !== 'nucleo1') {
+        const hasHoloN = Boolean(
+          lfCfg &&
+            (lfCfg.dnaSeqs.some((s) => s.includes('N')) ||
+              lfCfg.rnaSeqs.some((s) => s.includes('N'))),
+        );
+        const hasPrimaryN =
+          primaryNucleicKinds.length > 0 &&
+          upstreamGraphHasUnknownNucleicN(graph, node.id, outputsByNode);
+        if (hasHoloN || hasPrimaryN) {
+          issues.push({
+            severity: 'warning',
+            code: 'non-nucleo-unknown-n-rep',
+            nodeId: node.id,
+            message: `Unknown 'N' nucleotides use C1' representative atoms only in Nucleo (nucleo1); ${meta.shortLabel} uses P/masked fallback${meta.family === 'bioemu2' ? ' (and UNK residue labels)' : ''}. Switch to Nucleo for canonical unknown-base RNA/DNA modeling.`,
+            fix: {
+              label: 'Switch to Nucleo (RNA)',
+              nodeId: node.id,
+              paramsPatch: { model: 'nucleo1' },
+              nodeLabel: 'Nucleo (RNA)',
+            },
+          });
+        }
       }
 
       if (nonProtEntities.size > 0 && !hasExplicitAf3NonProt) {
@@ -4852,23 +5117,83 @@ function verifyRuntimeNodeInputsCore(
                 .filter(Boolean).length)
         : 0;
 
+    let warnedNonNucleoUnknownN = false;
+    const runtimeLfCfg =
+      meta.family === 'af3' || meta.family === 'esmfold2' || meta.family === 'bioemu2'
+        ? resolveLocalFoldEffectiveConfig({ modelKey: modelId, params: node.params })
+        : null;
+    const runtimeHoloHasN = Boolean(
+      runtimeLfCfg &&
+        (runtimeLfCfg.dnaSeqs.some((s) => s.includes('N')) ||
+          runtimeLfCfg.rnaSeqs.some((s) => s.includes('N'))),
+    );
+    if (
+      modelId !== 'nucleo1' &&
+      runtimeHoloHasN &&
+      (meta.family === 'af3' || meta.family === 'esmfold2' || meta.family === 'bioemu2')
+    ) {
+      warnedNonNucleoUnknownN = true;
+      pushWarning(
+        'non-nucleo-unknown-n-rep',
+        'nucleic',
+        `Unknown 'N' nucleotides use C1' representative atoms only in Nucleo (nucleo1); ${meta.shortLabel} uses P/masked fallback${meta.family === 'bioemu2' ? ' (and UNK residue labels)' : ''}.`,
+      );
+    }
+
     for (const cand of work.selected) {
+      const parsedCand = parseCandidatePolymerChains(
+        cand.sequence,
+        cand.chainLengths,
+        cand.chainKinds,
+        cand.polymerType ?? seqSet.polymerType,
+      );
+      const allNucleic =
+        parsedCand.chainKinds.length > 0 &&
+        parsedCand.chainKinds.every((k) => k === 'rna' || k === 'dna');
+      const hasPrimaryNucleic = parsedCand.chainKinds.some((k) => k !== 'protein');
+      const candUnit = allNucleic ? 'nt' : hasPrimaryNucleic ? 'res' : 'aa';
       const len = cand.sequence.replace(/[\s/:,]+/g, '').length;
       if (len < 5) {
         pushError(
           'localfold-sequence-too-short',
           'stoichiometry',
-          `Refusing to fold "${cand.id}": sequence is too short (${len} aa; minimum 5 aa).`,
+          `Refusing to fold "${cand.id}": sequence is too short (${len} ${candUnit}; minimum 5 ${candUnit}).`,
           ['sequences'],
         );
         continue;
+      }
+      if (hasPrimaryNucleic && meta.family !== 'af3') {
+        const nucKinds = [...new Set(parsedCand.chainKinds.filter((k) => k !== 'protein'))]
+          .join('/')
+          .toUpperCase();
+        pushError(
+          'localfold-primary-nucleic-unsupported',
+          'nucleic',
+          meta.family === 'esmfold2' || meta.family === 'bioemu2'
+            ? `Refusing to fold primary ${nucKinds} chain(s) in "${cand.id}" with ${meta.shortLabel}: ${meta.shortLabel} requires protein-only primary sequences (supply nucleic strands via DNA/RNA holo parameters, or switch to Nucleo / an AF3-class model).`
+            : `Refusing to fold ${nucKinds} chain(s) in "${cand.id}" with ${meta.shortLabel}: AlphaFold2 only folds protein chains. Switch to Nucleo (RNA) or an AF3-class model.`,
+          ['sequences'],
+        );
+      }
+      if (
+        !warnedNonNucleoUnknownN &&
+        modelId !== 'nucleo1' &&
+        meta.family === 'af3' &&
+        sequenceCandidateHasUnknownNucleicN(cand, seqSet.polymerType)
+      ) {
+        warnedNonNucleoUnknownN = true;
+        pushWarning(
+          'non-nucleo-unknown-n-rep',
+          'nucleic',
+          `Unknown 'N' nucleotides use C1' representative atoms only in Nucleo (nucleo1); ${meta.shortLabel} uses P/masked fallback.`,
+        );
       }
       const totalTokens = len + extraPolymerTokens;
       if (totalTokens > hardLimit) {
         const sizeDesc =
           extraPolymerTokens > 0
-            ? `${len} aa + ${extraPolymerTokens} nucleic/ligand = ${totalTokens} tokens`
-            : `${len} aa`;
+            ? `${len} ${candUnit} + ${extraPolymerTokens} nucleic/ligand = ${totalTokens} tokens`
+            : `${len} ${candUnit}`;
         pushError(
           'webgpu-token-ceiling',
           'compute-limit',
@@ -4876,7 +5201,7 @@ function verifyRuntimeNodeInputsCore(
           ['sequences'],
         );
       }
-      if (meta.family === 'esmfold2') {
+      if (meta.family === 'esmfold2' && !hasPrimaryNucleic) {
         try {
           esmfold2Chains(cand, hardLimit);
         } catch (err) {
@@ -5493,6 +5818,18 @@ function verifyRuntimeNodeInputsCore(
           node.adapterId === 'genie2' ? 'template' : 'structure',
         ]);
       }
+    }
+  }
+
+  if (PROTEIN_ONLY_SEQUENCE_ADAPTERS.has(node.adapterId)) {
+    const seqIn = inputs.sequences as SequenceSet | undefined;
+    if (seqIn && seqIn.kind === 'SequenceSet' && sequenceSetHasNucleic(seqIn)) {
+      pushError(
+        'nucleic-into-protein-only',
+        'nucleic',
+        `Refusing to run ${node.label ?? node.adapterId}: protein-only model cannot accept ${seqIn.polymerType ?? 'nucleic'} SequenceSet inputs. Use Nucleo (RNA) or an AF3-class model for nucleic acids.`,
+        ['sequences'],
+      );
     }
   }
 

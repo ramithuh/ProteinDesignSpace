@@ -49,11 +49,14 @@ export const sequenceInputPlugin: ModelPlugin = {
       if (!raw) return 'Sequence Input';
       const check = validateSequenceText(raw, normalizeSequencePolymerMode(params.polymerType));
       const unit =
-        check.detectedPolymer === 'rna' || check.detectedPolymer === 'dna'
+        check.allNucleic || check.detectedPolymer === 'rna' || check.detectedPolymer === 'dna'
           ? 'nt'
           : check.detectedPolymer === 'mixed'
             ? 'res'
             : 'aa';
+      if (check.status === 'error' && check.illegalChars.length > 0) {
+        return `Invalid (${check.illegalChars.slice(0, 3).join(',')}) · ${check.totalResidues} ${unit}`;
+      }
       return check.numSequences > 1 ? `${check.numSequences} sequences` : `${check.totalResidues} ${unit}`;
     },
     sourceRole: 'sequence-source',

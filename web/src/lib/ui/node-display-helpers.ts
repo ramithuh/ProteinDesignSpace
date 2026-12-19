@@ -20,9 +20,100 @@ import type {
   ArtifactProvenance,
   CanonicalArtifact,
   MutationMatrixArtifact,
+  SequenceCandidate,
+  SequenceSet,
   StructureArtifact,
   WorkflowGraph,
 } from '$lib/engine/types';
+
+export type PolymerLengthUnit = 'aa' | 'nt' | 'res';
+
+/**
+ * Resolve the display length unit (`aa` | `nt` | `res`) for a `SequenceSet` (or a specific candidate).
+ * - Pure protein -> `'aa'`
+ * - Pure RNA, pure DNA, or mixed RNA+DNA (no protein) -> `'nt'`
+ * - Mixed protein + nucleic acid -> `'res'`
+ */
+export function resolveSequenceSetUnit(
+  seqSet: Pick<SequenceSet, 'polymerType' | 'candidates'> | null | undefined,
+  cand?: Pick<SequenceCandidate, 'polymerType' | 'chainKinds'> | null,
+): PolymerLengthUnit {
+  const targetCand = cand ?? (seqSet?.candidates?.length === 1 ? seqSet.candidates[0] : undefined);
+  const kinds = targetCand?.chainKinds;
+  if (Array.isArray(kinds) && kinds.length > 0) {
+    if (kinds.every((k) => k === 'rna' || k === 'dna')) return 'nt';
+    if (kinds.every((k) => k === 'protein')) return 'aa';
+    return 'res';
+  }
+  if (targetCand?.polymerType === 'rna' || targetCand?.polymerType === 'dna') return 'nt';
+  if (targetCand?.polymerType === 'protein') return 'aa';
+  if (targetCand?.polymerType === 'mixed') return 'res';
+  // In a multi-FASTA mixed SequenceSet (e.g. one protein record + one RNA record),
+  // pure protein candidates intentionally omit `polymerType`/`chainKinds` while nucleic
+  // candidates set them — resolve that specific candidate to `'aa'`, not `'res'`.
+  if (
+    cand &&
+    !cand.polymerType &&
+    !cand.chainKinds &&
+    seqSet?.polymerType === 'mixed' &&
+    (seqSet.candidates?.some((c) => Boolean(c.polymerType || c.chainKinds?.length)) ?? false)
+  ) {
+    return 'aa';
+  }
+  const poly = seqSet?.polymerType;
+  if (poly === 'rna' || poly === 'dna') return 'nt';
+  if (poly === 'mixed') {
+    const cands = seqSet?.candidates ?? [];
+    if (
+      cands.length > 0 &&
+      cands.every(
+        (c) =>
+          (Array.isArray(c.chainKinds) &&
+            c.chainKinds.length > 0 &&
+            c.chainKinds.every((k) => k === 'rna' || k === 'dna')) ||
+          c.polymerType === 'rna' ||
+          c.polymerType === 'dna',
+      )
+    ) {
+      return 'nt';
+    }
+    return 'res';
+  }
+  return 'aa';
+}
+
+/**
+ * Resolve the display length unit (`aa` | `nt` | `res`) for a `StructureArtifact`.
+ */
+export function resolveStructureArtifactUnit(
+  struct: Pick<StructureArtifact, 'polymerType' | 'chainKinds' | 'diagnostics'> | null | undefined,
+): PolymerLengthUnit {
+  if (!struct) return 'aa';
+  if (struct.chainKinds && typeof struct.chainKinds === 'object') {
+    const kindValues = Object.values(struct.chainKinds);
+    if (kindValues.length > 0) {
+      if (kindValues.every((k) => k === 'rna' || k === 'dna')) return 'nt';
+      if (kindValues.every((k) => k === 'protein')) return 'aa';
+      return 'res';
+    }
+  }
+  if (struct.polymerType === 'rna' || struct.polymerType === 'dna') return 'nt';
+  if (struct.polymerType === 'mixed') {
+    const diag = struct.diagnostics;
+    const nucChainCount = (diag?.rnaChains?.length ?? 0) + (diag?.dnaChains?.length ?? 0);
+    if (diag && diag.chainCount > 0 && nucChainCount === diag.chainCount) return 'nt';
+    return 'res';
+  }
+  const diag = struct.diagnostics;
+  if (diag) {
+    const nucChainCount = (diag.rnaChains?.length ?? 0) + (diag.dnaChains?.length ?? 0);
+    if (nucChainCount > 0) {
+      if (diag.chainCount > 0 && nucChainCount === diag.chainCount) return 'nt';
+      if (diag.chainCount > nucChainCount) return 'res';
+    }
+  }
+  return 'aa';
+}
 
 /** Format weight quantization / GPU precision provenance badge (e.g. `INT8 · FP16 GPU`). */
 export function formatProvenanceQuantChip(
@@ -183,8 +274,8 @@ export function formatNodeParamSummary(
       const check = validateSequenceText(raw, normalizeSequencePolymerMode(p.polymerType));
       const emptyCount = check.emptyHeaders?.length ?? 0;
       const emptyNote = emptyCount > 0 ? ` · ${emptyCount} empty` : '';
-      const unit =
-        check.detectedPolymer === 'rna' || check.detectedPolymer === 'dna'
+      const unit: PolymerLengthUnit =
+        check.allNucleic || check.detectedPolymer === 'rna' || check.detectedPolymer === 'dna'
           ? 'nt'
           : check.detectedPolymer === 'mixed'
             ? 'res'
@@ -195,6 +286,10 @@ export function formatNodeParamSummary(
           : check.detectedPolymer === 'dna'
             ? ' DNA'
             : ' FASTA';
+      if (check.status === 'error' && check.illegalChars.length > 0) {
+        const shown = check.illegalChars.slice(0, 3).join(',');
+        return `Invalid (${shown}) · ${check.totalResidues || 0} ${unit}${kindSuffix}`;
+      }
       if (check.numSequences > 1) {
         return `${check.numSequences} seqs · ${check.totalResidues} ${unit}${emptyNote}`;
       }

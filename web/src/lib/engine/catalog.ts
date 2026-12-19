@@ -103,7 +103,7 @@ export const CATALOG_STAGE_GROUPS: { title: string; ids: string[] }[] = [
 
 export const CONCISE_BLOCK_ROLES: Record<string, string> = {
   'pdb-input': 'Fetch by PDB ID or AlphaFold DB (UniProt), upload/paste PDB & mmCIF, or 3-helix demo',
-  'sequence-input': 'Paste amino acid sequences (plain text or FASTA)',
+  'sequence-input': 'Paste protein, RNA, or DNA sequences (plain text or FASTA)',
   'molecule-input': 'Supply small molecules from RCSB CCD (SMILES + 3D), SMILES list, or 3D SDF/XYZ',
   'rfd4-proteina': 'All-atom backbone and sequence co-design',
   rfd3: 'All-atom biomolecular diffusion (168M) for monomers, atomic/tip-atom motifs, binders, ligands, cyclic peptides & Cn symmetry',

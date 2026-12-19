@@ -613,8 +613,8 @@ export const BIO_LIB_SOURCE = `
   }
 
   const NUC_TO_ONE = dict({
-    A: "A", C: "C", G: "G", U: "U", I: "I",
-    DA: "A", DC: "C", DG: "G", DT: "T", DI: "I",
+    A: "A", C: "C", G: "G", U: "U", I: "I", N: "N",
+    DA: "A", DC: "C", DG: "G", DT: "T", DI: "I", DN: "N",
     PSU: "U", ADE: "A", CYT: "C", GUA: "G", URA: "U", THY: "T",
   });
   const AA_TO_ONE = dict(THREE_TO_ONE);

@@ -70,7 +70,13 @@
         ? STANDARD_DNA_SET
         : STANDARD_AA_SET,
   );
-  let unitLbl = $derived(activePolymerKind === 'protein' ? 'aa' : 'nt');
+  let unitLbl = $derived(
+    validation.allNucleic || activePolymerKind === 'rna' || activePolymerKind === 'dna'
+      ? 'nt'
+      : validation.detectedPolymer === 'mixed'
+        ? 'res'
+        : 'aa',
+  );
 
   const MAX_INTERACTIVE_RESIDUES = 2000;
   const BLOCK_SIZE = 10;
@@ -289,7 +295,7 @@
         >
           {#each entries as ent, i (i)}
             <option value={i}>
-              {ent.header || `Sequence ${i + 1}`} ({ent.residues.length} aa)
+              {ent.header || `Sequence ${i + 1}`} ({ent.residues.length} {unitLbl})
             </option>
           {/each}
         </select>
@@ -304,7 +310,7 @@
           disabled={!canUseResidueMode}
           title={canUseResidueMode
             ? 'Numbered interactive residue editor'
-            : 'Available for valid sequences up to 2,000 aa'}
+            : `Available for valid sequences up to 2,000 ${unitLbl}`}
           onclick={() => (mode = 'residues')}
         >
           Residues

@@ -321,9 +321,16 @@
     <!-- Budget Telemetry Strip -->
     {#if preview?.budget}
       {@const b = preview.budget}
+      {@const budgetChains = preview.chains ?? []}
+      {@const budgetUnit =
+        budgetChains.length > 0 && budgetChains.every((c) => c.entityKind === 'rna' || c.entityKind === 'dna')
+          ? 'nt'
+          : budgetChains.some((c) => c.entityKind === 'rna' || c.entityKind === 'dna')
+            ? 'res'
+            : 'aa'}
       <div class="budget-row">
         <span class="b-pill" title="Total residues entering this block">
-          <b>{b.totalResidues}</b> aa
+          <b>{b.totalResidues}</b> {budgetUnit}
           {#if b.designedResidues > 0 || b.fixedResidues > 0}
             <span class="b-sub">({b.designedResidues} design · {b.fixedResidues} fixed)</span>
           {/if}

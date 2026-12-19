@@ -341,8 +341,8 @@ export const ADAPTER_REGISTRY: Record<string, AdapterManifest> = {
         options: [
           { value: 'auto', label: 'Auto (Protein / RNA)' },
           { value: 'protein', label: 'Protein (20 AA)' },
-          { value: 'rna', label: 'RNA (A/C/G/U)' },
-          { value: 'dna', label: 'DNA (A/C/G/T)' },
+          { value: 'rna', label: 'RNA (A/C/G/U/N)' },
+          { value: 'dna', label: 'DNA (A/C/G/T/N)' },
         ],
         description: 'Select polymer alphabet or auto-detect U-containing RNA chains alongside protein chains.',
       },
@@ -353,7 +353,7 @@ export const ADAPTER_REGISTRY: Record<string, AdapterManifest> = {
         tier: 'primary',
         defaultValue: 'MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQQIAAALE',
         placeholder: '>seq1\nMKTAYIAKQRQISFVK... or GGCGUAAGCUUCGGCUGCUUACGGCC',
-        description: 'Use standard 20 amino acids or RNA bases (A/C/G/U); separate multiple chains with ":" or "/".',
+        description: 'Use standard 20 amino acids or RNA/DNA bases (A/C/G/U/N or A/C/G/T/N); separate multiple chains with ":" or "/".',
       },
       {
         key: 'label',
@@ -3293,8 +3293,8 @@ export const ADAPTER_REGISTRY: Record<string, AdapterManifest> = {
         kind: 'text',
         tier: 'advanced',
         defaultValue: '',
-        placeholder: 'e.g. ACGTACGT',
-        description: 'DNA chain sequences (separate multiple chains with : or ,) for AF3-class co-folding.',
+        placeholder: 'e.g. ACGTACGT (optional N)',
+        description: 'DNA chain sequences (A/C/G/T/N; separate multiple chains with : or ,) for AF3-class co-folding.',
       },
       {
         key: 'rnaSequences',
@@ -3302,8 +3302,8 @@ export const ADAPTER_REGISTRY: Record<string, AdapterManifest> = {
         kind: 'text',
         tier: 'advanced',
         defaultValue: '',
-        placeholder: 'e.g. AUGCAUGC',
-        description: 'RNA chain sequences (separate multiple chains with : or ,) for AF3-class co-folding.',
+        placeholder: 'e.g. AUGCAUGC (optional N)',
+        description: 'RNA chain sequences (A/C/G/U/N; separate multiple chains with : or ,) for AF3-class co-folding.',
       },
       {
         key: 'secondaryStructure',

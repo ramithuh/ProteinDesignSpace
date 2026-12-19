@@ -148,6 +148,7 @@ export async function runTopKFilterCpu(
         ? { sourceStructureIds: [...seqIn.sourceStructureIds] }
         : {}),
     sourceModelId: seqIn.sourceModelId,
+    ...(seqIn.polymerType ? { polymerType: seqIn.polymerType } : {}),
     ...(seqIn.collectionKind ? { collectionKind: seqIn.collectionKind } : {}),
     ...(seqIn.lockedChains ? { lockedChains: [...seqIn.lockedChains] } : {}),
     ...(seqIn.chainRoles ? { chainRoles: { ...seqIn.chainRoles } } : {}),

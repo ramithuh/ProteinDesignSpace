@@ -24,15 +24,15 @@ export const IPSAE2_PROT_RESNAMES: ReadonlySet<string> = new Set([
 ]);
 
 export const IPSAE2_NUC_RESNAMES: ReadonlySet<string> = new Set([
-  'A', 'C', 'G', 'U', 'I', 'DA', 'DC', 'DG', 'DT', 'DI', 'DU',
+  'A', 'C', 'G', 'U', 'I', 'N', 'DA', 'DC', 'DG', 'DT', 'DI', 'DU', 'DN',
 ]);
 
 export const IPSAE2_DNA_RESNAMES: ReadonlySet<string> = new Set([
-  'DA', 'DC', 'DG', 'DT', 'DI', 'DU',
+  'DA', 'DC', 'DG', 'DT', 'DI', 'DU', 'DN',
 ]);
 
 export const IPSAE2_RNA_RESNAMES: ReadonlySet<string> = new Set([
-  'A', 'C', 'G', 'U', 'I',
+  'A', 'C', 'G', 'U', 'I', 'N',
 ]);
 
 export const IPSAE2_ION_NAMES: ReadonlySet<string> = new Set([

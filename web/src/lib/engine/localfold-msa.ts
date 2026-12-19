@@ -649,6 +649,12 @@ export function parseCandidatePolymerChains(
 
   const chainSeqs: string[] = [];
   const chainKinds: Array<'protein' | 'rna' | 'dna'> = [];
+  const hasAutoRnaSibling =
+    !declaredChainKinds &&
+    declaredPolymerType !== 'rna' &&
+    declaredPolymerType !== 'dna' &&
+    declaredPolymerType !== 'protein' &&
+    rawParts.some((seg) => seg.includes('U') && /^[ACGUN]+$/.test(seg));
   for (let i = 0; i < rawParts.length; i++) {
     const seg = rawParts[i];
     let kind: 'protein' | 'rna' | 'dna';
@@ -658,6 +664,8 @@ export function parseCandidatePolymerChains(
       kind = declaredPolymerType;
     } else if (seg.includes('U') && /^[ACGUN]+$/.test(seg)) {
       kind = 'rna';
+    } else if (hasAutoRnaSibling && seg.length >= 4 && seg.includes('T') && /^[ACGTN]+$/.test(seg)) {
+      kind = 'dna';
     } else {
       kind = 'protein';
     }

@@ -1,6 +1,6 @@
 import { ADAPTER_REGISTRY } from '$lib/engine/registry';
 import type { CanonicalArtifact, WorkflowGraph, WorkflowNode } from '$lib/engine/types';
-import { formatNodeParamSummary } from './node-display-helpers';
+import { formatNodeParamSummary, resolveStructureArtifactUnit } from './node-display-helpers';
 
 export type SocialCardMode = 'both' | 'structure' | 'canvas';
 
@@ -106,7 +106,7 @@ function summarizeNodeResultBadge(
   }
   const struct = outputs.structure;
   if (struct && struct.kind === 'StructureArtifact') {
-    return `L=${struct.length} aa`;
+    return `L=${struct.length} ${resolveStructureArtifactUnit(struct)}`;
   }
   return null;
 }

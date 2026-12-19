@@ -46,6 +46,7 @@ import {
   loadBioemu2,
   type LoadedBioemu2,
 } from './localfold-bioemu2';
+import { awaitDeviceOccupancyIfNeeded } from './localfold-occupancy';
 import { formatBioemu2LagNs } from '$lib/engine/bioemu2-constants';
 import { LOCALFOLD_MODEL_OPTIONS } from '$lib/engine/registry';
 import { selectFoldWorkItems } from '$lib/engine/bio-capabilities';
@@ -194,6 +195,8 @@ async function ensureCoreModules(ctx: WorkerRunContext) {
     manifestsMod,
     deviceMod,
     residentMod,
+    occupancyMod,
+    deviceProfileMod,
   ] = await Promise.all([
     importVendor('webgpu/af2/model/monomer.js'),
     importVendor('webgpu/af2/multimer/model.js'),
@@ -207,6 +210,14 @@ async function ensureCoreModules(ctx: WorkerRunContext) {
     importVendor('shared/bundles/manifests/index.js'),
     importVendor('webgpu/runtime/device.js'),
     importVendor('webgpu/runtime/resident.js'),
+    importVendor('webgpu/runtime/occupancy.js').catch((err) => {
+      console.warn('[localfold] optional occupancy module unavailable:', err);
+      return null;
+    }),
+    importVendor('webgpu/runtime/device-profile.js').catch((err) => {
+      console.warn('[localfold] optional device-profile module unavailable:', err);
+      return null;
+    }),
   ]);
   lfCore = {
     AlphaFoldMonomerGpu: monomerMod.AlphaFoldMonomerGpu,
@@ -230,6 +241,9 @@ async function ensureCoreModules(ctx: WorkerRunContext) {
     requestAlphaFoldDevice: deviceMod.requestAlphaFoldDevice,
     releaseAllWeights: residentMod.releaseAllWeights,
     releaseResidentWeights: residentMod.releaseResidentWeights,
+    measureDeviceOccupancy: occupancyMod?.measureDeviceOccupancy,
+    deviceTuning: deviceProfileMod?.deviceTuning,
+    deviceDerivationsAllowed: deviceProfileMod?.deviceDerivationsAllowed,
   };
 }
 
@@ -370,6 +384,7 @@ async function ensureModelLoaded(ctx: WorkerRunContext, modelKey: string, maxTar
   }
 
   if (loadedModelKey === modelKey && (loadedAf2 || loadedAf3 || predictEsmfold2 || loadedBioemu2)) {
+    await awaitDeviceOccupancyIfNeeded(gpuDevice, lfCore);
     return;
   }
 
@@ -511,6 +526,7 @@ async function ensureModelLoaded(ctx: WorkerRunContext, modelKey: string, maxTar
       }
       throw err;
     }
+    await awaitDeviceOccupancyIfNeeded(gpuDevice, lfCore);
     return;
   }
 
@@ -669,10 +685,10 @@ createWorkerHarness({
             .map((s) => s.trim())
             .filter(Boolean);
       for (let dIdx = 0; dIdx < rawDnaTokens.length; dIdx++) {
-        const bad = rawDnaTokens[dIdx].toUpperCase().match(/[^ACGT]/);
+        const bad = rawDnaTokens[dIdx].toUpperCase().match(/[^ACGTN]/);
         if (bad) {
           throw new Error(
-            `Invalid DNA base "${bad[0]}" in DNA chain #${dIdx + 1} ("${rawDnaTokens[dIdx]}"). Only canonical A, C, G, T are supported.`,
+            `Invalid DNA base "${bad[0]}" in DNA chain #${dIdx + 1} ("${rawDnaTokens[dIdx]}"). Only A, C, G, T, or unknown N are supported.`,
           );
         }
       }
@@ -683,10 +699,10 @@ createWorkerHarness({
             .map((s) => s.trim())
             .filter(Boolean);
       for (let rIdx = 0; rIdx < rawRnaTokens.length; rIdx++) {
-        const bad = rawRnaTokens[rIdx].toUpperCase().match(/[^ACGU]/);
+        const bad = rawRnaTokens[rIdx].toUpperCase().match(/[^ACGUN]/);
         if (bad) {
           throw new Error(
-            `Invalid RNA base "${bad[0]}" in RNA chain #${rIdx + 1} ("${rawRnaTokens[rIdx]}"). Only canonical A, C, G, U are supported.`,
+            `Invalid RNA base "${bad[0]}" in RNA chain #${rIdx + 1} ("${rawRnaTokens[rIdx]}"). Only A, C, G, U, or unknown N are supported.`,
           );
         }
       }
@@ -854,10 +870,20 @@ createWorkerHarness({
       }
       const totalTokens = proteinLen + extraPolymerTokens;
       if (totalTokens > maxFoldResidues) {
+        const candPoly = cand.polymerType ?? seqSet.polymerType;
+        const candAllNucleic =
+          Array.isArray(cand.chainKinds) && cand.chainKinds.length > 0
+            ? cand.chainKinds.every((k) => k === 'rna' || k === 'dna')
+            : candPoly === 'rna' || candPoly === 'dna';
+        const candUnit = candAllNucleic
+          ? 'nt'
+          : candPoly === 'mixed' || Boolean(cand.chainKinds?.some((k) => k !== 'protein'))
+            ? 'res'
+            : 'aa';
         const sizeDesc =
           extraPolymerTokens > 0
-            ? `${proteinLen} aa + ${extraPolymerTokens} nucleic/ligand = ${totalTokens} tokens`
-            : `${proteinLen} aa`;
+            ? `${proteinLen} ${candUnit} + ${extraPolymerTokens} nucleic/ligand = ${totalTokens} tokens`
+            : `${proteinLen} ${candUnit}`;
         throw new Error(
           `Refusing to fold "${cand.id}" (${sizeDesc}) with ${modelMeta?.shortLabel ?? modelKey}: exceeds WebGPU memory ceiling (${maxFoldResidues} residues). Raise "Max fold len" in the GPU / Compute menu or crop the target domain before running.`,
         );
@@ -876,7 +902,12 @@ createWorkerHarness({
       );
       parsedCandsByTarget.push(parsedCand);
       const hasPrimaryNucleic = parsedCand.chainKinds.some((k) => k !== 'protein');
-      if (hasPrimaryNucleic && !isAf3 && !isEsmfold2 && !isBioemu2) {
+      if (hasPrimaryNucleic && !isAf3) {
+        if (isEsmfold2 || isBioemu2) {
+          throw new Error(
+            `Refusing to fold primary nucleic acid chain(s) in "${cand.id}" with ${modelMeta?.shortLabel ?? modelKey}: ${modelMeta?.shortLabel ?? modelKey} requires protein-only primary sequences (supply nucleic strands via DNA/RNA holo parameters, or switch to Nucleo / an AF3-class model).`,
+          );
+        }
         throw new Error(
           `Refusing to fold nucleic acid chain(s) in "${cand.id}" with ${modelMeta?.shortLabel ?? modelKey}: AlphaFold2 only folds protein chains. Switch to Nucleo (RNA) or an AF3-class model.`,
         );
@@ -886,28 +917,37 @@ createWorkerHarness({
         if (cleanSeq.length === 0) {
           throw new Error(`Refusing to fold "${cand.id}": sequence is empty`);
         }
+        // Inspect raw (pre-coercion) chain segments so genuine 'N' counts as valid in RNA/DNA
+        // while invalid letters (e.g. 'Z'/'X') that parseCandidatePolymerChains coerced to 'N' are still caught.
+        const rawStripped = cand.sequence.toUpperCase().replace(/[\s/:,]+/g, '');
+        let rawOffset = 0;
         for (let cIdx = 0; cIdx < parsedCand.chainSeqs.length; cIdx++) {
           const cSeq = parsedCand.chainSeqs[cIdx];
+          const rawSeg =
+            rawOffset + cSeq.length <= rawStripped.length
+              ? rawStripped.slice(rawOffset, rawOffset + cSeq.length)
+              : cSeq;
+          rawOffset += cSeq.length;
           const cKind = parsedCand.chainKinds[cIdx];
           if (cKind === 'rna') {
-            const validCount = (cSeq.match(/[ACGU]/g) ?? []).length;
-            if (validCount / cSeq.length < 0.5) {
+            const validCount = (rawSeg.match(/[ACGUN]/g) ?? []).length;
+            if (validCount / rawSeg.length < 0.5) {
               throw new Error(
-                `Refusing to fold "${cand.id}": RNA chain #${cIdx + 1} has ${cSeq.length - validCount}/${cSeq.length} non-canonical bases.`,
+                `Refusing to fold "${cand.id}": RNA chain #${cIdx + 1} has ${rawSeg.length - validCount}/${rawSeg.length} non-canonical bases.`,
               );
             }
           } else if (cKind === 'dna') {
-            const validCount = (cSeq.match(/[ACGT]/g) ?? []).length;
-            if (validCount / cSeq.length < 0.5) {
+            const validCount = (rawSeg.match(/[ACGTN]/g) ?? []).length;
+            if (validCount / rawSeg.length < 0.5) {
               throw new Error(
-                `Refusing to fold "${cand.id}": DNA chain #${cIdx + 1} has ${cSeq.length - validCount}/${cSeq.length} non-canonical bases.`,
+                `Refusing to fold "${cand.id}": DNA chain #${cIdx + 1} has ${rawSeg.length - validCount}/${rawSeg.length} non-canonical bases.`,
               );
             }
           } else {
-            const validCount = (cSeq.match(/[ACDEFGHIKLMNPQRSTVWY]/g) ?? []).length;
-            if (validCount / cSeq.length < 0.5) {
+            const validCount = (rawSeg.match(/[ACDEFGHIKLMNPQRSTVWY]/g) ?? []).length;
+            if (validCount / rawSeg.length < 0.5) {
               throw new Error(
-                `Refusing to fold "${cand.id}": ${cSeq.length - validCount}/${cSeq.length} residues are unknown/non-canonical (>50% unknown). Check the upstream generator output.`,
+                `Refusing to fold "${cand.id}": ${rawSeg.length - validCount}/${rawSeg.length} residues are unknown/non-canonical (>50% unknown). Check the upstream generator output.`,
               );
             }
           }
@@ -1637,12 +1677,13 @@ createWorkerHarness({
         const colonSeq = allPolymerSeqs.join(':');
         const hasExtraContext = hasNucleicChains || parsedLigands.length > 0;
         const foldStart = performance.now();
-        const primaryUnit =
-          parsedCand.polymerType === 'rna' || parsedCand.polymerType === 'dna'
-            ? 'nt'
-            : parsedCand.polymerType === 'mixed'
-              ? 'res'
-              : 'aa';
+        const primaryAllNucleic =
+          candChainKinds.length > 0 && candChainKinds.every((k) => k === 'rna' || k === 'dna');
+        const primaryUnit = primaryAllNucleic
+          ? 'nt'
+          : parsedCand.polymerType === 'mixed'
+            ? 'res'
+            : 'aa';
 
         ctx.progress(
           'fold',
@@ -1719,6 +1760,7 @@ createWorkerHarness({
             { spanChains: templateSpanChains },
           );
         }
+        await awaitDeviceOccupancyIfNeeded(gpuDevice, lfCore);
         const result = await lfAf3.foldBatch(gpuDevice, batch, loadedAf3.weights, {
           mode: 'diffusion',
           steps: diffusionSteps,

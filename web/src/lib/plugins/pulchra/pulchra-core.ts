@@ -242,8 +242,8 @@ const AA_ALIASES: Record<string, string> = {
 const SOLVENT_WATER_RESNAMES = new Set(['HOH', 'WAT', 'DOD', 'H2O', 'TIP', 'TIP3']);
 const PEPTIDE_CAP_RESNAMES = new Set(['ACE', 'NME', 'NH2', 'FOR']);
 const NUCLEIC_RESNAMES = new Set([
-  'DA', 'DC', 'DG', 'DT', 'DU', 'DI',
-  'A', 'C', 'G', 'U', 'T', 'I',
+  'DA', 'DC', 'DG', 'DT', 'DU', 'DI', 'DN',
+  'A', 'C', 'G', 'U', 'T', 'I', 'N',
   'ADE', 'CYT', 'GUA', 'THY', 'URA',
 ]);
 const CHAIN_BREAK_CA_DIST = 4.5;

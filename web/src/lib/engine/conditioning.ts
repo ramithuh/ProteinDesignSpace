@@ -107,8 +107,8 @@ export interface ConditioningVerificationResult {
 
 const GENIE3_RESTYPE_1 = 'ARNDCQEGHILKMFPSTWYV';
 const WATER_COMP_IDS = new Set(['HOH', 'DOD', 'WAT', 'H2O']);
-const DNA_COMP_IDS = new Set(['DA', 'DC', 'DG', 'DT', 'DI', 'DU', 'T', 'THY']);
-const RNA_COMP_IDS = new Set(['A', 'C', 'G', 'U', 'I', 'ADE', 'CYT', 'GUA', 'URA']);
+const DNA_COMP_IDS = new Set(['DA', 'DC', 'DG', 'DT', 'DI', 'DU', 'DN', 'T', 'THY']);
+const RNA_COMP_IDS = new Set(['A', 'C', 'G', 'U', 'I', 'N', 'ADE', 'CYT', 'GUA', 'URA']);
 
 /**
  * Common crystallographic buffers, precipitants, cryoprotectants, and waters that should NOT
@@ -4565,19 +4565,19 @@ export function resolveLocalFoldEffectiveConfig(
     .filter((s) => s.length > 0 && /[A-Z0-9]/.test(s));
   const dnaSeqs: string[] = Array.isArray(p.dnaSequences)
     ? (p.dnaSequences as string[])
-        .map((s) => String(s).replace(/[^ACGT]/gi, '').toUpperCase())
+        .map((s) => String(s).replace(/[^ACGTN]/gi, '').toUpperCase())
         .filter(Boolean)
     : String(p.dnaSequences ?? '')
         .split(/[:,;\s]+/)
-        .map((s) => s.replace(/[^ACGT]/gi, '').toUpperCase())
+        .map((s) => s.replace(/[^ACGTN]/gi, '').toUpperCase())
         .filter(Boolean);
   const rnaSeqs: string[] = Array.isArray(p.rnaSequences)
     ? (p.rnaSequences as string[])
-        .map((s) => String(s).replace(/[^ACGU]/gi, '').toUpperCase())
+        .map((s) => String(s).replace(/[^ACGUN]/gi, '').toUpperCase())
         .filter(Boolean)
     : String(p.rnaSequences ?? '')
         .split(/[:,;\s]+/)
-        .map((s) => s.replace(/[^ACGU]/gi, '').toUpperCase())
+        .map((s) => s.replace(/[^ACGUN]/gi, '').toUpperCase())
         .filter(Boolean);
   const secondaryStructure =
     modelKey === 'nucleo1' ? normalizeDotBracketSecondaryStructure(p.secondaryStructure) : '';

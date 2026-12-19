@@ -575,8 +575,8 @@ function validateUniProtIdEdge(raw: string): string | null {
   return null;
 }
 
-const VALID_RNA_SET_EDGE = new Set(['A', 'C', 'G', 'U']);
-const VALID_DNA_SET_EDGE = new Set(['A', 'C', 'G', 'T']);
+const VALID_RNA_SET_EDGE = new Set(['A', 'C', 'G', 'U', 'N']);
+const VALID_DNA_SET_EDGE = new Set(['A', 'C', 'G', 'T', 'N']);
 
 function validateSequenceTextEdge(raw: string, polymerTypeRaw?: unknown): string | null {
   const polyRaw = typeof polymerTypeRaw === 'string' ? polymerTypeRaw.trim().toLowerCase() : 'auto';
@@ -585,9 +585,9 @@ function validateSequenceTextEdge(raw: string, polymerTypeRaw?: unknown): string
   const text = raw.trim();
   if (!text) {
     return polymerMode === 'rna'
-      ? 'Enter at least one RNA sequence (A, C, G, U).'
+      ? 'Enter at least one RNA sequence (A, C, G, U, or N).'
       : polymerMode === 'dna'
-        ? 'Enter at least one DNA sequence (A, C, G, T).'
+        ? 'Enter at least one DNA sequence (A, C, G, T, or N).'
         : 'Enter at least one amino acid sequence (or RNA sequence).';
   }
   const lines = text.split(/\r?\n/);
@@ -617,6 +617,8 @@ function validateSequenceTextEdge(raw: string, polymerTypeRaw?: unknown): string
   let maxLen = 0;
   for (const seq of entries) {
     const chains = seq.split(/[:/]+/).filter(Boolean);
+    const entryHasAutoRna =
+      polymerMode === 'auto' && chains.some((c) => c.includes('U') && /^[ACGUN]+$/.test(c));
     let count = 0;
     for (const chain of chains) {
       let allowed = VALID_AA_SET_EDGE;
@@ -624,8 +626,15 @@ function validateSequenceTextEdge(raw: string, polymerTypeRaw?: unknown): string
         allowed = VALID_RNA_SET_EDGE;
       } else if (polymerMode === 'dna') {
         allowed = VALID_DNA_SET_EDGE;
-      } else if (polymerMode === 'auto' && chain.includes('U') && /^[ACGU]+$/.test(chain)) {
+      } else if (polymerMode === 'auto' && chain.includes('U') && /^[ACGUN]+$/.test(chain)) {
         allowed = VALID_RNA_SET_EDGE;
+      } else if (
+        entryHasAutoRna &&
+        chain.length >= 4 &&
+        chain.includes('T') &&
+        /^[ACGTN]+$/.test(chain)
+      ) {
+        allowed = VALID_DNA_SET_EDGE;
       }
       for (const ch of chain) {
         if (!allowed.has(ch)) {
@@ -642,7 +651,7 @@ function validateSequenceTextEdge(raw: string, polymerTypeRaw?: unknown): string
   if (illegal.size > 0) {
     const shown = [...illegal].slice(0, 6).join(', ');
     const list = illegal.size > 6 ? `${shown} (+${illegal.size - 6} more)` : shown;
-    return `Invalid residue character${illegal.size > 1 ? 's' : ''}: ${list} (use standard 20 AAs or RNA bases A/C/G/U, or ':' between chains).`;
+    return `Invalid residue character${illegal.size > 1 ? 's' : ''}: ${list} (use standard 20 AAs or RNA/DNA bases A/C/G/U/T/N, or ':' between chains).`;
   }
   if (totalResidues === 0 || maxLen === 0) {
     return 'Sequence contains no valid residues (minimum 5 required).';

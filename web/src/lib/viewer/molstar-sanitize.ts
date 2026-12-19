@@ -30,6 +30,7 @@ const STANDARD_NUCLEIC_COMP_IDS = new Set([
   'G',
   'U',
   'I',
+  'N',
   'T',
   'DA',
   'DC',
@@ -37,6 +38,7 @@ const STANDARD_NUCLEIC_COMP_IDS = new Set([
   'DT',
   'DI',
   'DU',
+  'DN',
 ]);
 
 const O3_ATOM_IDS = new Set(["O3'", 'O3*']);

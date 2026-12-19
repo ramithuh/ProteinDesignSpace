@@ -32,7 +32,10 @@
     validateDotBracketSecondaryStructure,
   } from '$lib/engine/localfold-template';
   import { NUMERIC_SPECS, type NumericFieldSpec } from '$lib/engine/param-validation';
-  import { resolveAutoModelLabelOnChange } from '../node-display-helpers';
+  import {
+    resolveAutoModelLabelOnChange,
+    resolveSequenceSetUnit,
+  } from '../node-display-helpers';
   import NumericInput from '../NumericInput.svelte';
   import type { MsaMode, SequenceSet, StructureArtifact, WorkflowNode } from '$lib/engine/types';
 
@@ -217,12 +220,12 @@
       );
       const extraDna = String(node.params.dnaSequences ?? '')
         .split(/[:,;\s]+/)
-        .map((s) => s.replace(/[^ACGT]/gi, ''))
+        .map((s) => s.replace(/[^ACGTN]/gi, ''))
         .filter(Boolean)
         .map((s) => s.length);
       const extraRna = String(node.params.rnaSequences ?? '')
         .split(/[:,;\s]+/)
-        .map((s) => s.replace(/[^ACGU]/gi, ''))
+        .map((s) => s.replace(/[^ACGUN]/gi, ''))
         .filter(Boolean)
         .map((s) => s.length);
       const all = [...parsedCand.chainLengths, ...extraDna, ...extraRna].filter((l) => l > 0);
@@ -324,12 +327,12 @@
           );
           const extraDna = String(node.params.dnaSequences ?? '')
             .split(/[:,;\s]+/)
-            .map((s) => s.replace(/[^ACGT]/gi, ''))
+            .map((s) => s.replace(/[^ACGTN]/gi, ''))
             .filter(Boolean)
             .map((s) => s.length);
           const extraRna = String(node.params.rnaSequences ?? '')
             .split(/[:,;\s]+/)
-            .map((s) => s.replace(/[^ACGU]/gi, ''))
+            .map((s) => s.replace(/[^ACGUN]/gi, ''))
             .filter(Boolean)
             .map((s) => s.length);
           const queryLengths = [...parsedCand.chainLengths, ...extraDna, ...extraRna].filter(
@@ -644,8 +647,9 @@
           />
         </label>
         {#if lfA3mSummary && lfA3mSummary.seqCount > 0}
+          {@const a3mUnit = resolveSequenceSetUnit(upstreamSequences, upstreamSequences?.candidates?.[0])}
           <span class="field-hint ok">
-            ✓ {lfA3mSummary.seqCount} sequence{lfA3mSummary.seqCount === 1 ? '' : 's'} parsed{lfA3mSummary.queryLength > 0 ? ` · ${lfA3mSummary.queryLength} aa query` : ''}
+            ✓ {lfA3mSummary.seqCount} sequence{lfA3mSummary.seqCount === 1 ? '' : 's'} parsed{lfA3mSummary.queryLength > 0 ? ` · ${lfA3mSummary.queryLength} ${a3mUnit} query` : ''}
           </span>
         {:else}
           <span class="field-hint warn">Paste or upload a .a3m alignment</span>
