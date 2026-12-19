@@ -4,6 +4,7 @@
 
 import type {
   ArtifactProvenance,
+  BfactorSemantics,
   CanonicalArtifact,
   DesignabilityMetrics,
   DesignabilityRow,
@@ -15,8 +16,10 @@ import type {
   ResidueTrackArtifact,
   SequenceCandidate,
   SequenceSet,
+  StructureArtifact,
 } from '$lib/engine/types';
 import { computeUploadDigest } from '$lib/engine/param-validation';
+import { paintStructureBfactors } from '$lib/protein-ops/bfactor-paint';
 import { SANDBOX_LIMITS } from './limits';
 import type { CodeTransformMode } from './types';
 
@@ -643,7 +646,48 @@ export function validateSandboxOutput(
       provenance: { script: scriptProv },
     };
 
-    return { track: outTrack };
+    // Paint upstream structure B-factors with the custom residue scores so 3D coloring works
+    // out of the box (clamping to PDB fixed-width %6.2f bounds [-99.99, 999.99]).
+    const upstreamStruct =
+      inputs.structure?.kind === 'StructureArtifact' ? inputs.structure : undefined;
+    let paintedStruct: StructureArtifact | undefined;
+    if (upstreamStruct && (upstreamStruct.pdbText || upstreamStruct.cifText)) {
+      const hasSignedRange =
+        (range && range[0] < 0) || (sm.numResidues > 0 && minVal < 0);
+      const bfactorSemantics: BfactorSemantics = hasSignedRange
+        ? 'ddg-stability'
+        : 'dynamics-prob';
+      const paintOpts = { clampMin: -99.99, clampMax: 999.99, missingValue: 0 };
+      const paintedPdb = upstreamStruct.pdbText
+        ? paintStructureBfactors(upstreamStruct.pdbText, values, paintOpts)
+        : '';
+      const paintedCif = upstreamStruct.cifText
+        ? paintStructureBfactors(upstreamStruct.cifText, values, paintOpts)
+        : undefined;
+      const {
+        collection: _dropCollection,
+        representativeSelection: _dropRep,
+        trajectoryPdb: _dropTrajPdb,
+        trajectoryFrameCount: _dropTrajCount,
+        ...baseStruct
+      } = upstreamStruct;
+      paintedStruct = {
+        ...baseStruct,
+        id: makeDerivedArtifactId('ct-struct', meta, { values: f32List, unit, range }),
+        label: `${upstreamStruct.label} (${label})`,
+        sourceModelId: 'code-transform',
+        parentStructureId: upstreamStruct.id,
+        pdbText: paintedPdb,
+        ...(paintedCif ? { cifText: paintedCif } : {}),
+        bfactorSemantics,
+        provenance: {
+          ...(upstreamStruct.provenance ?? {}),
+          script: scriptProv,
+        },
+      };
+    }
+
+    return paintedStruct ? { track: outTrack, structure: paintedStruct } : { track: outTrack };
   }
 
   if (mode === 'assay') {
@@ -1283,6 +1327,48 @@ export function validateHydratedCodeTransformArtifact(
       columns,
       rows,
       ...(provenance ? { provenance } : {}),
+    };
+  }
+
+  if (portName === 'structure' && kind === 'StructureArtifact') {
+    const MAX_HYDRATED_STRUCT_CHARS = 8 * 1024 * 1024;
+    if (
+      typeof raw.pdbText !== 'string' ||
+      raw.pdbText.length > MAX_HYDRATED_STRUCT_CHARS ||
+      (raw.cifText !== undefined &&
+        (typeof raw.cifText !== 'string' || raw.cifText.length > MAX_HYDRATED_STRUCT_CHARS)) ||
+      typeof raw.sequence !== 'string' ||
+      raw.sequence.length > 5000 ||
+      typeof raw.length !== 'number' ||
+      !Number.isFinite(raw.length) ||
+      raw.length < 0
+    ) {
+      throw new SandboxOutputValidationError('Hydrated StructureArtifact has invalid shape.');
+    }
+    const toFloat32 = (v: unknown): Float32Array => {
+      if (v instanceof Float32Array) return v;
+      if (Array.isArray(v)) {
+        const out = new Float32Array(v.length);
+        for (let i = 0; i < v.length; i++) {
+          const n = Number(v[i]);
+          out[i] = Number.isFinite(n) ? n : 0;
+        }
+        return out;
+      }
+      return new Float32Array(0);
+    };
+    const {
+      collection: _dropCollection,
+      representativeSelection: _dropRep,
+      trajectoryPdb: _dropTrajPdb,
+      trajectoryFrameCount: _dropTrajCount,
+      ...safeRaw
+    } = raw as unknown as StructureArtifact;
+    return {
+      ...safeRaw,
+      caCoords: toFloat32(raw.caCoords),
+      backbone4Coords: toFloat32(raw.backbone4Coords),
+      sourceModelId: 'code-transform',
     };
   }
 

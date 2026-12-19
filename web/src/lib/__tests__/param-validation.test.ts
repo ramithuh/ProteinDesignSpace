@@ -37,7 +37,8 @@ describe('parameter validation & numeric sanitization', () => {
     expect(sanitizeNumericDraft('1e5', true)).toBe('15');
     expect(sanitizeNumericDraft('0.15r', false)).toBe('0.15');
     expect(sanitizeNumericDraft('1.2.3', false)).toBe('1.23');
-    expect(sanitizeNumericDraft('-42', true)).toBe('42');
+    expect(sanitizeNumericDraft('-42', true)).toBe('-42');
+    expect(sanitizeNumericDraft('1.5', true)).toBe('1.5');
   });
 
   it('flags out-of-range numeric drafts while typing and clamps on commit', () => {

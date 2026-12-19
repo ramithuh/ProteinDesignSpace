@@ -86,31 +86,51 @@ export function resolveSequenceSetUnit(
  * Resolve the display length unit (`aa` | `nt` | `res`) for a `StructureArtifact`.
  */
 export function resolveStructureArtifactUnit(
-  struct: Pick<StructureArtifact, 'polymerType' | 'chainKinds' | 'diagnostics'> | null | undefined,
+  struct: Pick<StructureArtifact, 'polymerType' | 'chainKinds' | 'chainIds' | 'diagnostics'> | null | undefined,
 ): PolymerLengthUnit {
   if (!struct) return 'aa';
+  const diag = struct.diagnostics;
+  const nucChainSet = new Set<string>([
+    ...(diag?.rnaChains ?? []),
+    ...(diag?.dnaChains ?? []),
+    ...(diag?.nucleicAcidChains ?? []),
+  ]);
+  const hasDiagNucleic = Boolean(diag?.hasNucleicAcids) || nucChainSet.size > 0;
+
   if (struct.chainKinds && typeof struct.chainKinds === 'object') {
-    const kindValues = Object.values(struct.chainKinds);
-    if (kindValues.length > 0) {
+    const entries = Object.entries(struct.chainKinds);
+    if (entries.length > 0) {
+      const kindValues = entries.map(([, k]) => k);
       if (kindValues.every((k) => k === 'rna' || k === 'dna')) return 'nt';
-      if (kindValues.every((k) => k === 'protein')) return 'aa';
+      if (kindValues.every((k) => k === 'protein')) {
+        return hasDiagNucleic ? 'res' : 'aa';
+      }
       return 'res';
     }
   }
   if (struct.polymerType === 'rna' || struct.polymerType === 'dna') return 'nt';
-  if (struct.polymerType === 'mixed') {
-    const diag = struct.diagnostics;
-    const nucChainCount = (diag?.rnaChains?.length ?? 0) + (diag?.dnaChains?.length ?? 0);
-    if (diag && diag.chainCount > 0 && nucChainCount === diag.chainCount) return 'nt';
+
+  // When `chainIds` are known, check whether any parsed chain is non-nucleic (protein).
+  if (Array.isArray(struct.chainIds) && struct.chainIds.length > 0 && hasDiagNucleic) {
+    const parsedChains = new Set(struct.chainIds);
+    const proteinChainCount = [...parsedChains].filter((c) => !nucChainSet.has(c)).length;
+    if (proteinChainCount === 0) return 'nt';
     return 'res';
   }
-  const diag = struct.diagnostics;
-  if (diag) {
-    const nucChainCount = (diag.rnaChains?.length ?? 0) + (diag.dnaChains?.length ?? 0);
-    if (nucChainCount > 0) {
-      if (diag.chainCount > 0 && nucChainCount === diag.chainCount) return 'nt';
-      if (diag.chainCount > nucChainCount) return 'res';
-    }
+
+  if (struct.polymerType === 'mixed') {
+    const proteinResidues = (diag?.chainLengths ?? []).reduce((a, b) => a + b, 0);
+    if (diag && diag.chainCount === 0 && proteinResidues === 0 && hasDiagNucleic) return 'nt';
+    return 'res';
+  }
+
+  if (diag && hasDiagNucleic) {
+    // Note: default `parseStructureText` counts protein chains/residues in `diag.chainCount` /
+    // `diag.chainLengths`, so `diag.chainCount === nucChainSet.size` on a 1-protein + 1-RNA
+    // complex (e.g. 9RVP) indicates a MIXED protein+nucleic complex, NOT nucleic-only!
+    const proteinResidues = (diag.chainLengths ?? []).reduce((a, b) => a + b, 0);
+    if (diag.chainCount === 0 && proteinResidues === 0) return 'nt';
+    return 'res';
   }
   return 'aa';
 }

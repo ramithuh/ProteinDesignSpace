@@ -9,7 +9,7 @@
 // falling back to the CPU denoiser when WebGPU is unavailable or its device is lost.
 // Wrapped in Layer 1 `createWorkerHarness()`.
 
-import { evictCachedUrls, makeCachedFetch } from '$lib/engine/opfs-cache';
+import { evictCachedUrls, isWeightIntegrityError, makeCachedFetch } from '$lib/engine/opfs-cache';
 import {
   createDeviceLostGuard,
   isWebGpuDeviceLostError,
@@ -162,10 +162,8 @@ async function ensureWeights(
 
   const loadOnce = async (retried: boolean): Promise<WeightBundle> => {
     const fetchedUrls: string[] = [];
-    let anyFromCache = false;
-    const cachedFetch = makeCachedFetch((url, fromCache) => {
+    const cachedFetch = makeCachedFetch((url) => {
       fetchedUrls.push(url);
-      if (fromCache) anyFromCache = true;
     });
     const read = async (name: string): Promise<Uint8Array> => {
       const url = `${baseUrl}/${name}`;
@@ -205,14 +203,7 @@ async function ensureWeights(
       });
       return loaded as WeightBundle;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (
-        !retried &&
-        anyFromCache &&
-        fetchedUrls.length > 0 &&
-        (err instanceof SyntaxError ||
-          /digest|checksum|sha-?256|truncated|manifest|mismatch|json|unexpected token/i.test(msg))
-      ) {
+      if (!retried && fetchedUrls.length > 0 && isWeightIntegrityError(err)) {
         await evictCachedUrls(fetchedUrls);
         return await loadOnce(true);
       }
@@ -394,7 +385,20 @@ createWorkerHarness({
         fallbackReason = isWebGpuDeviceLostError(err) ? 'device-lost' : 'unavailable';
         console.warn(`[artios-backbone] WebGPU unavailable (${msg}); falling back to CPU denoiser.`);
         warnings.push(`WebGPU unavailable for ArtiosBackbone (${msg}); running the CPU JS denoiser.`);
+        ctx.progress(
+          'infer',
+          0.51,
+          `WebGPU unavailable (${msg}); running ArtiosBackbone on CPU fallback...`,
+          { executionBackend: 'cpu-fallback' },
+        );
       }
+    } else {
+      ctx.progress(
+        'infer',
+        0.51,
+        'WebGPU unavailable; running ArtiosBackbone on CPU fallback...',
+        { executionBackend: 'cpu-fallback' },
+      );
     }
 
     const gpuDenoise: ArtiosDenoiser = async (xNoisy, tHat, prevPred) => {
@@ -456,6 +460,7 @@ createWorkerHarness({
                     backend === 'cpu' ? ' (CPU fallback)' : ''
                   }`
                 : `ArtiosBackbone · step ${step}/${options.numSteps}${backend === 'cpu' ? ' (CPU fallback)' : ''}`,
+              backend === 'cpu' ? { executionBackend: 'cpu-fallback' } : { executionBackend: 'webgpu' },
             );
           },
         });
@@ -467,6 +472,12 @@ createWorkerHarness({
         backend = 'cpu';
         fallbackReason = 'device-lost';
         warnings.push('ArtiosBackbone lost its WebGPU device twice; the remaining designs ran on the CPU denoiser.');
+        ctx.progress(
+          'infer',
+          Math.min(0.98, sampleBase + (done / options.numDesigns) * sampleSpan),
+          'ArtiosBackbone WebGPU device lost; continuing on CPU fallback...',
+          { executionBackend: 'cpu-fallback' },
+        );
         continue;
       }
 

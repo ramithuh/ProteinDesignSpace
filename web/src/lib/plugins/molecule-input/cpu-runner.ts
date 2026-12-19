@@ -86,6 +86,41 @@ function inspectXyzFrame(frame: string, idx: number): SmallMoleculeItem {
   };
 }
 
+export function formatCcdDisplayName(ccd: string, rawName: string, maxLen = 40): string {
+  const clean = rawName.trim().replace(/\s+/g, ' ');
+  if (!clean) return ccd;
+  if (clean.length <= maxLen) return `${ccd} (${clean})`;
+  const limit = Math.max(8, maxLen - 1);
+  const head = clean.slice(0, limit);
+  // Prefer breaking at a delimiter boundary in the second half so we never chop mid-token
+  let cut = -1;
+  for (let i = head.length - 1; i >= Math.floor(limit * 0.5); i--) {
+    const ch = head[i];
+    if (ch === ' ' || ch === '-' || ch === ',' || ch === ')' || ch === ']') {
+      cut = ch === ')' || ch === ']' ? i + 1 : i;
+      break;
+    }
+  }
+  let clipped = (cut > 0 ? head.slice(0, cut) : head).replace(/[\s,\-([:]+$/g, '');
+  // Avoid leaving an unclosed trailing bracket/paren fragment (e.g. "-N-[4-M")
+  const openParens = (clipped.match(/\(/g) ?? []).length - (clipped.match(/\)/g) ?? []).length;
+  const openBrackets = (clipped.match(/\[/g) ?? []).length - (clipped.match(/\]/g) ?? []).length;
+  if (openBrackets > 0) {
+    const lastBracket = clipped.lastIndexOf('[');
+    if (lastBracket >= Math.floor(limit * 0.4)) {
+      clipped = clipped.slice(0, lastBracket).replace(/[\s,\-([:]+$/g, '');
+    }
+  }
+  if (openParens > 0) {
+    const lastParen = clipped.lastIndexOf('(');
+    if (lastParen >= Math.floor(limit * 0.4)) {
+      clipped = clipped.slice(0, lastParen).replace(/[\s,\-([:]+$/g, '');
+    }
+  }
+  if (!clipped) clipped = head.trim();
+  return `${ccd} (${clipped}…)`;
+}
+
 export async function fetchRcsbCcdMolecule(
   ccdRaw: string,
   signal?: AbortSignal,
@@ -128,7 +163,7 @@ export async function fetchRcsbCcdMolecule(
         }>;
       };
       if (json.chem_comp?.name) {
-        name = `${ccd} (${json.chem_comp.name.slice(0, 40)})`;
+        name = formatCcdDisplayName(ccd, json.chem_comp.name, 40);
       }
       const descList = Array.isArray(json.pdbx_chem_comp_descriptor)
         ? json.pdbx_chem_comp_descriptor

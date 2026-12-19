@@ -5,7 +5,7 @@
 // or sequence-only mode, and paints dynamics probabilities onto 3D B-factors.
 // Wrapped in Layer 1 `createWorkerHarness()` for standardized lifecycle, progress, and disposal.
 
-import { evictCachedUrls, makeCachedFetch } from '$lib/engine/opfs-cache';
+import { evictCachedUrls, isWeightIntegrityError, makeCachedFetch } from '$lib/engine/opfs-cache';
 import { requestResilientWebGpuDevice } from '$lib/engine/webgpu-device';
 import {
   extractDyna1Backbone3Coords,
@@ -117,10 +117,8 @@ async function ensureEngine(ctx: WorkerRunContext, precision: Precision) {
 
   const loadOnce = async (retried: boolean) => {
     const fetchedUrls: string[] = [];
-    let anyFromCache = false;
-    const cachedFetch = makeCachedFetch((u, fromCache) => {
+    const cachedFetch = makeCachedFetch((u) => {
       fetchedUrls.push(u);
-      if (fromCache) anyFromCache = true;
     });
 
     ctx.progress('weights', 0.05, `Fetching Dyna-1 (${precision.toUpperCase()}) weights...`);
@@ -157,13 +155,7 @@ async function ensureEngine(ctx: WorkerRunContext, precision: Precision) {
         },
       });
     } catch (err) {
-      const errMsg = err instanceof Error ? err.message : String(err);
-      if (
-        !retried &&
-        anyFromCache &&
-        fetchedUrls.length > 0 &&
-        /integrity|sha-?256|manifest|mismatch/i.test(errMsg)
-      ) {
+      if (!retried && fetchedUrls.length > 0 && isWeightIntegrityError(err)) {
         await evictCachedUrls(fetchedUrls);
         return await loadOnce(true);
       }

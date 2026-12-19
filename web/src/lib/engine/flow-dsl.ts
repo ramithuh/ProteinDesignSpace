@@ -373,11 +373,14 @@ export interface FlowParseResult {
   nodes: LinkNodeSummary[];
   edges: LinkEdgeSummary[];
   errors: FlowValidationError[];
+  warnings?: FlowValidationError[];
 }
 
 export interface FlowParseOptions {
   catalog?: FlowCatalogHooks;
   requireRunnable?: boolean;
+  /** Reject unknown parameter keys with `UNKNOWN_PARAM` errors instead of stripping them with warnings (default: false). */
+  strictParams?: boolean;
   id?: string;
   name?: string;
 }
@@ -1237,11 +1240,20 @@ export function validateGraphEdge(
           safeCrossParams[k] = v;
         }
       }
+      // In non-runnable WIP mode (e.g. browser ?flow= loading), allow BioEmu2 MD propagation
+      // without a wired starting structure yet while still validating all other localfold-af2 params.
+      const isWipBioemu2Propagation =
+        !requireRunnable &&
+        node.adapterId === 'localfold-af2' &&
+        safeStr(safeCrossParams.model).trim() === 'bioemu2' &&
+        safeStr(safeCrossParams.bioemu2Mode).trim() === 'propagation';
+      const crossCtx = requireRunnable
+        ? { connectedInputs }
+        : isWipBioemu2Propagation
+          ? { connectedInputs: new Set<string>([...connectedInputs, 'template']) }
+          : undefined;
       try {
-        const crossErrs = manifest.crossValidate(
-          safeCrossParams,
-          requireRunnable ? { connectedInputs } : undefined,
-        );
+        const crossErrs = manifest.crossValidate(safeCrossParams, crossCtx);
         for (const msg of crossErrs) {
           errors.push({ code: 'CROSS_VALIDATION_ERROR', message: msg, nodeId: node.id });
         }
@@ -2051,9 +2063,153 @@ function coerceParamValue(
     }
     return rawVal;
   }
+  if (key === 'autoSeededLength' && rawVal !== '') {
+    const n = Number(rawVal);
+    return Number.isFinite(n) ? n : rawVal;
+  }
   if (rawVal === 'true') return true;
   if (rawVal === 'false') return false;
   return rawVal;
+}
+
+const UI_TRACKING_PARAM_KEYS: readonly string[] = [
+  'autoSeededBenchmarkId',
+  'autoSeededFromBenchmark',
+  'autoSeededLength',
+  'userEditedTask',
+  'userEditedLength',
+];
+
+const INTERNAL_PARAM_KEYS_BY_ADAPTER: Record<string, readonly string[]> = {
+  'pdb-input': ['missingUpload', 'expectedPdbSha256', 'expectedFilename'],
+  'localfold-af2': ['missingTemplateUpload', 'expectedTemplateSha256', 'expectedTemplateFilename'],
+  'code-transform': ['missingScript', 'expectedScriptSha256'],
+};
+
+const PER_ADAPTER_PARAM_HINTS: Record<string, Record<string, string>> = {
+  'pdb-input': { id: 'pdbId', pdb: 'pdbId', uniprot: 'uniprotId', crop: 'cropSegments' },
+  'web-protein-mpnn': { n: 'numSequences', num: 'numSequences', seqs: 'numSequences', temp: 'temperature' },
+  ligandmpnn: { n: 'numSequences', num: 'numSequences', seqs: 'numSequences', temp: 'temperature' },
+  lasermpnn: { n: 'numSequences', num: 'numSequences', seqs: 'numSequences', temp: 'temperature' },
+  'artios-potts': { n: 'numSequences', num: 'numSequences', seqs: 'numSequences', temp: 'temperature' },
+  'proton-pottsmpnn': { n: 'numSequences', num: 'numSequences', seqs: 'numSequences', temp: 'temperature' },
+  'antifold-esmif1': { n: 'numSequences', num: 'numSequences', seqs: 'numSequences', temp: 'temperature' },
+  'localfold-af2': { n: 'numSamples', numModes: 'numSamples', samples: 'numSamples', msa: 'msaMode' },
+  gnina: { n: 'numModes', modes: 'numModes' },
+  'stab-ddg': { mut: 'mutations', muts: 'mutations', samples: 'mcSamples' },
+  'admet-ai': { smi: 'smiles', molecule: 'smiles', category: 'categoryFilter' },
+  'sequence-input': { seq: 'sequence', fasta: 'sequence' },
+  'molecule-input': { ccd: 'ccdCode', smi: 'smiles' },
+  'designability-scorer': { rmsd: 'scRmsdThreshold', plddt: 'plddtThreshold' },
+  'top-k-filter': { k: 'topK', top: 'topK', n: 'topK' },
+};
+
+const GENERATE_STAGE_PARAM_HINTS: Record<string, string> = {
+  n: 'numDesigns',
+  num: 'numDesigns',
+  designs: 'numDesigns',
+  len: 'length',
+};
+
+function getAllowedParamKeysForManifest(
+  manifest: AdapterManifest,
+  catalog?: FlowCatalogHooks,
+): Set<string> {
+  const allowed = new Set<string>(['unresolvedImportIssues']);
+  if (manifest.modeParamKey) allowed.add(manifest.modeParamKey);
+  for (const field of manifest.paramSchema ?? []) {
+    allowed.add(field.key);
+  }
+  for (const k of Object.keys(defaultParamsForAdapterEdge(manifest.id, catalog))) {
+    allowed.add(k);
+  }
+  const internal = INTERNAL_PARAM_KEYS_BY_ADAPTER[manifest.id];
+  if (internal) {
+    for (const k of internal) allowed.add(k);
+  }
+  if (manifest.stage === 'generate') {
+    for (const k of UI_TRACKING_PARAM_KEYS) allowed.add(k);
+  }
+  return allowed;
+}
+
+function levenshteinDistance(a: string, b: string): number {
+  const m = a.length;
+  const n = b.length;
+  if (m === 0) return n;
+  if (n === 0) return m;
+  let prev = new Array<number>(n + 1);
+  let curr = new Array<number>(n + 1);
+  for (let j = 0; j <= n; j++) prev[j] = j;
+  for (let i = 1; i <= m; i++) {
+    curr[0] = i;
+    for (let j = 1; j <= n; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+    }
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+  }
+  return prev[n];
+}
+
+function suggestParamKey(unknownKey: string, manifest: AdapterManifest): string | null {
+  const candidates = (manifest.paramSchema ?? []).map((f) => f.key);
+  if (candidates.length === 0) return null;
+  const candidateSet = new Set(candidates);
+  const lower = unknownKey.toLowerCase();
+
+  const adapterHints = PER_ADAPTER_PARAM_HINTS[manifest.id];
+  if (adapterHints) {
+    for (const [hintKey, target] of Object.entries(adapterHints)) {
+      if (hintKey.toLowerCase() === lower && candidateSet.has(target)) return target;
+    }
+  }
+  if (manifest.stage === 'generate') {
+    for (const [hintKey, target] of Object.entries(GENERATE_STAGE_PARAM_HINTS)) {
+      if (hintKey.toLowerCase() === lower && candidateSet.has(target)) return target;
+    }
+  }
+
+  // Exact case-insensitive match
+  for (const cand of candidates) {
+    if (cand.toLowerCase() === lower) return cand;
+  }
+
+  // Edit-distance / substring match
+  let bestCand: string | null = null;
+  let bestDist = Infinity;
+  const maxDist = Math.max(2, Math.floor(Math.max(unknownKey.length, 4) * 0.45));
+  for (const cand of candidates) {
+    const cLower = cand.toLowerCase();
+    const dist = levenshteinDistance(lower, cLower);
+    if (dist <= maxDist && dist < bestDist) {
+      bestDist = dist;
+      bestCand = cand;
+    }
+  }
+  if (bestCand) return bestCand;
+
+  if (lower.length >= 3) {
+    const subMatch = candidates.find((c) => c.toLowerCase().includes(lower) || lower.includes(c.toLowerCase()));
+    if (subMatch) return subMatch;
+  }
+  return null;
+}
+
+function formatUnknownParamMessage(rawKey: string, manifest: AdapterManifest): string {
+  const suggestion = suggestParamKey(rawKey, manifest);
+  if (suggestion) {
+    return `Unknown parameter "${rawKey}" on "${manifest.id}". Did you mean "${suggestion}"?`;
+  }
+  const validKeys = (manifest.paramSchema ?? []).map((f) => f.key);
+  if (validKeys.length > 0) {
+    const preview = validKeys.slice(0, 8).join(', ');
+    const suffix = validKeys.length > 8 ? ', …' : '';
+    return `Unknown parameter "${rawKey}" on "${manifest.id}". Valid parameters include: ${preview}${suffix}.`;
+  }
+  return `Unknown parameter "${rawKey}" on "${manifest.id}".`;
 }
 
 function buildParamsAndLabel(
@@ -2061,16 +2217,26 @@ function buildParamsAndLabel(
   presetParams: Record<string, unknown> | undefined,
   rawParams: Array<{ key: string; rawVal: string }>,
   catalog?: FlowCatalogHooks,
-): { params: Record<string, unknown>; label?: string; explicitKeys: Set<string>; errors: FlowValidationError[] } {
+  strictParams = false,
+): {
+  params: Record<string, unknown>;
+  label?: string;
+  explicitKeys: Set<string>;
+  errors: FlowValidationError[];
+  warnings: FlowValidationError[];
+} {
   const params: Record<string, unknown> = {
     ...defaultParamsForAdapterEdge(manifest.id, catalog),
     ...(presetParams ?? {}),
   };
   const explicitKeys = new Set<string>(Object.keys(presetParams ?? {}));
   const errors: FlowValidationError[] = [];
+  const warnings: FlowValidationError[] = [];
   let label: string | undefined;
 
   const hasFieldNamedMode = Boolean(manifest.paramSchema?.some((f) => f.key === 'mode'));
+  const allowedKeys = getAllowedParamKeysForManifest(manifest, catalog);
+  const yamlAliases = catalog?.yamlKeyAliases?.(manifest.id);
 
   for (const { key: rawKey, rawVal } of rawParams) {
     if (rawKey === '_label') {
@@ -2165,6 +2331,32 @@ function buildParamsAndLabel(
         key = 'omitAminoAcids';
       }
     }
+    if (yamlAliases && Object.hasOwn(yamlAliases, key)) {
+      key = yamlAliases[key];
+    }
+
+    if (FORBIDDEN_KEYS.has(key)) {
+      errors.push({
+        code: 'FORBIDDEN_PARAM_KEY',
+        message: `Forbidden parameter key "${rawKey}".`,
+        token: rawKey,
+      });
+      continue;
+    }
+
+    if (!allowedKeys.has(key)) {
+      const issue: FlowValidationError = {
+        code: 'UNKNOWN_PARAM',
+        message: formatUnknownParamMessage(rawKey, manifest),
+        token: rawKey,
+      };
+      if (strictParams) {
+        errors.push(issue);
+      } else {
+        warnings.push(issue);
+      }
+      continue;
+    }
 
     const val = coerceParamValue(manifest, key, rawVal);
     params[key] = val;
@@ -2234,7 +2426,7 @@ function buildParamsAndLabel(
     params.capMode = 'fixed';
   }
 
-  return { params, label, explicitKeys, errors };
+  return { params, label, explicitKeys, errors, warnings };
 }
 
 function sanitizeNodeIdBase(token: string): string {
@@ -2532,6 +2724,8 @@ export function parseFlowDsl(dsl: string, opts: FlowParseOptions = {}): FlowPars
   const explicitIdNodes = new Set<string>();
   const edges: WorkflowEdge[] = [];
   const errors: FlowValidationError[] = [];
+  const warnings: FlowValidationError[] = [];
+  const strictParams = opts.strictParams === true;
 
   for (const stmt of statements) {
     const chain = splitEdgeChain(stmt);
@@ -2589,13 +2783,15 @@ export function parseFlowDsl(dsl: string, opts: FlowParseOptions = {}): FlowPars
           break;
         }
         const manifest = resolveManifest(resolved.adapterId, catalog)!;
-        const { params, label, explicitKeys, errors: paramErrs } = buildParamsAndLabel(
+        const { params, label, explicitKeys, errors: paramErrs, warnings: paramWarns } = buildParamsAndLabel(
           manifest,
           resolved.presetParams,
           parsed.rawParams,
           catalog,
+          strictParams,
         );
-        errors.push(...paramErrs);
+        errors.push(...paramErrs.map((e) => ({ ...e, nodeId: parsed.explicitId })));
+        warnings.push(...paramWarns.map((w) => ({ ...w, nodeId: parsed.explicitId })));
         curNode = {
           id: parsed.explicitId,
           adapterId: manifest.id,
@@ -2642,13 +2838,15 @@ export function parseFlowDsl(dsl: string, opts: FlowParseOptions = {}): FlowPars
               if (!exactExists && !inSpec?.multiple && occupied >= 1) {
                 const manifest = resolveManifest(resolved.adapterId, catalog)!;
                 const newId = allocateUniqueNodeId(parsed.refToken, existingNodeIds);
-                const { params, label, explicitKeys, errors: paramErrs } = buildParamsAndLabel(
+                const { params, label, explicitKeys, errors: paramErrs, warnings: paramWarns } = buildParamsAndLabel(
                   manifest,
                   resolved.presetParams,
                   [],
                   catalog,
+                  strictParams,
                 );
-                errors.push(...paramErrs);
+                errors.push(...paramErrs.map((e) => ({ ...e, nodeId: newId })));
+                warnings.push(...paramWarns.map((w) => ({ ...w, nodeId: newId })));
                 curNode = {
                   id: newId,
                   adapterId: manifest.id,
@@ -2678,13 +2876,15 @@ export function parseFlowDsl(dsl: string, opts: FlowParseOptions = {}): FlowPars
         } else if (resolved) {
           const manifest = resolveManifest(resolved.adapterId, catalog)!;
           const newId = allocateUniqueNodeId(parsed.refToken, existingNodeIds);
-          const { params, label, explicitKeys, errors: paramErrs } = buildParamsAndLabel(
+          const { params, label, explicitKeys, errors: paramErrs, warnings: paramWarns } = buildParamsAndLabel(
             manifest,
             resolved.presetParams,
             parsed.rawParams,
             catalog,
+            strictParams,
           );
-          errors.push(...paramErrs);
+          errors.push(...paramErrs.map((e) => ({ ...e, nodeId: newId })));
+          warnings.push(...paramWarns.map((w) => ({ ...w, nodeId: newId })));
           curNode = {
             id: newId,
             adapterId: manifest.id,
@@ -2810,6 +3010,7 @@ export function parseFlowDsl(dsl: string, opts: FlowParseOptions = {}): FlowPars
       nodes: summarizeNodes(nodes, catalog),
       edges: summarizeEdges(edges),
       errors: sanitizeFlowErrors(errors),
+      ...(warnings.length > 0 ? { warnings: sanitizeFlowErrors(warnings) } : {}),
     };
   }
 
@@ -2820,6 +3021,7 @@ export function parseFlowDsl(dsl: string, opts: FlowParseOptions = {}): FlowPars
     nodes: summarizeNodes(laidOut.nodes, catalog),
     edges: summarizeEdges(laidOut.edges),
     errors: [],
+    ...(warnings.length > 0 ? { warnings: sanitizeFlowErrors(warnings) } : {}),
   };
 }
 
@@ -3745,7 +3947,13 @@ export async function encodeCompactShareQuery(
         const n = graph.nodes[i];
         const baseN = preset.graph.nodes[i];
         const laidN = presetBaseline.nodes[i];
-        const { diff, strippedPdb: s } = diffParamsEdge(n.adapterId, n.params, baseN.params, true, catalog);
+        const mergedBaseParams: Record<string, unknown> = {
+          ...defaultParamsForAdapterEdge(n.adapterId, catalog),
+        };
+        for (const [k, v] of Object.entries(baseN.params ?? {})) {
+          if (v !== undefined) mergedBaseParams[k] = v;
+        }
+        const { diff, strippedPdb: s } = diffParamsEdge(n.adapterId, n.params, mergedBaseParams, true, catalog);
         if (s) presetStripped = true;
         for (const [k, v] of Object.entries(diff)) {
           qs.set(`${n.id}.${k}`, typeof v === 'string' ? v : JSON.stringify(v));
@@ -3857,6 +4065,8 @@ export async function decodeWorkflowQuery(
     const byId = new Map(g.nodes.map((n) => [n.id, n]));
     const nodesWithCap = new Set<string>();
     const nodesWithMaxSeq = new Set<string>();
+    const presetParamErrors: FlowValidationError[] = [];
+    const presetParamWarnings: FlowValidationError[] = [];
     for (const [k, v] of qs.entries()) {
       if (k === 'p' || k === 'v') continue;
       const dot = k.lastIndexOf('.');
@@ -3865,7 +4075,19 @@ export async function decodeWorkflowQuery(
       const paramKey = k.slice(dot + 1);
       if (FORBIDDEN_KEYS.has(paramKey)) continue;
       const node = byId.get(nodeId);
-      if (!node) continue;
+      if (!node) {
+        const issue: FlowValidationError = {
+          code: 'UNKNOWN_NODE',
+          message: `Unknown node "${nodeId}" in preset "${preset.id}". Valid node IDs: ${[...byId.keys()].join(', ')}.`,
+          token: nodeId,
+        };
+        if (opts.strictParams) {
+          presetParamErrors.push(issue);
+        } else {
+          presetParamWarnings.push(issue);
+        }
+        continue;
+      }
       if (paramKey === 'capMode') nodesWithCap.add(nodeId);
       if (paramKey === 'maxSequences') nodesWithMaxSeq.add(nodeId);
       if (paramKey === '_label') {
@@ -3881,6 +4103,21 @@ export async function decodeWorkflowQuery(
       }
       const manifest = resolveManifest(node.adapterId, catalog);
       if (manifest) {
+        const allowedKeys = getAllowedParamKeysForManifest(manifest, catalog);
+        if (!allowedKeys.has(paramKey)) {
+          const issue: FlowValidationError = {
+            code: 'UNKNOWN_PARAM',
+            message: formatUnknownParamMessage(paramKey, manifest),
+            token: paramKey,
+            nodeId,
+          };
+          if (opts.strictParams) {
+            presetParamErrors.push(issue);
+          } else {
+            presetParamWarnings.push(issue);
+          }
+          continue;
+        }
         node.params[paramKey] = coerceParamValue(manifest, paramKey, v);
       } else {
         node.params[paramKey] = v;
@@ -3894,12 +4131,26 @@ export async function decodeWorkflowQuery(
         }
       }
     }
-    const errs = validateGraphEdge(g, { requireRunnable: false, catalog });
+    const errs = [...presetParamErrors, ...validateGraphEdge(g, { requireRunnable: false, catalog })];
     if (errs.length > 0) {
-      return { ok: false, graph: null, nodes: summarizeNodes(g.nodes, catalog), edges: summarizeEdges(g.edges), errors: sanitizeFlowErrors(errs) };
+      return {
+        ok: false,
+        graph: null,
+        nodes: summarizeNodes(g.nodes, catalog),
+        edges: summarizeEdges(g.edges),
+        errors: sanitizeFlowErrors(errs),
+        ...(presetParamWarnings.length > 0 ? { warnings: sanitizeFlowErrors(presetParamWarnings) } : {}),
+      };
     }
     const laidOut = g.nodes.some((n) => !n.position) ? autoLayoutGraphEdge(g, catalog) : g;
-    return { ok: true, graph: laidOut, nodes: summarizeNodes(laidOut.nodes, catalog), edges: summarizeEdges(laidOut.edges), errors: [] };
+    return {
+      ok: true,
+      graph: laidOut,
+      nodes: summarizeNodes(laidOut.nodes, catalog),
+      edges: summarizeEdges(laidOut.edges),
+      errors: [],
+      ...(presetParamWarnings.length > 0 ? { warnings: sanitizeFlowErrors(presetParamWarnings) } : {}),
+    };
   }
   if (qs.has('g')) {
     const rawG = (qs.get('g') ?? '')

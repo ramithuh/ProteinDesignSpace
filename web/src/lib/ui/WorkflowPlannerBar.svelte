@@ -129,8 +129,22 @@
   let isMultiline = $state(false);
   let textareaEl: HTMLTextAreaElement | null = $state(null);
   let infoWrapEl: HTMLDivElement | null = $state(null);
+  let chipRowEl: HTMLDivElement | null = $state(null);
+  let chipCanScrollLeft = $state(false);
+  let chipCanScrollRight = $state(false);
   let abortCtrl: AbortController | null = null;
   let cooldownTimer: ReturnType<typeof setInterval> | null = null;
+
+  function updateChipScrollMask() {
+    const el = chipRowEl;
+    if (!el) {
+      chipCanScrollLeft = false;
+      chipCanScrollRight = false;
+      return;
+    }
+    chipCanScrollLeft = el.scrollLeft > 4;
+    chipCanScrollRight = el.scrollLeft + el.clientWidth < el.scrollWidth - 4;
+  }
 
   let trimmedPrompt = $derived(prompt.trim());
   let canSubmit = $derived(
@@ -157,6 +171,18 @@
 
   $effect(() => {
     onPromptStateChange?.(trimmedPrompt.length > 0, loading);
+  });
+
+  $effect(() => {
+    void showExamples;
+    void examples;
+    const el = chipRowEl;
+    if (!el) return;
+    void tick().then(() => updateChipScrollMask());
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => updateChipScrollMask());
+    ro.observe(el);
+    return () => ro.disconnect();
   });
 
   function clearCooldown() {
@@ -473,7 +499,15 @@
       {/if}
     </div>
   {:else if showExamples}
-    <div class="above-strip chip-row" role="list" aria-label="Example workflow prompts">
+    <div
+      bind:this={chipRowEl}
+      class="above-strip chip-row"
+      class:fade-left={chipCanScrollLeft}
+      class:fade-right={chipCanScrollRight}
+      role="list"
+      aria-label="Example workflow prompts"
+      onscroll={updateChipScrollMask}
+    >
       {#each examples as ex (ex.id)}
         <button
           type="button"
@@ -736,7 +770,7 @@
     left: 50%;
     bottom: calc(100% + 22px);
     transform: translateX(-50%);
-    max-width: min(760px, calc(100vw - 24px));
+    max-width: min(calc(100% - 16px), calc(100vw - 128px));
     z-index: 3;
     animation: strip-float-in 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
   }
@@ -755,11 +789,39 @@
     display: flex;
     align-items: center;
     gap: 8px;
+    width: max-content;
+    max-width: min(calc(100% - 28px), calc(100vw - 128px));
     overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scroll-behavior: smooth;
     scrollbar-width: none;
-    padding: 4px 4px;
+    padding: 4px 12px 4px 4px;
     margin: -4px 0;
     white-space: nowrap;
+  }
+  .chip-row.fade-right {
+    -webkit-mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 28px), transparent 100%);
+    mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 28px), transparent 100%);
+  }
+  .chip-row.fade-left {
+    -webkit-mask-image: linear-gradient(to right, transparent 0, #000 22px, #000 100%);
+    mask-image: linear-gradient(to right, transparent 0, #000 22px, #000 100%);
+  }
+  .chip-row.fade-left.fade-right {
+    -webkit-mask-image: linear-gradient(
+      to right,
+      transparent 0,
+      #000 22px,
+      #000 calc(100% - 28px),
+      transparent 100%
+    );
+    mask-image: linear-gradient(
+      to right,
+      transparent 0,
+      #000 22px,
+      #000 calc(100% - 28px),
+      transparent 100%
+    );
   }
   .chip-row::-webkit-scrollbar {
     display: none;

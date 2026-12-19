@@ -50,6 +50,7 @@ import type {
   DesignabilityMetrics,
   FoldedStructure,
   MutationMatrixArtifact,
+  PropertyTableArtifact,
   ResidueTrackArtifact,
   SequenceSet,
   StructureArtifact,
@@ -159,7 +160,7 @@ export interface CompareBranchSummary {
   colorHex: number;
   hasOutputs: boolean;
   has3D: boolean;
-  kind: 'metrics' | 'fold' | 'structure' | 'sequence' | 'none';
+  kind: 'metrics' | 'fold' | 'structure' | 'sequence' | 'track' | 'table' | 'none';
   structureId: string | null;
   designedPdb: string | null;
   pdbText: string | null;
@@ -179,6 +180,8 @@ export interface CompareBranchSummary {
   parentStructureId?: string | null;
   /** Per-residue 1D track emitted by the same node (ResidueTrack, or MutationMatrix mean per position). */
   residueTrack?: ResidueTrackArtifact | null;
+  /** Tabular property/assay output emitted by the same node (e.g. code-transform assay, StaB-ddG, AIMNet2, ADMET-AI). */
+  propertyTable?: PropertyTableArtifact | null;
   atomGranularity?: AtomGranularity | null;
   /** Chain IDs parsed from the rendered text (cifText || pdbText). */
   renderedChainIds?: string[] | null;
@@ -190,6 +193,8 @@ export interface CompareBranchSummary {
   length: number | null;
   sequenceId: string | null;
   candidateKey?: string | null;
+  /** Branch-local candidate / artifact identifier (kept separate from shared `candidateKey` pairing key). */
+  branchCandidateLabel?: string | null;
   missingSelectedCandidate?: boolean;
   rankingPolicy?: string;
   branchRank?: number | null;
@@ -1186,7 +1191,7 @@ function wrapMeanPerPositionTrack(mm: MutationMatrixArtifact): ResidueTrackArtif
  */
 function resolveBranchResidueTrack(
   values: readonly CanonicalArtifact[],
-  expected: { length: number; sequence?: string | null },
+  expected?: { length: number; sequence?: string | null },
 ): ResidueTrackArtifact | null {
   const mm = values.find((a): a is MutationMatrixArtifact => a.kind === 'MutationMatrix');
   const track = values.find((a): a is ResidueTrackArtifact => a.kind === 'ResidueTrack');
@@ -1199,7 +1204,9 @@ function resolveBranchResidueTrack(
   } else if (mm && hasMean) {
     chosen = wrapMeanPerPositionTrack(mm);
   }
-  if (!chosen || expected.length <= 0 || chosen.values.length !== expected.length) return null;
+  if (!chosen || chosen.values.length === 0) return null;
+  if (!expected) return chosen;
+  if (expected.length <= 0 || chosen.values.length !== expected.length) return null;
   const expSeq = (expected.sequence ?? '').trim().toUpperCase();
   const trackSeq = (chosen.residues ?? '').trim().toUpperCase();
   if (expSeq && trackSeq && trackSeq.length === expSeq.length && trackSeq !== expSeq) return null;
@@ -1249,6 +1256,7 @@ function extractBranch(
     bfactorSemantics: null,
     parentStructureId: null,
     residueTrack: null,
+    propertyTable: null,
     atomGranularity: null,
     renderedChainIds: null,
     ligandNames: null,
@@ -1257,6 +1265,7 @@ function extractBranch(
     length: null,
     sequenceId: null,
     candidateKey: overrideSelection?.candidateKey ?? null,
+    branchCandidateLabel: null,
     missingSelectedCandidate: Boolean(overrideSelection?.missing),
     branchRank: null,
     candidateCount: 0,
@@ -1289,6 +1298,8 @@ function extractBranch(
   if (!outs) return empty;
   const values = Object.values(outs);
   if (values.length === 0) return empty;
+  const propertyTableArt =
+    values.find((a): a is PropertyTableArtifact => a.kind === 'PropertyTable') ?? null;
 
   const metrics = values.find((a): a is DesignabilityMetrics => a.kind === 'DesignabilityMetrics');
   if (metrics && metrics.rows.length > 0) {
@@ -1343,6 +1354,8 @@ function extractBranch(
       length: parsed.nResidues,
       sequenceId: row.sequenceId,
       candidateKey: row.candidateKey ?? row.sequenceId,
+      branchCandidateLabel: row.candidateKey ?? row.sequenceId,
+      propertyTable: propertyTableArt,
       missingSelectedCandidate: false,
       rankingPolicy: 'lowest-scRmsd',
       branchRank: idx + 1,
@@ -1453,6 +1466,8 @@ function extractBranch(
       length: parsed.nResidues,
       sequenceId: f.sequenceId,
       candidateKey: f.key ?? f.sequenceId,
+      branchCandidateLabel: f.key ?? f.sequenceId,
+      propertyTable: propertyTableArt,
       missingSelectedCandidate: false,
       rankingPolicy,
       branchRank,
@@ -1518,6 +1533,8 @@ function extractBranch(
         length: parsed.nResidues,
         sequenceId: frame?.key ?? traj.label ?? traj.id,
         candidateKey: frame?.key ?? traj.id,
+        branchCandidateLabel: frame?.key ?? traj.label ?? traj.id,
+        propertyTable: propertyTableArt,
         missingSelectedCandidate: false,
         rankingPolicy: 'ordered-frames',
         branchRank: idx + 1,
@@ -1636,10 +1653,12 @@ function extractBranch(
         bfactorSemantics: selectedStruct.bfactorSemantics ?? null,
         parentStructureId: selectedStruct.parentStructureId ?? null,
         residueTrack,
+        propertyTable: propertyTableArt,
         atomGranularity: selectedStruct.atomGranularity ?? inferredGranularity,
         length: selectedStruct.length,
         sequenceId: selectedStruct.label,
         candidateKey: overrideSelection?.candidateKey ?? structureItemKey(selectedStruct, idx),
+        branchCandidateLabel: structureItemKey(selectedStruct, idx),
         missingSelectedCandidate: false,
         rankingPolicy,
         ...(collectionKind ? { collectionKind } : {}),
@@ -1710,6 +1729,8 @@ function extractBranch(
       length: trimmedCandSeq.length,
       sequenceId: cand.id,
       candidateKey: candKey,
+      branchCandidateLabel: candKey,
+      propertyTable: propertyTableArt,
       missingSelectedCandidate: false,
       rankingPolicy: 'sequence-score',
       branchRank: idx + 1,
@@ -1726,6 +1747,51 @@ function extractBranch(
         length: trimmedCandSeq.length,
         sequence: trimmedCandSeq,
       }),
+    };
+  }
+
+  const standaloneTrack = resolveBranchResidueTrack(values);
+  if (standaloneTrack && standaloneTrack.values.length > 0) {
+    const trackLabel = standaloneTrack.label ?? standaloneTrack.quantity ?? standaloneTrack.id;
+    return {
+      ...empty,
+      hasOutputs: true,
+      has3D: false,
+      kind: 'track',
+      structureId: standaloneTrack.parentStructureId ?? null,
+      sequence: standaloneTrack.residues || null,
+      length: standaloneTrack.values.length,
+      sequenceId: trackLabel,
+      candidateKey: overrideSelection?.candidateKey ?? standaloneTrack.id,
+      branchCandidateLabel: trackLabel,
+      missingSelectedCandidate: false,
+      rankingPolicy: 'residue-track',
+      branchRank: 1,
+      candidateCount: 1,
+      selectedIndex: 0,
+      residueTrack: standaloneTrack,
+      propertyTable: propertyTableArt,
+    };
+  }
+
+  if (propertyTableArt) {
+    const tableLabel =
+      propertyTableArt.label ??
+      `${propertyTableArt.rows.length} row${propertyTableArt.rows.length === 1 ? '' : 's'}`;
+    return {
+      ...empty,
+      hasOutputs: true,
+      has3D: false,
+      kind: 'table',
+      sequenceId: tableLabel,
+      candidateKey: overrideSelection?.candidateKey ?? propertyTableArt.id,
+      branchCandidateLabel: tableLabel,
+      missingSelectedCandidate: false,
+      rankingPolicy: 'property-table',
+      branchRank: 1,
+      candidateCount: propertyTableArt.rows.length,
+      selectedIndex: 0,
+      propertyTable: propertyTableArt,
     };
   }
 

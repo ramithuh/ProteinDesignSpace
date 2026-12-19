@@ -90,6 +90,77 @@
   let trackBranches = $derived(
     branches.filter((b) => (b.residueTrack?.values?.length ?? 0) > 0),
   );
+  let tableBranches = $derived(
+    branches.filter((b) => Boolean(b.propertyTable && b.propertyTable.rows.length > 0)),
+  );
+  let joinedTableComparison = $derived.by(() => {
+    if (tableBranches.length === 0) return null;
+    const colMap = new Map<
+      string,
+      { key: string; label: string; type: 'classification' | 'regression' | 'metric'; units?: string }
+    >();
+    const rowOrder: Array<{ rowKey: string; label: string }> = [];
+    const seenRow = new Set<string>();
+    const valuesByRowAndBranch = new Map<string, Map<string, Record<string, number | null>>>();
+
+    for (const b of tableBranches) {
+      const tbl = b.propertyTable!;
+      for (const c of tbl.columns) {
+        if (!colMap.has(c.key)) {
+          colMap.set(c.key, { key: c.key, label: c.label, type: c.type, units: c.units });
+        }
+      }
+      for (const r of tbl.rows) {
+        const rk = r.id || r.label;
+        if (!seenRow.has(rk)) {
+          seenRow.add(rk);
+          rowOrder.push({ rowKey: rk, label: r.label || r.id });
+        }
+        let branchMap = valuesByRowAndBranch.get(rk);
+        if (!branchMap) {
+          branchMap = new Map();
+          valuesByRowAndBranch.set(rk, branchMap);
+        }
+        branchMap.set(b.nodeId, r.values);
+      }
+    }
+    const MAX_CMP_ROWS = 16;
+    const MAX_CMP_COLS = 16;
+    const allCols = [...colMap.values()];
+    return {
+      columns: allCols.slice(0, MAX_CMP_COLS),
+      totalColCount: allCols.length,
+      rows: rowOrder.slice(0, MAX_CMP_ROWS),
+      totalRowCount: rowOrder.length,
+      valuesByRowAndBranch,
+    };
+  });
+
+  function formatTableCellValue(
+    val: number | null | undefined,
+    col: { key: string; type: 'classification' | 'regression' | 'metric'; units?: string },
+  ): string {
+    if (val === null || val === undefined || !Number.isFinite(val)) return '—';
+    const key = col.key.toLowerCase();
+    const isBoolKey =
+      key === 'converged' ||
+      key === 'pass' ||
+      key === 'passed' ||
+      key === 'designable' ||
+      key.startsWith('is_') ||
+      key.startsWith('has_') ||
+      key.startsWith('pass_') ||
+      key.startsWith('gate_') ||
+      col.units?.toLowerCase() === 'bool';
+    if (isBoolKey && (val === 0 || val === 1)) {
+      return val >= 0.5 ? 'Yes' : 'No';
+    }
+    if (col.type === 'classification') return `${(val * 100).toFixed(1)}%`;
+    if (col.type === 'metric' && Number.isInteger(val)) return String(val);
+    if (Math.abs(val) >= 100) return val.toFixed(1);
+    if (Math.abs(val) >= 10) return val.toFixed(2);
+    return val.toFixed(3);
+  }
 
   function isFiniteNum(v: unknown): v is number {
     return typeof v === 'number' && Number.isFinite(v);
@@ -334,7 +405,7 @@
       : 'Chosen by lineage';
   }
 
-  let paeBranches = $derived(branches.filter((b) => b.pae !== null));
+  let paeBranches = $derived(branches.filter((b) => b.pae !== null && b.pae.length > 0));
 </script>
 
 <div class="cmp-panel">
@@ -536,13 +607,19 @@
                 {#if b.lineage?.via === 'lineage'}
                   <span class="lineage-chip" title={lineageChipTitle(b)}>↳ lineage</span>
                 {/if}
-              {:else if !b.has3D && b.kind !== 'sequence'}
+              {:else if !b.has3D && b.kind !== 'sequence' && b.kind !== 'track' && b.kind !== 'table'}
                 <span class="dim">No 3D</span>
               {:else}
-                <code class="mono-sm" title={b.candidateKey ?? b.sequenceId ?? ''}>
+                {@const ownLabel = b.branchCandidateLabel ?? b.sequenceId ?? b.candidateKey}
+                <code
+                  class="mono-sm"
+                  title={ownLabel && b.candidateKey && ownLabel !== b.candidateKey
+                    ? `${ownLabel} (paired: ${b.candidateKey})`
+                    : (ownLabel ?? '')}
+                >
                   {b.kind === 'structure' && b.candidateCount > 1
                     ? `Design ${b.selectedIndex + 1}`
-                    : (b.candidateKey ?? b.sequenceId ?? (b.length ? `${b.length} aa` : '—'))}
+                    : (ownLabel ?? (b.length ? `${b.length} aa` : '—'))}
                 </code>
                 {#if b.lineage?.via === 'lineage'}
                   <span class="lineage-chip" title={lineageChipTitle(b)}>↳ lineage</span>
@@ -904,6 +981,22 @@
           </tr>
         {/if}
 
+        {#if trackBranches.length > 0}
+          <tr>
+            <td class="m-k">Track (mean / range)</td>
+            {#each branches as b (b.nodeId)}
+              {@const s = b.residueTrack?.summary}
+              <td>
+                {#if s && isFiniteNum(s.mean)}
+                  {s.mean.toFixed(2)}{#if isFiniteNum(s.min) && isFiniteNum(s.max)} ({s.min.toFixed(2)}–{s.max.toFixed(2)}){/if}
+                {:else}
+                  <span class="dim">—</span>
+                {/if}
+              </td>
+            {/each}
+          </tr>
+        {/if}
+
         <tr>
           <td class="m-k">Length / R<sub>g</sub></td>
           {#each branches as b (b.nodeId)}
@@ -962,6 +1055,53 @@
             {#each primaryDiff.seqB.split('') as ch, idx (idx)}<span class:aa-diff={idx < primaryDiff.comparableLength ? mismatchSet.has(idx) : true} class:aa-same={idx < primaryDiff.comparableLength && !mismatchSet.has(idx)}>{ch}</span>{/each}
           </span>
         </div>
+      </div>
+    </div>
+  {/if}
+
+  {#if joinedTableComparison && joinedTableComparison.columns.length > 0}
+    <div class="prop-cmp-box" aria-label="Property table comparison">
+      <div class="prop-cmp-head">
+        <span>Property Table Comparison ({tableBranches.length} branch{tableBranches.length === 1 ? '' : 'es'})</span>
+        {#if joinedTableComparison.totalRowCount > joinedTableComparison.rows.length || joinedTableComparison.totalColCount > joinedTableComparison.columns.length}
+          <span class="dim">
+            Showing {joinedTableComparison.rows.length}/{joinedTableComparison.totalRowCount} rows · {joinedTableComparison.columns.length}/{joinedTableComparison.totalColCount} endpoints
+          </span>
+        {/if}
+      </div>
+      <div class="table-scroll">
+        <table class="cmp-table prop-cmp-table">
+          <thead>
+            <tr>
+              <th class="metric-col">Row / Metric</th>
+              {#each tableBranches as b (b.nodeId)}
+                <th>
+                  <span class="badge-dot sm" style="background: {b.colorCss}">{b.badge}</span>
+                  <span>{b.label}</span>
+                </th>
+              {/each}
+            </tr>
+          </thead>
+          <tbody>
+            {#each joinedTableComparison.rows as row (row.rowKey)}
+              {@const branchVals = joinedTableComparison.valuesByRowAndBranch.get(row.rowKey)}
+              {#each joinedTableComparison.columns as col (`${row.rowKey}:${col.key}`)}
+                <tr>
+                  <td class="m-k" title={`${row.label} · ${col.key}`}>
+                    {#if joinedTableComparison.rows.length > 1}
+                      <span class="prop-row-tag">{row.label}</span> ·
+                    {/if}
+                    {col.label}{#if col.units} <span class="dim">({col.units})</span>{/if}
+                  </td>
+                  {#each tableBranches as b (b.nodeId)}
+                    {@const v = branchVals?.get(b.nodeId)?.[col.key]}
+                    <td>{formatTableCellValue(v, col)}</td>
+                  {/each}
+                </tr>
+              {/each}
+            {/each}
+          </tbody>
+        </table>
       </div>
     </div>
   {/if}
@@ -1519,6 +1659,26 @@
     font-family: 'JetBrains Mono', ui-monospace, monospace;
     font-size: 10.5px;
     color: var(--text-secondary);
+  }
+  .prop-cmp-box {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+  }
+  .prop-cmp-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+  .prop-row-tag {
+    font-weight: 600;
+    color: var(--text-primary);
   }
   .track-list {
     display: flex;

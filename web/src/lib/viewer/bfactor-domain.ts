@@ -40,7 +40,7 @@ export function resolveUncertaintyColorArgFromValues(
     if (v > max) max = v;
   }
 
-  if (semantics === 'dynamics-prob') {
+  if (semantics === 'dynamics-prob' || semantics === 'amyloid-prob') {
     let unitCount = 0;
     for (let i = 0; i < finite.length; i++) {
       const v = finite[i];

@@ -34,7 +34,7 @@
     fetchStructureByUniProtId,
     normalizeUniProtId,
   } from '$lib/protein-ops/alphafold-db';
-  import { parseStructureText, type ParsedStructure } from '$lib/protein-ops/pdb';
+  import { cropRawAllAtomStructure, parseStructureText, type ParsedStructure } from '$lib/protein-ops/pdb';
   import { isSilentProteinOnlyHetatm } from '$lib/protein-ops/hetatm-policy';
   import { resolveMotifSourceResidues, type SelectedMotifSourceResidue } from '$lib/engine/conditioning';
   import {
@@ -1496,26 +1496,53 @@
         {@const droppedCropLigands = (() => {
           const trimCrop = cropVal.trim();
           if (!trimCrop) return [] as string[];
+          if (nodeState?.status === 'error') return [] as string[];
           const benchId = String(node.params.benchmarkId ?? '').trim() || undefined;
           const pdbId = normalizePdbId(String(node.params.pdbId ?? '')) || undefined;
+          const cropExplicitCodes = new Set(
+            trimCrop
+              .split(/[,\s]+/)
+              .map((t) => {
+                const tok = t.trim().toUpperCase();
+                if (!tok) return '';
+                const colon = tok.lastIndexOf(':');
+                return colon >= 0 ? tok.slice(colon + 1) : tok;
+              })
+              .filter(Boolean),
+          );
           const keepNonSilent = (ligs: readonly string[]) =>
-            ligs.filter((l) => !isSilentProteinOnlyHetatm(l, { pdbId, benchmarkId: benchId }));
+            ligs.filter(
+              (l) =>
+                !cropExplicitCodes.has(l.toUpperCase()) &&
+                !isSilentProteinOnlyHetatm(l, { pdbId, benchmarkId: benchId }),
+            );
+          const rawTxt = String(node.params.pdbText ?? '').trim();
+          if (rawTxt) {
+            try {
+              const cropped = cropRawAllAtomStructure(rawTxt, trimCrop);
+              if (cropped.keptAtomLines <= 0) return [] as string[];
+              const fullLigs = parseStructureText(rawTxt).diagnostics.ligandNames;
+              if (fullLigs.length === 0) return [] as string[];
+              const keptLigs = new Set(
+                parseStructureText(cropped.text).diagnostics.ligandNames.map((l) => l.toUpperCase()),
+              );
+              return keepNonSilent(fullLigs.filter((l) => !keptLigs.has(l.toUpperCase())));
+            } catch {
+              return [] as string[];
+            }
+          }
+          if (
+            liveStructure &&
+            liveStructure.length === 0 &&
+            (liveStructure.diagnostics?.ligandNames?.length ?? 0) === 0
+          ) {
+            return [] as string[];
+          }
           const liveOmitted = liveStructure?.diagnostics?.omittedLigands;
           if (Array.isArray(liveOmitted) && liveOmitted.length > 0) {
             return keepNonSilent(liveOmitted);
           }
-          const rawTxt = String(node.params.pdbText ?? '').trim();
-          if (!rawTxt) return [] as string[];
-          try {
-            const fullLigs = parseStructureText(rawTxt).diagnostics.ligandNames;
-            if (fullLigs.length === 0) return [] as string[];
-            const keptLigs = new Set(
-              (liveStructure?.diagnostics?.ligandNames ?? []).map((l) => l.toUpperCase()),
-            );
-            return keepNonSilent(fullLigs.filter((l) => !keptLigs.has(l.toUpperCase())));
-          } catch {
-            return [] as string[];
-          }
+          return [] as string[];
         })()}
         <div class="full pdb-fetch-wrap">
           <span class="field-lbl">Segment / Chain Crop (optional)</span>

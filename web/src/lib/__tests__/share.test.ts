@@ -835,8 +835,14 @@ describe('engine/share', () => {
     expect(fromHashRecipe).not.toBeNull();
     expect(fromHashRecipe!.nodes).toHaveLength(4);
 
-    // Invalid ?flow= / ?recipe= return null cleanly
-    expect(await decodeHashToGraph('?flow=seq~af2~scorer')).toBeNull();
+    // WIP ?flow= graphs with missing required inputs load cleanly (V07 parity with #g=/YAML/JSON) and surface issues in validateGraph
+    const wipFlow = await decodeHashToGraph('?flow=seq~af2~scorer');
+    expect(wipFlow).not.toBeNull();
+    expect(wipFlow!.nodes).toHaveLength(3);
+    expect(validateGraph(wipFlow!).some((e) => e.includes('structure'))).toBe(true);
+
+    // Structurally invalid ?flow= / ?recipe= return null cleanly
+    expect(await decodeHashToGraph('?flow=q:sequence=MKTAY~mpnn')).toBeNull();
     expect(await decodeHashToGraph('?flow=nonexistent-model')).toBeNull();
     expect(await decodeHashToGraph('?recipe=not-a-valid-recipe')).toBeNull();
 

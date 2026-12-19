@@ -53,6 +53,81 @@ function viewAligned(Ctor, buffer, byteOffset, length) {
   return new Ctor(buffer.slice(byteOffset, byteOffset + length * width));
 }
 
+const MAX_SAFETENSORS_HEADER_BYTES = 128 * 1024 * 1024;
+
+/**
+ * Validate self-describing `.safetensors` framing (`8 + headerLen + maxDataOffset`).
+ * Throws an Error on truncated headers, corrupt JSON, or truncated tensor payloads.
+ *
+ * @param {ArrayBuffer | ArrayBufferView} input
+ * @param {string} [filename]
+ * @returns {number} expected minimum byte length (`8 + headerLen + maxDataOffset`)
+ */
+export function validateSafetensorsBuffer(input, filename = 'safetensors') {
+  let buffer;
+  let byteOffset = 0;
+  let byteLength = 0;
+  if (ArrayBuffer.isView(input)) {
+    buffer = input.buffer;
+    byteOffset = input.byteOffset;
+    byteLength = input.byteLength;
+  } else {
+    buffer = input;
+    byteLength = input?.byteLength ?? 0;
+  }
+
+  if (byteLength < 8) {
+    throw new Error(`Incomplete safetensors shard ${filename}: header truncated (${byteLength} < 8 bytes)`);
+  }
+  const dv = new DataView(buffer, byteOffset, byteLength);
+  const rawHeaderLen = dv.getBigUint64(0, true);
+  if (rawHeaderLen < 2n || rawHeaderLen > BigInt(MAX_SAFETENSORS_HEADER_BYTES)) {
+    throw new Error(`Invalid safetensors header length for ${filename}: ${rawHeaderLen.toString()}`);
+  }
+  const headerLen = Number(rawHeaderLen);
+  if (8 + headerLen > byteLength) {
+    throw new Error(
+      `Incomplete safetensors shard ${filename}: truncated header (${byteLength} < ${8 + headerLen} bytes)`,
+    );
+  }
+  const headerBytes = new Uint8Array(buffer, byteOffset + 8, headerLen);
+  let header;
+  try {
+    header = JSON.parse(new TextDecoder().decode(headerBytes));
+  } catch (err) {
+    throw new Error(
+      `Corrupt safetensors header JSON for ${filename}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  if (!header || typeof header !== 'object' || Array.isArray(header)) {
+    throw new Error(`Invalid safetensors header for ${filename}: expected JSON object`);
+  }
+
+  let maxEnd = 0;
+  for (const [name, info] of Object.entries(header)) {
+    if (name === '__metadata__') continue;
+    const offsets = info?.data_offsets;
+    if (
+      !Array.isArray(offsets) ||
+      offsets.length !== 2 ||
+      !Number.isSafeInteger(offsets[0]) ||
+      !Number.isSafeInteger(offsets[1]) ||
+      offsets[0] < 0 ||
+      offsets[1] < offsets[0]
+    ) {
+      throw new Error(`Invalid safetensors data_offsets for tensor "${name}" in ${filename}`);
+    }
+    if (offsets[1] > maxEnd) maxEnd = offsets[1];
+  }
+  const expectedBytes = 8 + headerLen + maxEnd;
+  if (byteLength < expectedBytes) {
+    throw new Error(
+      `Incomplete safetensors shard ${filename}: received ${byteLength} of ${expectedBytes} bytes`,
+    );
+  }
+  return expectedBytes;
+}
+
 /**
  * Parse a `.safetensors` binary buffer.
  *
@@ -63,6 +138,7 @@ function viewAligned(Ctor, buffer, byteOffset, length) {
  * @returns {{ tensors: Record<string, { shape: number[], dtype: string, data: ArrayBufferView }>, metadata: Record<string, any> }}
  */
 export function parseSafetensors(input, opts = {}) {
+  validateSafetensorsBuffer(input);
   const keepRawF16 = opts.keepRawF16 === true;
   let buffer;
   let byteOffset = 0;
@@ -496,6 +572,49 @@ export async function loadWeightsFromManifestData(manifest, loadShard, opts = {}
   });
 }
 
+async function withGenieCacheLock(url, fn) {
+  const locks = typeof navigator !== 'undefined' ? navigator.locks : undefined;
+  if (!locks || typeof locks.request !== 'function') {
+    return await fn();
+  }
+  let ran = false;
+  try {
+    return await locks.request(`genie3-weight-cache:${url}`, async () => {
+      ran = true;
+      return await fn();
+    });
+  } catch (err) {
+    if (ran) throw err;
+    return await fn();
+  }
+}
+
+function extractManifestShardMeta(manifest) {
+  const shardBytesMap = new Map();
+  const shardSha256Map = new Map();
+  if (Array.isArray(manifest?.shards)) {
+    for (const entry of manifest.shards) {
+      const file = typeof entry === 'string' ? entry : (entry.file ?? entry.filename ?? entry.path);
+      if (file) {
+        if (typeof entry === 'object' && (entry.bytes || entry.size)) {
+          shardBytesMap.set(file, entry.bytes ?? entry.size);
+        }
+        if (typeof entry === 'object' && typeof entry.sha256 === 'string' && entry.sha256.trim()) {
+          shardSha256Map.set(file, entry.sha256.trim());
+        }
+      }
+    }
+  }
+  if (manifest?.sha256 && typeof manifest.sha256 === 'object') {
+    for (const [file, digest] of Object.entries(manifest.sha256)) {
+      if (typeof digest === 'string' && digest.trim()) {
+        shardSha256Map.set(file, digest.trim());
+      }
+    }
+  }
+  return { shardBytesMap, shardSha256Map };
+}
+
 /**
  * Browser/HTTP loader for a sharded Genie 3 weight directory containing `manifest.json` + shards.
  *
@@ -511,6 +630,7 @@ export async function fetchGenie3Weights(baseUrl, opts = {}) {
     throw new Error(`Failed to fetch manifest from ${cleanBase}/manifest.json: HTTP ${manifestRes.status}`);
   }
   const manifest = await manifestRes.json();
+  const { shardBytesMap, shardSha256Map } = extractManifestShardMeta(manifest);
 
   let cacheStore = null;
   if (useCache && typeof caches !== 'undefined') {
@@ -518,26 +638,78 @@ export async function fetchGenie3Weights(baseUrl, opts = {}) {
     cacheStore = await caches.open(cacheName).catch(() => null);
   }
 
+  const validateShardBuffer = async (filename, buf) => {
+    const expectedBytes = shardBytesMap.get(filename);
+    if (typeof expectedBytes === 'number' && expectedBytes > 0 && buf.byteLength !== expectedBytes) {
+      throw new Error(
+        `Genie 3 weight shard size mismatch for ${filename}: expected ${expectedBytes} bytes, got ${buf.byteLength}`,
+      );
+    }
+    if (filename.endsWith('.safetensors')) {
+      validateSafetensorsBuffer(buf, filename);
+    }
+    const expectedSha = shardSha256Map.get(filename);
+    if (expectedSha) {
+      await verifyShardSha256(buf, expectedSha, filename);
+    }
+  };
+
   const loadShard = async (filename) => {
     const url = `${cleanBase}/${filename}`;
+    let evictedCorruptCache = false;
     if (cacheStore) {
-      const hit = await cacheStore.match(url).catch(() => null);
-      if (hit && hit.ok) return hit.arrayBuffer();
+      const cachedBuf = await withGenieCacheLock(url, async () => {
+        const hit = await cacheStore.match(url).catch(() => null);
+        if (!hit || !hit.ok) return null;
+        try {
+          const hitBuf = await hit.arrayBuffer();
+          await validateShardBuffer(filename, hitBuf);
+          return hitBuf;
+        } catch {
+          await cacheStore.delete(url).catch(() => false);
+          evictedCorruptCache = true;
+          return null;
+        }
+      });
+      if (cachedBuf) return cachedBuf;
     }
-    const res = await fetch(url, { signal });
-    if (!res.ok) {
-      throw new Error(`Failed to fetch shard ${url}: HTTP ${res.status}`);
+
+    let lastErr = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const fetchOpts =
+        attempt > 0 || evictedCorruptCache ? { signal, cache: 'reload' } : { signal };
+      const res = await fetch(url, fetchOpts);
+      if (!res.ok) {
+        throw new Error(`Failed to fetch shard ${url}: HTTP ${res.status}`);
+      }
+      const buf = await res.arrayBuffer();
+      try {
+        await validateShardBuffer(filename, buf);
+      } catch (err) {
+        lastErr = err;
+        if (cacheStore) {
+          await withGenieCacheLock(url, async () => {
+            await cacheStore.delete(url).catch(() => false);
+          });
+        }
+        if (attempt === 0 && !signal?.aborted) {
+          continue;
+        }
+        throw err;
+      }
+      if (cacheStore) {
+        await withGenieCacheLock(url, async () => {
+          await cacheStore.put(
+            url,
+            new Response(buf.slice(0), {
+              headers: { 'content-type': 'application/octet-stream' },
+            }),
+          ).catch(() => null);
+        });
+      }
+      return buf;
     }
-    const buf = await res.arrayBuffer();
-    if (cacheStore) {
-      await cacheStore.put(
-        url,
-        new Response(buf.slice(0), {
-          headers: { 'content-type': 'application/octet-stream' },
-        }),
-      ).catch(() => null);
-    }
-    return buf;
+    throw lastErr ?? new Error(`Failed to load verified shard ${filename}`);
   };
 
   return loadWeightsFromManifestData(manifest, loadShard, opts);

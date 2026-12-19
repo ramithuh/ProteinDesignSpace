@@ -5,10 +5,16 @@ import { computeIpsae, sliceProteinPae } from '$lib/protein-ops/ipsae';
 import { computeFoldIpsae2Summary, type FoldIpsae2Summary } from '$lib/protein-ops/ipsae2';
 import { AA1_TO_AA3 } from '$lib/protein-ops/pdb';
 import { getActivePluginRegistry } from '$lib/kernel/active-registry';
-import { ADAPTER_REGISTRY, LOCALFOLD_MODEL_OPTIONS } from './registry';
+import {
+  ADAPTER_REGISTRY,
+  ENSEMBLE_3D_PRIMARY_ADAPTERS,
+  LOCALFOLD_MODEL_OPTIONS,
+  PASSTHROUGH_OUTPUT_PORTS,
+} from './registry';
 import type {
   CanonicalArtifact,
   DesignabilityRow,
+  NodeProgressEvent,
   PortType,
   StructureArtifact,
   TrajectoryFramesArtifact,
@@ -28,6 +34,8 @@ export interface PeekSlot {
   peerNodeLabel?: string;
   peerPortName?: string;
   artifact: CanonicalArtifact | null;
+  /** True when this output port relays an upstream modality rather than the node's primary computed output. */
+  passthrough?: boolean;
   /** Optional plugin-declared slot availability in the node's active mode. */
   availability?: 'active' | 'inactive-in-mode';
   /** Human-readable explanation when `availability === 'inactive-in-mode'`. */
@@ -103,6 +111,15 @@ export function getNodePeekSlots(
     });
   }
 
+  const passthroughPorts = PASSTHROUGH_OUTPUT_PORTS[node.adapterId];
+  const nodeMode = manifest.modeParamKey ? String(node.params?.[manifest.modeParamKey] ?? '') : '';
+  const isPassthroughInMode = (portName: string): boolean => {
+    if (!passthroughPorts?.has(portName)) return false;
+    if (node.adapterId === 'ablang2' && portName === 'sequences') {
+      return nodeMode === 'seqcoding' || nodeMode === 'rescoding';
+    }
+    return true;
+  };
   for (const [portName, spec] of Object.entries(manifest.outputs)) {
     const artifact = outputsByNode[nodeId]?.[portName] ?? null;
     const primaryType = (Array.isArray(spec.type) ? spec.type[0] : spec.type) as PortType;
@@ -114,6 +131,7 @@ export function getNodePeekSlots(
       required: true,
       wired: true,
       artifact,
+      ...(isPassthroughInMode(portName) ? { passthrough: true } : {}),
     });
   }
 
@@ -156,30 +174,118 @@ export function getPortTypePriority(portType: PortType): number {
 }
 
 /**
+ * True when a StructureArtifact represents a 3D conformational ensemble (e.g. IDPFold2)
+ * that should take precedence over both `ResidueTrack` and `PropertyTable` summaries.
+ */
+export function isMultiConformer3DArtifact(art: CanonicalArtifact | null | undefined): boolean {
+  if (!art || art.kind !== 'StructureArtifact') return false;
+  if (ENSEMBLE_3D_PRIMARY_ADAPTERS.has(art.sourceModelId)) return true;
+  if (
+    art.collection?.collectionKind === 'multi-sample' ||
+    art.collection?.collectionKind === 'ordered-frames'
+  ) {
+    return true;
+  }
+  if ((art.trajectoryFrameCount ?? 0) > 1 || Boolean(art.trajectoryPdb)) return true;
+  return false;
+}
+
+/** True when a polymer StructureArtifact carries multiple independent designs (e.g. multi-design Dyna-1). */
+function isMultiDesignPolymerStructure(art: CanonicalArtifact | null | undefined): boolean {
+  return (
+    art?.kind === 'StructureArtifact' &&
+    art.length > 0 &&
+    Array.isArray(art.collection?.items) &&
+    art.collection.items.length > 1
+  );
+}
+
+interface PrimaryOutputCandidate {
+  portName: string;
+  portType: PortType;
+  artifact: CanonicalArtifact;
+  passthrough: boolean;
+}
+
+/**
+ * Unified primary-output selector shared by `pickDefaultPeekSlot` and `selectPrimaryOutputPort`.
+ * Preserves global `PORT_TYPE_PRIORITY` while:
+ * 1) Demoting passthrough relay ports (e.g. AbLang2 `sequences` in `seqcoding`/`rescoding` mode)
+ *    whenever a non-passthrough computed output is present.
+ * 2) Promoting multi-conformer 3D ensembles (e.g. IDPFold2) above `ResidueTrack`/`PropertyTable`,
+ *    and multi-design polymer collections (e.g. multi-design Dyna-1) above `ResidueTrack`,
+ *    without altering single-structure ThermoMPNN, single-design Dyna-1, or multi-molecule AIMNet2
+ *    `PropertyTable` defaults.
+ */
+function choosePrimaryOutputCandidate<T extends PrimaryOutputCandidate>(candidates: T[]): T | null {
+  if (candidates.length === 0) return null;
+  const nonPassthrough = candidates.filter((c) => !c.passthrough);
+  const pool = nonPassthrough.length > 0 ? nonPassthrough.slice() : candidates.slice();
+  pool.sort((a, b) => getPortTypePriority(b.portType) - getPortTypePriority(a.portType));
+  if (pool[0].portType === 'PropertyTable') {
+    const ensembleStruct = pool.find((c) => isMultiConformer3DArtifact(c.artifact));
+    if (ensembleStruct) return ensembleStruct;
+  } else if (pool[0].portType === 'ResidueTrack') {
+    const multiStruct = pool.find(
+      (c) => isMultiConformer3DArtifact(c.artifact) || isMultiDesignPolymerStructure(c.artifact),
+    );
+    if (multiStruct) return multiStruct;
+  }
+  return pool[0];
+}
+
+function isPortPassthrough(
+  portName: string,
+  adapterId: string | undefined,
+  artifact: CanonicalArtifact | null,
+  explicitFlag?: boolean,
+  siblingPorts?: ReadonlySet<string>,
+): boolean {
+  if (explicitFlag !== undefined) return explicitFlag;
+  const resolvedAdapter =
+    adapterId ?? (artifact && 'sourceModelId' in artifact ? artifact.sourceModelId : undefined);
+  if (!resolvedAdapter || !PASSTHROUGH_OUTPUT_PORTS[resolvedAdapter]?.has(portName)) return false;
+  if (resolvedAdapter === 'ablang2' && portName === 'sequences') {
+    // In AbLang2 `restore` mode, `sequences` is the primary computed output (no `embedding`/`track`/`mutations`).
+    // Only demote `sequences` when a computed modality (`embedding`, `track`, or `mutations`) is co-emitted.
+    return Boolean(
+      siblingPorts &&
+        (siblingPorts.has('embedding') || siblingPorts.has('track') || siblingPorts.has('mutations')),
+    );
+  }
+  return true;
+}
+
+/**
  * Choose the most informative default peek slot for a node using explicit output modality priority:
- * 1) Active outgoing slot with live data, sorted by PORT_TYPE_PRIORITY
+ * 1) Active outgoing slot with live data (via the unified primary-output chooser)
  * 2) Otherwise active incoming slot with live data (useful while this node is still running)
  * 3) Otherwise highest-priority active outgoing slot, or first slot.
  */
 export function pickDefaultPeekSlot(slots: PeekSlot[]): string | null {
   const isActive = (s: PeekSlot) => s.availability !== 'inactive-in-mode';
-  const outWithData = slots.filter((s) => s.direction === 'out' && s.artifact !== null && isActive(s));
+  const outWithData = slots.filter(
+    (s): s is PeekSlot & { artifact: CanonicalArtifact } =>
+      s.direction === 'out' && s.artifact !== null && isActive(s),
+  );
   if (outWithData.length > 0) {
-    outWithData.sort((a, b) => getPortTypePriority(b.portType) - getPortTypePriority(a.portType));
-    // When a node emits a multi-design/conformer StructureArtifact (e.g. Dyna-1 scoring 5 designs
-    // or IDPFold2 generating conformational ensembles) alongside a 1D ResidueTrack or PropertyTable,
-    // default to `structure` so the user immediately sees the 3D viewer and candidate/conformer switcher.
-    if (outWithData[0].portType === 'ResidueTrack' || outWithData[0].portType === 'PropertyTable') {
-      const multiStructSlot = outWithData.find(
-        (s) =>
-          s.artifact?.kind === 'StructureArtifact' &&
-          (s.artifact.sourceModelId === 'idpfold2' ||
-            (Array.isArray(s.artifact.collection?.items) &&
-              s.artifact.collection.items.length > 1)),
-      );
-      if (multiStructSlot) return multiStructSlot.id;
-    }
-    return outWithData[0].id;
+    const siblingPorts = new Set(outWithData.map((s) => s.portName));
+    const chosen = choosePrimaryOutputCandidate(
+      outWithData.map((slot) => ({
+        slot,
+        portName: slot.portName,
+        portType: slot.portType,
+        artifact: slot.artifact,
+        passthrough: isPortPassthrough(
+          slot.portName,
+          undefined,
+          slot.artifact,
+          slot.passthrough,
+          siblingPorts,
+        ),
+      })),
+    );
+    if (chosen) return chosen.slot.id;
   }
   const inWithData = slots.filter((s) => s.direction === 'in' && s.artifact !== null && isActive(s));
   if (inWithData.length > 0) {
@@ -188,8 +294,10 @@ export function pickDefaultPeekSlot(slots: PeekSlot[]): string | null {
   }
   const activeOuts = slots.filter((s) => s.direction === 'out' && isActive(s));
   if (activeOuts.length > 0) {
-    activeOuts.sort((a, b) => getPortTypePriority(b.portType) - getPortTypePriority(a.portType));
-    return activeOuts[0].id;
+    const nonPass = activeOuts.filter((s) => !s.passthrough);
+    const pool = nonPass.length > 0 ? nonPass : activeOuts;
+    pool.sort((a, b) => getPortTypePriority(b.portType) - getPortTypePriority(a.portType));
+    return pool[0].id;
   }
   const outs = slots.filter((s) => s.direction === 'out');
   if (outs.length > 0) {
@@ -201,21 +309,64 @@ export function pickDefaultPeekSlot(slots: PeekSlot[]): string | null {
 
 export function selectPrimaryOutputPort(
   outs: Record<string, CanonicalArtifact> | undefined,
+  adapterId?: string,
 ): { portName: string; artifact: CanonicalArtifact; is3D: boolean } | null {
   if (!outs) return null;
-  let best: { portName: string; artifact: CanonicalArtifact; priority: number } | null = null;
-  for (const [portName, art] of Object.entries(outs)) {
-    const priority = getPortTypePriority(art.kind as PortType);
-    if (!best || priority > best.priority) {
-      best = { portName, artifact: art, priority };
-    }
-  }
+  const siblingPorts = new Set(Object.keys(outs));
+  const candidates: PrimaryOutputCandidate[] = Object.entries(outs).map(([portName, artifact]) => ({
+    portName,
+    portType: artifact.kind as PortType,
+    artifact,
+    passthrough: isPortPassthrough(portName, adapterId, artifact, undefined, siblingPorts),
+  }));
+  const best = choosePrimaryOutputCandidate(candidates);
   if (!best) return null;
   const is3D =
     best.artifact.kind === 'DesignabilityMetrics' ||
     best.artifact.kind === 'FoldedStructure' ||
-    best.artifact.kind === 'StructureArtifact';
+    best.artifact.kind === 'StructureArtifact' ||
+    (best.artifact.kind === 'SmallMoleculeArtifact' &&
+      best.artifact.items.some((it) => Boolean(it.sdfText?.trim() || it.xyzText?.trim())));
   return { portName: best.portName, artifact: best.artifact, is3D };
+}
+
+/**
+ * Determine which nodes must be invalidated when running a partial subgraph (`▶ Run here` on
+ * `upToNodeId`). Only `upToNodeId` plus ancestors in `targetGraph` that actually need execution
+ * (missing outputs, non-done/cached state, or `bypassCache`) are seeded — cached shared ancestors
+ * stay untouched so their unrelated sibling branches are never wiped.
+ */
+export function computePartialRunInvalidationIds(
+  fullGraph: WorkflowGraph,
+  targetGraph: WorkflowGraph,
+  upToNodeId: string,
+  outputsByNode: Record<string, Record<string, CanonicalArtifact>>,
+  nodeStates: Record<string, NodeProgressEvent>,
+  bypassCache = false,
+): Set<string> {
+  const seeds = new Set<string>([upToNodeId]);
+  for (const n of targetGraph.nodes) {
+    if (n.id === upToNodeId) continue;
+    const outs = outputsByNode[n.id];
+    const hasOutputs = Boolean(outs && Object.keys(outs).length > 0);
+    const status = nodeStates[n.id]?.status;
+    const isFresh = hasOutputs && (status === 'done' || status === 'cached');
+    if (bypassCache || !isFresh) {
+      seeds.add(n.id);
+    }
+  }
+  const visited = new Set<string>(seeds);
+  const queue = [...visited];
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    for (const e of fullGraph.edges) {
+      if (e.fromNode === cur && !visited.has(e.toNode)) {
+        visited.add(e.toNode);
+        queue.push(e.toNode);
+      }
+    }
+  }
+  return visited;
 }
 
 /**
@@ -563,6 +714,108 @@ export function resolveFoldIpsae2(fold: {
   return computeFoldIpsae2Summary(fold.pdbText, fold.pae, {
     ...(tokenChainIds ? { metadata: { tokenChainIds } } : {}),
   });
+}
+
+/**
+ * Compute mean inter-entity PAE (Å) from a flattened `dim × dim` PAE matrix.
+ * Supports both multi-chain polymer complexes (`chainLengths.length >= 2`) and single-chain
+ * polymer + ligand co-folds where non-polymer tokens follow the polymer block (`dim > sum(chainLengths)`).
+ */
+export function computeIpaeFromPae(
+  pae: Float32Array | undefined,
+  chainLengths: readonly number[] | undefined,
+): number | null {
+  if (!pae || pae.length === 0 || !chainLengths || chainLengths.length === 0) return null;
+  const dim = Math.round(Math.sqrt(pae.length));
+  if (dim <= 0 || dim * dim !== pae.length) return null;
+  const polyL = chainLengths.reduce((acc, n) => acc + n, 0);
+  if (polyL <= 0 || dim < polyL) return null;
+
+  // Preserve exact polymer-only L×L cross-chain semantics for multi-chain complexes;
+  // only treat trailing PAE tokens as a second entity span for single-chain protein+ligand co-folds.
+  const spans =
+    chainLengths.length >= 2
+      ? [...chainLengths]
+      : dim > polyL
+        ? [chainLengths[0], dim - polyL]
+        : [];
+  if (spans.length < 2) return null;
+
+  const totalL = spans.reduce((acc, n) => acc + n, 0);
+  const entityOf = new Int32Array(totalL);
+  let off = 0;
+  for (let c = 0; c < spans.length; c++) {
+    for (let k = 0; k < spans[c]; k++) entityOf[off++] = c;
+  }
+
+  let sum = 0;
+  let count = 0;
+  for (let i = 0; i < totalL; i++) {
+    const ci = entityOf[i];
+    for (let j = 0; j < totalL; j++) {
+      if (ci === entityOf[j]) continue;
+      const v = pae[i * dim + j];
+      if (Number.isFinite(v)) {
+        sum += v;
+        count++;
+      }
+    }
+  }
+  return count > 0 ? sum / count : null;
+}
+
+/** Extract the best directional iPAE (Å) from an ipSAE2 summary, preferring contacting pairs. */
+function extractIpsae2BestIpae(summary: FoldIpsae2Summary | null | undefined): number | null {
+  if (!summary || !Array.isArray(summary.pairs) || summary.pairs.length === 0) return null;
+  const contacting = summary.pairs.filter((p) => p.inContact !== false);
+  const pool = contacting.length > 0 ? contacting : summary.pairs;
+  let bestPair = pool[0];
+  for (const p of pool) {
+    const bestScore = typeof bestPair.ipsae === 'number' && Number.isFinite(bestPair.ipsae) ? bestPair.ipsae : -Infinity;
+    const curScore = typeof p.ipsae === 'number' && Number.isFinite(p.ipsae) ? p.ipsae : -Infinity;
+    if (curScore > bestScore) bestPair = p;
+  }
+  const pick =
+    bestPair.ipsaeSource === 'ipsae12'
+      ? bestPair.iPAE12
+      : bestPair.ipsaeSource === 'ipsae21'
+        ? bestPair.iPAE21
+        : bestPair.iPAE12 ?? bestPair.iPAE21;
+  return typeof pick === 'number' && Number.isFinite(pick) ? pick : null;
+}
+
+/**
+ * Resolve interface PAE (Å) for a folded candidate:
+ * 1) Multi-chain polymer PAE (`chainLengths.length >= 2`) via `computeIpaeFromPae`
+ * 2) Multi-entity co-folds (e.g. Boltz-2 / AF3 protein+ligand where `chainLengths.length === 1`
+ *    and `pae` includes ligand tokens): prefer `ipsae2` best-pair directional iPAE, falling back
+ *    to cross-entity `computeIpaeFromPae` over `[chainLength, dim - chainLength]`.
+ */
+export function resolveFoldIpae(
+  fold: {
+    pae?: Float32Array;
+    chainLengths?: readonly number[];
+    chainIds?: readonly string[];
+    pdbText?: string;
+    ipsae2?: FoldIpsae2Summary;
+  },
+  ipsae2Override?: FoldIpsae2Summary | null,
+): number | null {
+  const polyChains = fold.chainLengths;
+  const isMultiPolyChain = Boolean(polyChains && polyChains.length >= 2);
+  if (isMultiPolyChain) {
+    const direct = computeIpaeFromPae(fold.pae, polyChains);
+    if (direct !== null) return direct;
+  }
+  const summary = ipsae2Override !== undefined ? ipsae2Override : resolveFoldIpsae2(fold);
+  const ipsae2Ipae = extractIpsae2BestIpae(summary);
+  if (ipsae2Ipae !== null) return ipsae2Ipae;
+  // Only fall back to trailing-token PAE span when pdbText is absent or confirms HETATM entities
+  // (avoids mistaking pure polymer padding tokens for a ligand).
+  if (fold.pdbText && !fold.pdbText.includes('HETATM') && !isMultiPolyChain) {
+    return null;
+  }
+  return computeIpaeFromPae(fold.pae, polyChains);
 }
 
 /** Infer residue count for a TrajectoryFramesArtifact from frame coordinates, PDB text, or parent structure. */

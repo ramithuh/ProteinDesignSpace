@@ -174,6 +174,7 @@ function extractKeyFromHash(hash: string): string | null {
 export type CloudSessionParseResult =
   | { kind: 'valid'; ref: CloudSessionReference }
   | { kind: 'missing-key'; id: string }
+  | { kind: 'invalid-id'; rawId: string }
   | { kind: 'none' };
 
 /**
@@ -185,9 +186,11 @@ export function extractCloudSessionFromLocation(
   hash: string,
 ): CloudSessionParseResult {
   const sp = new URLSearchParams(search.startsWith('?') ? search : `?${search}`);
+  if (!sp.has('s')) return { kind: 'none' };
   const rawId = sp.get('s')?.trim() ?? '';
-  if (!rawId) return { kind: 'none' };
-  if (!isValidCloudSessionId(rawId)) return { kind: 'none' };
+  if (!rawId || !isValidCloudSessionId(rawId)) {
+    return { kind: 'invalid-id', rawId };
+  }
   const key = extractKeyFromHash(hash);
   if (!key) return { kind: 'missing-key', id: rawId };
   return { kind: 'valid', ref: { id: rawId, key } };
@@ -215,7 +218,8 @@ export function parseCloudSessionInput(input: string): CloudSessionParseResult {
     } catch {
       return { kind: 'none' };
     }
-    return extractCloudSessionFromLocation(url.search, url.hash);
+    const res = extractCloudSessionFromLocation(url.search, url.hash);
+    return res.kind === 'invalid-id' ? { kind: 'none' } : res;
   }
 
   const hashIdx = trimmed.indexOf('#');
@@ -223,7 +227,8 @@ export function parseCloudSessionInput(input: string): CloudSessionParseResult {
   const hashPart = hashIdx >= 0 ? trimmed.slice(hashIdx) : '';
 
   if (beforeHash.startsWith('?') || beforeHash.startsWith('s=')) {
-    return extractCloudSessionFromLocation(beforeHash, hashPart);
+    const res = extractCloudSessionFromLocation(beforeHash, hashPart);
+    return res.kind === 'invalid-id' ? { kind: 'none' } : res;
   }
 
   if (isValidCloudSessionId(beforeHash)) {

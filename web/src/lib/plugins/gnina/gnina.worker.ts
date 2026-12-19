@@ -5,7 +5,7 @@
 // performs flexible-ligand docking, and performs rigid-body pose minimization under Vina - cnnWeight * log(CNNscore).
 // Wrapped in Layer 1 `createWorkerHarness()` for standardized lifecycle, progress, and disposal.
 
-import { evictCachedUrls, makeCachedFetch } from '$lib/engine/opfs-cache';
+import { evictCachedUrls, isWeightIntegrityError, makeCachedFetch } from '$lib/engine/opfs-cache';
 import { requestResilientWebGpuDevice } from '$lib/engine/webgpu-device';
 import {
   collectOwnedTransferables,
@@ -20,10 +20,15 @@ import {
   buildMultiPoseDockedPdb,
   computePoseHeavyRmsd,
   detectExternalLigandFormat,
+  evaluateScorePoseContacts,
   extractHoloReceptorAndLigands,
   findPocketResidues,
+  formatPoseToTopologySdf,
   parsePocketResidueTokensStrict,
+  parseSdfTopologyRecords,
   resolveGninaLigandSource,
+  type GninaPoseForSdf,
+  type SdfTopologyRecord,
 } from '$lib/protein-ops/gnina-prep';
 import { parseStructureText } from '$lib/protein-ops/pdb';
 import {
@@ -131,10 +136,8 @@ async function ensureEngine(ctx: WorkerRunContext, precision: Precision) {
 
   const loadOnce = async (retried: boolean) => {
     const fetchedUrls: string[] = [];
-    let anyFromCache = false;
-    const cachedFetch = makeCachedFetch((u, fromCache) => {
+    const cachedFetch = makeCachedFetch((u) => {
       fetchedUrls.push(u);
-      if (fromCache) anyFromCache = true;
     });
 
     ctx.progress('weights', 0.06, `Fetching GNINA 1.3 (${precision.toUpperCase()}) 3-model ensemble...`);
@@ -165,13 +168,7 @@ async function ensureEngine(ctx: WorkerRunContext, precision: Precision) {
         },
       });
     } catch (err) {
-      const errMsg = err instanceof Error ? err.message : String(err);
-      if (
-        !retried &&
-        anyFromCache &&
-        fetchedUrls.length > 0 &&
-        /integrity|sha-?256|manifest|mismatch/i.test(errMsg)
-      ) {
+      if (!retried && fetchedUrls.length > 0 && isWeightIntegrityError(err)) {
         await evictCachedUrls(fetchedUrls);
         return await loadOnce(true);
       }
@@ -226,24 +223,6 @@ function formatPerModel(
     };
   }
   return out;
-}
-
-function formatPoseAtomsToSdf(
-  atoms: ReadonlyArray<{ x: number; y: number; z: number; el?: string }>,
-  title: string,
-): string {
-  const n = atoms.length;
-  const lines = [title.slice(0, 60) || 'LIG', '  gnina-webgpu            3D', ''];
-  lines.push(`${String(n).padStart(3)}  0  0  0  0  0  0  0  0  0999 V2000`);
-  for (let i = 0; i < n; i++) {
-    const a = atoms[i];
-    const el = (a.el ?? 'C').trim().slice(0, 3).padEnd(3, ' ');
-    lines.push(
-      `${a.x.toFixed(4).padStart(10)}${a.y.toFixed(4).padStart(10)}${a.z.toFixed(4).padStart(10)} ${el} 0  0  0  0  0  0  0  0  0  0  0  0`,
-    );
-  }
-  lines.push('M  END', '$$$$');
-  return `${lines.join('\n')}\n`;
 }
 
 createWorkerHarness({
@@ -356,7 +335,7 @@ createWorkerHarness({
     const totalItems = preparedItems.length;
     const scoredItems: StructureArtifact[] = [];
     const perItemTracks: Array<ResidueTrackArtifact | undefined> = [];
-    const perItemLigands: Array<SmallMoleculeItem | undefined> = [];
+    const perItemLigands: SmallMoleculeItem[][] = [];
     const transferViews: Array<ArrayBufferView | undefined> = [];
     const rootCtx = ctx;
 
@@ -400,7 +379,27 @@ createWorkerHarness({
         ? dockLigandCcd
         : prep.selectedLigand!.compId;
 
+    const sourceSdfForTopology =
+      useExternal && externalFmt === 'sdf'
+        ? ligandSdf
+        : useRcsbCcd
+          ? rcsbCcdSdf!
+          : !useExternal
+            ? (prep.selectedLigandSdf ?? '')
+            : '';
+    const sourceSdfRecords: SdfTopologyRecord[] = sourceSdfForTopology
+      ? parseSdfTopologyRecords(sourceSdfForTopology)
+      : [];
+
     const rows: GninaPoseScoreRow[] = [];
+    const emittedPoseEntries: Array<{
+      pose: GninaPoseForSdf;
+      row: GninaPoseScoreRow;
+      templateIdx: number;
+      poseNum: number;
+    }> = [];
+    const dockWarnings: string[] = [];
+    let anyOffFrame = false;
     let outputPdbText = prep.normalizedPdb;
     let outputCifText: string | undefined = struct.cifText;
     let outputTrajectoryPdb: string | undefined;
@@ -412,8 +411,21 @@ createWorkerHarness({
     let dockStats: DockingScoreSummary['dockStats'] | undefined;
 
     if (taskMode === 'score') {
+      const contactEval = evaluateScorePoseContacts(
+        typedReceptor.atoms,
+        typedPoses,
+        selectedLigandName,
+      );
+      if (contactEval.allFarOffFrame && contactEval.errorMessage) {
+        throw new Error(contactEval.errorMessage);
+      }
+      if (contactEval.anyOffFrame) {
+        anyOffFrame = true;
+        dockWarnings.push(...contactEval.warnings);
+      }
       for (let i = 0; i < typedPoses.length; i++) {
         const pose = typedPoses[i];
+        const contact = contactEval.perPose[i];
         ctx.progress(
           'score',
           Math.min(0.95, 0.5 + (i / typedPoses.length) * 0.45),
@@ -423,7 +435,7 @@ createWorkerHarness({
           contributions: true,
           signal: ctx.signal,
         });
-        rows.push({
+        const row: GninaPoseScoreRow = {
           poseId: typedPoses.length > 1 ? `${selectedLigandName}#${i + 1}` : selectedLigandName,
           ligandCode: selectedLigandName,
           ligandSource: useExternal
@@ -437,9 +449,14 @@ createWorkerHarness({
           cnnAffinity: Number(res.cnnAffinity),
           cnnVS: Number(res.cnnVS),
           vinaScore: Number(res.vinaScore),
+          minReceptorDistanceA: Number.isFinite(contact.minDistanceA) ? contact.minDistanceA : undefined,
+          contactsWithin6A: contact.contactsWithin6A,
+          ...(contact.offFrame ? { offFrame: true } : {}),
           models: formatPerModel(res.models),
           vinaTerms: formatVinaTerms(res.contributions, pose.rotors ?? 0),
-        });
+        };
+        rows.push(row);
+        emittedPoseEntries.push({ pose, row, templateIdx: i, poseNum: i + 1 });
       }
       if (useExternal) {
         outputPdbText = appendExternalLigandToReceptorPdb(prep.receptorPdb, typedPoses[0].atoms);
@@ -447,6 +464,19 @@ createWorkerHarness({
       }
     } else if (taskMode === 'minimize') {
       const primaryPose = typedPoses[0];
+      const contactEval = evaluateScorePoseContacts(
+        typedReceptor.atoms,
+        [primaryPose],
+        selectedLigandName,
+      );
+      if (contactEval.allFarOffFrame && contactEval.errorMessage) {
+        throw new Error(contactEval.errorMessage);
+      }
+      const contact = contactEval.perPose[0];
+      if (contactEval.anyOffFrame) {
+        anyOffFrame = true;
+        dockWarnings.push(...contactEval.warnings);
+      }
       ctx.progress(
         'minimize',
         0.52,
@@ -472,7 +502,7 @@ createWorkerHarness({
       });
       const poseRmsd = computePoseHeavyRmsd(primaryPose.atoms, minRes.pose.atoms);
 
-      rows.push({
+      const minRow: GninaPoseScoreRow = {
         poseId: `${selectedLigandName} (min)`,
         ligandCode: selectedLigandName,
         ligandSource: useExternal
@@ -491,9 +521,14 @@ createWorkerHarness({
         initialCnnVS: Number(initial.cnnVS),
         initialVinaScore: Number(initial.vinaScore),
         poseRmsd,
+        minReceptorDistanceA: Number.isFinite(contact.minDistanceA) ? contact.minDistanceA : undefined,
+        contactsWithin6A: contact.contactsWithin6A,
+        ...(contact.offFrame ? { offFrame: true } : {}),
         models: formatPerModel(finalScored.models),
         vinaTerms: formatVinaTerms(finalScored.contributions, minRes.pose.rotors ?? 0),
-      });
+      };
+      rows.push(minRow);
+      emittedPoseEntries.push({ pose: minRes.pose, row: minRow, templateIdx: 0, poseNum: 1 });
 
       if (!useExternal && prep.selectedLigand) {
         outputPdbText = applyMinimizedHoloLigandCoords(
@@ -624,7 +659,7 @@ createWorkerHarness({
           : 'holo-hetatm';
 
       for (const dp of dockRes.poses) {
-        rows.push({
+        const dockRow: GninaPoseScoreRow = {
           poseId: `${selectedLigandName} #${dp.rank}`,
           rank: Number(dp.rank),
           ligandCode: selectedLigandName,
@@ -638,6 +673,13 @@ createWorkerHarness({
           rmsdToBest: Number(dp.rmsdToBest ?? 0),
           models: formatPerModel(dp.models),
           vinaTerms: formatVinaTerms(dp.contributions, dp.pose.rotors ?? dockStats.rotors),
+        };
+        rows.push(dockRow);
+        emittedPoseEntries.push({
+          pose: dp.pose,
+          row: dockRow,
+          templateIdx: 0,
+          poseNum: Number(dp.rank),
         });
       }
 
@@ -658,6 +700,19 @@ createWorkerHarness({
     } else {
       // pocket-scan: baseline score + per-residue CNN ablation over pocket residues within pocketRadius Å
       const primaryPose = typedPoses[0];
+      const contactEval = evaluateScorePoseContacts(
+        typedReceptor.atoms,
+        [primaryPose],
+        selectedLigandName,
+      );
+      if (contactEval.allFarOffFrame && contactEval.errorMessage) {
+        throw new Error(contactEval.errorMessage);
+      }
+      const contact = contactEval.perPose[0];
+      if (contactEval.anyOffFrame) {
+        anyOffFrame = true;
+        dockWarnings.push(...contactEval.warnings);
+      }
       const pocketResidues = findPocketResidues(
         prep.receptorPdb,
         primaryPose.atoms,
@@ -690,7 +745,7 @@ createWorkerHarness({
             })
           : { baseline, atoms: [], residues: [] };
 
-      rows.push({
+      const scanRow: GninaPoseScoreRow = {
         poseId: selectedLigandName,
         ligandCode: selectedLigandName,
         ligandSource: useExternal
@@ -704,9 +759,14 @@ createWorkerHarness({
         cnnAffinity: Number(baseline.cnnAffinity),
         cnnVS: Number(baseline.cnnVS),
         vinaScore: Number(baseline.vinaScore),
+        minReceptorDistanceA: Number.isFinite(contact.minDistanceA) ? contact.minDistanceA : undefined,
+        contactsWithin6A: contact.contactsWithin6A,
+        ...(contact.offFrame ? { offFrame: true } : {}),
         models: formatPerModel(baseline.models),
         vinaTerms: formatVinaTerms(baseline.contributions, primaryPose.rotors ?? 0),
-      });
+      };
+      rows.push(scanRow);
+      emittedPoseEntries.push({ pose: primaryPose, row: scanRow, templateIdx: 0, poseNum: 1 });
 
       // Map residue ablation ΔCNN_VS onto receptor polymer sequence + B-factors
       const deltaByResId = new Map<string, number>();
@@ -813,6 +873,8 @@ createWorkerHarness({
       ...(pocketResiduesScanned !== undefined ? { pocketResiduesScanned, pocketRadius } : {}),
       ...(dockBox ? { box: dockBox } : {}),
       ...(dockStats ? { dockStats } : {}),
+      ...(anyOffFrame ? { offFrame: true } : {}),
+      ...(dockWarnings.length > 0 ? { warnings: dockWarnings } : {}),
       rows,
     };
 
@@ -878,52 +940,42 @@ createWorkerHarness({
       provenance: {
         ...struct.provenance,
         quantization: precision,
+        ...(dockWarnings.length > 0
+          ? { warnings: [...(struct.provenance?.warnings ?? []), ...dockWarnings] }
+          : {}),
       },
     };
 
     scoredItems.push(memberStructure);
     perItemTracks.push(trackArtifact);
-    // Emit SmallMoleculeItem from the top docked/minimized/scored ligand pose (preserving upstream SMILES/CCD)
+    // Emit ALL docked/minimized/scored poses as SmallMoleculeItems preserving original bond table,
+    // explicit hydrogens (transformed into each pose's local rigid frame), and M  CHG formal charges.
     const emittedCcd =
       upstreamLigandMeta?.ccdCode ||
       (useRcsbCcd ? dockLigandCcd : !useExternal && prep.selectedLigand ? prep.selectedLigand.compId : undefined);
-    const topPoseLines = outputPdbText
-      .split(/\r?\n/)
-      .filter((l) => l.startsWith('HETATM') && l.length >= 54);
-    const topLigAtoms: Array<{ x: number; y: number; z: number; el: string }> = [];
-    if (topPoseLines.length > 0) {
-      const targetCode = (emittedCcd || 'LIG').slice(0, 3).toUpperCase();
-      for (const l of topPoseLines) {
-        const rn = l.slice(17, 20).trim().toUpperCase();
-        if (rn !== targetCode && !(useExternal && rn === 'LIG')) continue;
-        const x = Number(l.slice(30, 38));
-        const y = Number(l.slice(38, 46));
-        const z = Number(l.slice(46, 54));
-        const el = l.slice(76, 78).trim() || l.slice(12, 16).replace(/[^A-Za-z]/g, '').slice(0, 1) || 'C';
-        if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
-          topLigAtoms.push({ x, y, z, el });
-        }
-      }
-    }
-    if (topLigAtoms.length > 0) {
-      const ligName = upstreamLigandMeta?.name || emittedCcd || selectedLigandName || 'LIG';
-      perItemLigands.push({
-        id: `gnina-lig-${itemIdx + 1}`,
-        name: `${ligName} (GNINA #1)`,
+    const ligBaseName = upstreamLigandMeta?.name || emittedCcd || selectedLigandName || 'LIG';
+    const itemLigands: SmallMoleculeItem[] = [];
+    for (const entry of emittedPoseEntries) {
+      const template = sourceSdfRecords[entry.templateIdx] ?? sourceSdfRecords[0] ?? null;
+      const poseTitle = `${ligBaseName} #${entry.poseNum}`;
+      const formatted = formatPoseToTopologySdf(entry.pose, template, poseTitle);
+      itemLigands.push({
+        id: totalItems > 1 ? `gnina-lig-${itemIdx + 1}-p${entry.poseNum}` : `gnina-lig-${entry.poseNum}`,
+        name: `${ligBaseName} (GNINA #${entry.poseNum})`,
         ...(upstreamLigandMeta?.smiles ? { smiles: upstreamLigandMeta.smiles } : {}),
         ...(emittedCcd ? { ccdCode: emittedCcd } : {}),
-        sdfText: formatPoseAtomsToSdf(topLigAtoms, ligName),
-        hasExplicitH: false,
+        sdfText: formatted.sdfText,
+        ...(formatted.chargeKnown ? { netCharge: formatted.netCharge } : {}),
+        hasExplicitH: formatted.hasExplicitH,
         sourceRole: taskMode === 'dock' ? 'docked-pose' : 'extracted-hetatm',
         affinityMeta: {
-          cnnScore: primaryRow.cnnScore,
-          cnnAffinity: primaryRow.cnnAffinity,
-          minimizedAffinity: primaryRow.vinaScore,
+          cnnScore: entry.row.cnnScore,
+          cnnAffinity: entry.row.cnnAffinity,
+          minimizedAffinity: entry.row.vinaScore,
         },
       });
-    } else {
-      perItemLigands.push(undefined);
     }
+    perItemLigands.push(itemLigands);
     transferViews.push(caCopy, bbCopy, obsCopy);
     }
 
@@ -939,13 +991,16 @@ createWorkerHarness({
       outputs.track = repTrack;
       transferViews.push(repTrack.values);
     }
-    const emittedLigItems = perItemLigands.filter((x): x is SmallMoleculeItem => Boolean(x));
+    const emittedLigItems = perItemLigands.flat();
     if (emittedLigItems.length > 0) {
-      const repLig = perItemLigands[representativeIndex] ?? emittedLigItems[0];
+      const repLig = perItemLigands[representativeIndex]?.[0] ?? emittedLigItems[0];
       const ligArt: SmallMoleculeArtifact = {
         kind: 'SmallMoleculeArtifact',
         id: `gnina-ligands-${outStructure.id}`,
-        label: `GNINA ${repLig.name}`,
+        label:
+          emittedLigItems.length > 1
+            ? `GNINA ${repLig.ccdCode ?? repLig.name.replace(/\s*\(GNINA #\d+\)$/, '')} (${emittedLigItems.length} poses)`
+            : `GNINA ${repLig.name}`,
         sourceModelId: 'gnina',
         sourceFormat: 'sdf',
         items: emittedLigItems,

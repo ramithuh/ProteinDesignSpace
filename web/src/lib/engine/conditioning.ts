@@ -4558,27 +4558,24 @@ export function resolveLocalFoldEffectiveConfig(
 
   const ligandCcdCodes: string[] = (
     Array.isArray(p.ligandCcdCodes)
-      ? (p.ligandCcdCodes as unknown[]).flatMap((s) => String(s ?? '').split(/[,;\s]+/))
-      : String(p.ligandCcdCodes ?? '').split(/[,;\s]+/)
+      ? (p.ligandCcdCodes as unknown[]).flatMap((s) => String(s ?? '').split(/[:,;\s]+/))
+      : String(p.ligandCcdCodes ?? '').split(/[:,;\s]+/)
   )
     .map((s) => s.trim().toUpperCase())
-    .filter((s) => s.length > 0 && /[A-Z0-9]/.test(s));
-  const dnaSeqs: string[] = Array.isArray(p.dnaSequences)
-    ? (p.dnaSequences as string[])
-        .map((s) => String(s).replace(/[^ACGTN]/gi, '').toUpperCase())
-        .filter(Boolean)
-    : String(p.dnaSequences ?? '')
-        .split(/[:,;\s]+/)
-        .map((s) => s.replace(/[^ACGTN]/gi, '').toUpperCase())
-        .filter(Boolean);
-  const rnaSeqs: string[] = Array.isArray(p.rnaSequences)
-    ? (p.rnaSequences as string[])
-        .map((s) => String(s).replace(/[^ACGUN]/gi, '').toUpperCase())
-        .filter(Boolean)
-    : String(p.rnaSequences ?? '')
-        .split(/[:,;\s]+/)
-        .map((s) => s.replace(/[^ACGUN]/gi, '').toUpperCase())
-        .filter(Boolean);
+    .filter((s) => s.length > 0);
+  const splitRawNucleicTokens = (raw: unknown): string[] => {
+    const items = Array.isArray(raw) ? (raw as unknown[]).map((s) => String(s ?? '')) : [String(raw ?? '')];
+    return items
+      .flatMap((item) => {
+        const lines = item.split(/\r?\n/);
+        const body = lines.length > 1 ? lines.filter((l) => !l.trim().startsWith('>')) : lines;
+        return body.join(' ').split(/[:,;\s]+/);
+      })
+      .map((s) => s.trim().toUpperCase())
+      .filter(Boolean);
+  };
+  const dnaSeqs: string[] = splitRawNucleicTokens(p.dnaSequences);
+  const rnaSeqs: string[] = splitRawNucleicTokens(p.rnaSequences);
   const secondaryStructure =
     modelKey === 'nucleo1' ? normalizeDotBracketSecondaryStructure(p.secondaryStructure) : '';
 

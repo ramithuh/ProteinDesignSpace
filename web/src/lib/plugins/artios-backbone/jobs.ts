@@ -1417,6 +1417,7 @@ export function buildArtiosBackboneArtifact(
       quantization: options.precision,
       diffusionStepsScheduled: options.numSteps,
       diffusionStepsRun: result.stepsRun,
+      executionBackend: backend === 'cpu' ? ('cpu-fallback' as const) : ('webgpu' as const),
       ...(backend === 'cpu' ? { degradedFallback: 'cpu-js' as const } : {}),
       ...(warnings.length ? { warnings } : {}),
     },

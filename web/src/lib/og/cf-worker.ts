@@ -217,16 +217,16 @@ async function decodeLinkSearchParams(
         ],
       };
     }
-    return parseFlowDsl(rawFlow);
+    return parseFlowDsl(rawFlow, { strictParams: true });
   }
   if (sp.has('recipe')) {
     return parseRecipeSafe(sp.get('recipe') ?? '');
   }
   if (sp.has('g') || sp.has('p')) {
-    return decodeWorkflowQuery(rawSearch);
+    return decodeWorkflowQuery(rawSearch, { strictParams: true });
   }
   if (sp.has('url')) {
-    return decodeWorkflowQuery(sp.get('url') ?? '');
+    return decodeWorkflowQuery(sp.get('url') ?? '', { strictParams: true });
   }
   return null;
 }
@@ -383,7 +383,7 @@ export async function handleLinkRequest(request: Request): Promise<Response> {
               },
             ]);
           }
-          result = parseFlowDsl(body.flow);
+          result = parseFlowDsl(body.flow, { strictParams: true });
         } else if ('recipe' in body && body.recipe !== undefined) {
           if (typeof body.recipe === 'string') {
             result = parseRecipeSafe(body.recipe);
@@ -400,7 +400,7 @@ export async function handleLinkRequest(request: Request): Promise<Response> {
               { code: 'INVALID_INPUT', message: 'Field "url" must be a string.' },
             ]);
           }
-          result = await decodeWorkflowQuery(body.url);
+          result = await decodeWorkflowQuery(body.url, { strictParams: true });
         } else if ('graph' in body && body.graph !== undefined) {
           if (
             !body.graph ||
@@ -459,7 +459,7 @@ export async function handleLinkRequest(request: Request): Promise<Response> {
         if (isYamlRecipe) {
           result = parseRecipeSafe(trimmed);
         } else if (isQueryString) {
-          result = await decodeWorkflowQuery(trimmed);
+          result = await decodeWorkflowQuery(trimmed, { strictParams: true });
         } else {
           if (trimmed.length > MAX_HASH_CHARS) {
             return linkErrorResponse(400, [
@@ -469,7 +469,7 @@ export async function handleLinkRequest(request: Request): Promise<Response> {
               },
             ]);
           }
-          result = parseFlowDsl(trimmed);
+          result = parseFlowDsl(trimmed, { strictParams: true });
         }
       }
     }

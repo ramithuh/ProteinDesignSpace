@@ -709,7 +709,7 @@ createWorkerHarness({
                 key: 'converged',
                 label: 'Converged',
                 category: 'Relaxation',
-                type: 'classification' as const,
+                type: 'metric' as const,
               },
             ]
           : []),
@@ -746,25 +746,11 @@ createWorkerHarness({
         };
       });
 
-      // Emit the lowest-energy (or first) molecule as a 3D StructureArtifact with partial charges in B-factors
+      // Emit all evaluated molecules as 3D StructureArtifacts with partial charges in B-factors
       const bestMol =
         sameStoich && evaluated.length > 1
           ? evaluated.reduce((best, cur) => (cur.energyEv < best.energyEv ? cur : best), evaluated[0])
           : evaluated[0];
-      const clampedBfactors = Array.from(bestMol.charges, (q) =>
-        Math.max(-99.9, Math.min(999.9, Number.isFinite(q) ? q : 0)),
-      );
-      const pdbText = aimnetMod.writePDB(
-        { ...bestMol.mol, coords: bestMol.finalCoords },
-        {
-          resName: (bestMol.mol.resName || 'LIG').slice(0, 3).toUpperCase(),
-          chainId: 'L',
-          resSeq: 1,
-          bfactors: clampedBfactors,
-          title: `AIMNet2 wB97M-D3 ${taskMode} ${bestMol.label} E=${bestMol.energyEv.toFixed(6)} eV`,
-        },
-      );
-      const geom = computeMoleculeGeometry(bestMol.finalCoords);
       const runHash = fnv1a(
         JSON.stringify({
           taskMode,
@@ -782,6 +768,56 @@ createWorkerHarness({
         ...(activeBackend === 'cpu' && fallbackNote ? { degradedFallback: fallbackNote } : {}),
       };
 
+      const buildMolStructure = (
+        ev: (typeof evaluated)[number],
+        idx: number,
+      ): StructureArtifact => {
+        const clampedBfactors = Array.from(ev.charges, (q) =>
+          Math.max(-99.9, Math.min(999.9, Number.isFinite(q) ? q : 0)),
+        );
+        const evPdbText = aimnetMod.writePDB(
+          { ...ev.mol, coords: ev.finalCoords },
+          {
+            resName: (ev.mol.resName || 'LIG').slice(0, 3).toUpperCase(),
+            chainId: 'L',
+            resSeq: 1,
+            bfactors: clampedBfactors,
+            title: `AIMNet2 wB97M-D3 ${taskMode} ${ev.label} E=${ev.energyEv.toFixed(6)} eV`,
+          },
+        );
+        const evGeom = computeMoleculeGeometry(ev.finalCoords);
+        return {
+          kind: 'StructureArtifact',
+          id: evaluated.length === 1 ? `aimnet2-struct-${runHash}` : `aimnet2-struct-${runHash}-${idx + 1}`,
+          label: `${ev.label} (AIMNet2 ${taskMode === 'relax' ? 'relaxed' : 'scored'})`,
+          sequence: '',
+          length: 0,
+          caCoords: new Float32Array(0),
+          backbone4Coords: new Float32Array(0),
+          pdbText: evPdbText,
+          geometry: {
+            length: 0,
+            rg: evGeom.rg,
+            meanCaDist: 0,
+            chainBreaks: 0,
+            clashes: 0,
+            helixPct: 0,
+            sheetPct: 0,
+            coilPct: 0,
+          },
+          diagnostics: {
+            chainCount: 1,
+            chainLengths: [],
+            hasLigands: true,
+            ligandNames: [ev.label],
+            hasNucleicAcids: false,
+            nucleicAcidChains: [],
+          },
+          sourceModelId: 'aimnet2',
+          provenance,
+        };
+      };
+
       const table: PropertyTableArtifact = {
         kind: 'PropertyTable',
         id: `aimnet2-${taskMode}-${runHash}`,
@@ -793,36 +829,34 @@ createWorkerHarness({
         provenance,
       };
 
-      const structure: StructureArtifact = {
-        kind: 'StructureArtifact',
-        id: `aimnet2-struct-${runHash}`,
-        label: `${bestMol.label} (AIMNet2 ${taskMode === 'relax' ? 'relaxed' : 'scored'})`,
-        sequence: '',
-        length: 0,
-        caCoords: new Float32Array(0),
-        backbone4Coords: new Float32Array(0),
-        pdbText,
-        geometry: {
-          length: 0,
-          rg: geom.rg,
-          meanCaDist: 0,
-          chainBreaks: 0,
-          clashes: 0,
-          helixPct: 0,
-          sheetPct: 0,
-          coilPct: 0,
-        },
-        diagnostics: {
-          chainCount: 1,
-          chainLengths: [],
-          hasLigands: true,
-          ligandNames: [bestMol.label],
-          hasNucleicAcids: false,
-          nucleicAcidChains: [],
-        },
-        sourceModelId: 'aimnet2',
-        provenance,
-      };
+      const allStructures = evaluated.map((ev, idx) => buildMolStructure(ev, idx));
+      const bestIdx = Math.max(0, evaluated.indexOf(bestMol));
+      const primaryStruct = allStructures[bestIdx] ?? allStructures[0];
+      const structure: StructureArtifact =
+        allStructures.length > 1
+          ? {
+              ...primaryStruct,
+              id: `aimnet2-struct-${runHash}`,
+              collection: {
+                kind: 'Collection',
+                schema: 'denovo.collection/v1',
+                id: `aimnet2-col-${runHash}`,
+                familyKey: `aimnet2-${runHash}`,
+                collectionKind: 'independent-candidates',
+                requestedCount: allStructures.length,
+                complete: true,
+                items: allStructures,
+                keys: evaluated.map((ev) => ev.id),
+                representativeSelection: {
+                  selectedKey: evaluated[bestIdx]?.id ?? evaluated[0].id,
+                  criterion: sameStoich ? 'lowest-energy' : 'first-molecule',
+                  totalMembers: allStructures.length,
+                  selectedIndex: bestIdx,
+                  scoreValue: bestMol.energyEv,
+                },
+              },
+            }
+          : primaryStruct;
 
       const ligands: SmallMoleculeArtifact = {
         kind: 'SmallMoleculeArtifact',

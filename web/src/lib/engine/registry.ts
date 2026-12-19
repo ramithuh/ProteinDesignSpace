@@ -4119,6 +4119,7 @@ export const ADAPTER_REGISTRY: Record<string, AdapterManifest> = {
       folds: { type: 'FoldedStructure', required: false },
       metrics: { type: 'DesignabilityMetrics', required: false },
       track: { type: 'ResidueTrack', required: false },
+      structure: { type: 'StructureArtifact', required: false },
       table: { type: 'PropertyTable', required: false },
     },
     modeParamKey: 'mode',
@@ -4156,7 +4157,7 @@ export const ADAPTER_REGISTRY: Record<string, AdapterManifest> = {
         label: 'Score residues',
         description: 'Compute a per-residue numeric ResidueTrack from input structure coordinates.',
         requiredInputs: ['structure'],
-        activeOutputs: ['track'],
+        activeOutputs: ['track', 'structure'],
       },
       {
         id: 'assay',
@@ -4604,6 +4605,22 @@ export const ADAPTER_REGISTRY: Record<string, AdapterManifest> = {
   idpfold2: IDPFOLD2_MANIFEST,
 };
 
+/**
+ * Per-adapter output ports that act as passthrough relays rather than the node's primary
+ * computed modality (e.g., AbLang2 relays `sequences` even in `seqcoding`/`rescoding` mode).
+ * Used by the unified primary-output chooser so non-passthrough outputs win without changing
+ * global `PORT_TYPE_PRIORITY`.
+ */
+export const PASSTHROUGH_OUTPUT_PORTS: Readonly<Record<string, ReadonlySet<string>>> = {
+  ablang2: new Set(['sequences']),
+};
+
+/**
+ * Adapters whose primary interactive output is a 3D conformational ensemble even when a
+ * summary `PropertyTable` or `ResidueTrack` is emitted alongside `structure`.
+ */
+export const ENSEMBLE_3D_PRIMARY_ADAPTERS: ReadonlySet<string> = new Set(['idpfold2']);
+
 export interface PresetDefinition {
   id: string;
   name: string;
@@ -4856,14 +4873,14 @@ export const WORKFLOW_PRESETS: PresetDefinition[] = [
           adapterId: 'localfold-af2',
           label: 'AF2 Model 1 (Native)',
           params: { recycles: 1, maxSequences: 1, seed: 0 },
-          position: { x: 340, y: 368 },
+          position: { x: 340, y: 400 },
         },
         {
           id: 'score_native',
           adapterId: 'designability-scorer',
           label: 'Score (Native)',
           params: { scRmsdThreshold: 2.0, plddtThreshold: 70 },
-          position: { x: 640, y: 344 },
+          position: { x: 640, y: 400 },
         },
       ],
       edges: [
@@ -5058,7 +5075,7 @@ export const WORKFLOW_PRESETS: PresetDefinition[] = [
           adapterId: 'aimnet2',
           label: 'AIMNet2 Relax',
           position: { x: 690, y: 180 },
-          params: { taskMode: 'relax', ensembleMode: 'ensemble', maxForceTol: 0.01, maxSteps: 200 },
+          params: { taskMode: 'relax', ensembleMode: 'ensemble', maxForceTol: 0.01, maxSteps: 400 },
         },
         {
           id: 'admet',

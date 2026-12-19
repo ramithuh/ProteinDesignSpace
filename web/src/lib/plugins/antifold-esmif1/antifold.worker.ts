@@ -3,7 +3,7 @@
 // Supports AntiFold (antibody CDR-focused inverse folding) & ESM-IF1 (general GVP-Transformer).
 // Wrapped in Layer 1 `createWorkerHarness()` for standardized lifecycle, progress, and disposal.
 
-import { evictCachedUrls, makeCachedFetch } from '$lib/engine/opfs-cache';
+import { evictCachedUrls, isWeightIntegrityError, makeCachedFetch } from '$lib/engine/opfs-cache';
 import {
   compileAntiFoldDesignPlan,
   computeChainLengths,
@@ -362,10 +362,8 @@ async function ensureEngine(
 
   const loadOnce = async (retried: boolean): Promise<GvpEngine> => {
     const fetchedUrls: string[] = [];
-    let anyFromCache = false;
-    const cachedFetch = makeCachedFetch((u, fromCache) => {
+    const cachedFetch = makeCachedFetch((u) => {
       fetchedUrls.push(u);
-      if (fromCache) anyFromCache = true;
     });
 
     ctx.progress('weights', 0.05, `Fetching ${displayName} (${precision.toUpperCase()}) weights...`);
@@ -393,19 +391,13 @@ async function ensureEngine(
           const totMb = total > 0 ? (total / 1024 / 1024).toFixed(1) : '?';
           ctx.progress(
             'weights',
-            Math.min(0.92, 0.06 + frac * 0.86),
+            Math.min(0.4, 0.06 + frac * 0.34),
             `${displayName} weights (${precision.toUpperCase()}): ${mb} / ${totMb} MB`,
           );
         },
       })) as GvpEngine;
     } catch (err) {
-      const errMsg = err instanceof Error ? err.message : String(err);
-      if (
-        !retried &&
-        anyFromCache &&
-        fetchedUrls.length > 0 &&
-        /sha-?256|mismatch|manifest|incomplete|invalid safetensors/i.test(errMsg)
-      ) {
+      if (!retried && fetchedUrls.length > 0 && isWeightIntegrityError(err)) {
         await evictCachedUrls(fetchedUrls);
         return await loadOnce(true);
       }
@@ -526,7 +518,7 @@ createWorkerHarness({
           if (ctx.signal.aborted) throw new Error('Workflow run cancelled');
           ctx.progress(
             'sample',
-            i / numSequences,
+            0.4 + (i / numSequences) * 0.58,
             `${displayName} (${samplingMode}) designing seq ${i + 1}/${numSequences}...`,
           );
 
@@ -670,7 +662,7 @@ createWorkerHarness({
           const itemSeed = deriveStableItemSeed(seed, 'mpnn', item.key);
           ctx.progress(
             'sample',
-            completedSeqs / totalPlanned,
+            0.4 + (completedSeqs / totalPlanned) * 0.58,
             `Backbone ${bIdx + 1}/${fanoutPlan.backboneCount} · ${displayName} seq ${q + 1}/${subplan.items.length}`,
           );
 

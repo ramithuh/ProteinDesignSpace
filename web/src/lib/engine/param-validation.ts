@@ -5,8 +5,9 @@ import type { WorkflowNode } from './types';
 import { isValidPdbId, normalizePdbId } from '$lib/protein-ops/rcsb';
 import { isValidUniProtId, normalizeUniProtId } from '$lib/protein-ops/alphafold-db';
 import { parseStructureText } from '$lib/protein-ops/pdb';
-import { ADAPTER_REGISTRY } from './registry';
+import { ADAPTER_REGISTRY, LOCALFOLD_MODEL_OPTIONS } from './registry';
 import { SANDBOX_LIMITS } from '../sandbox/limits';
+import { parseSmilesInput } from '../plugins/admet-ai/helpers';
 import {
   fieldToNumericSpec,
   isValidResidueSelectorToken,
@@ -152,18 +153,18 @@ export const NUMERIC_SPECS: Record<string, Record<string, NumericFieldSpec>> = O
 );
 
 /**
- * Strip non-numeric characters from a live text draft so letters like `5r` or `1e5`
- * can never appear in numeric inputs across Safari, Firefox, or Chrome.
+ * Strip stray letters/symbols from a live numeric draft while preserving a leading
+ * minus sign (`-`) and a single decimal point (`.`) so inputs like `-5` or `1.5`
+ * are never silently mangled into `5` or `15` before validation/clamping.
  */
-export function sanitizeNumericDraft(raw: string, integer: boolean): string {
-  if (integer) {
-    return raw.replace(/[^0-9]/g, '');
-  }
+export function sanitizeNumericDraft(raw: string, _integer: boolean): string {
   let seenDot = false;
   let out = '';
   for (let i = 0; i < raw.length; i++) {
     const ch = raw[i];
     if (ch >= '0' && ch <= '9') {
+      out += ch;
+    } else if (ch === '-' && out.length === 0) {
       out += ch;
     } else if (ch === '.' && !seenDot) {
       seenDot = true;
@@ -188,12 +189,15 @@ export function validateNumericDraft(raw: string, spec: NumericFieldSpec): Valid
   const trimmed = raw.trim();
   const unitSuffix = spec.unit ? ` ${spec.unit}` : '';
   const rangeText = `${spec.min}–${spec.max}${unitSuffix}`;
-  if (trimmed === '' || trimmed === '.') {
+  if (trimmed === '' || trimmed === '.' || trimmed === '-' || trimmed === '-.') {
     return { status: 'error', message: `Enter ${rangeText}` };
   }
   const n = Number(trimmed);
   if (!Number.isFinite(n)) {
     return { status: 'error', message: `Enter a valid number (${rangeText})` };
+  }
+  if (spec.integer && (!Number.isInteger(n) || trimmed.includes('.'))) {
+    return { status: 'error', value: n, message: `Whole number required (${rangeText})` };
   }
   if (n < spec.min) {
     return { status: 'error', value: n, message: `Min ${spec.min}${unitSuffix} (${rangeText})` };
@@ -210,7 +214,7 @@ export function validateNumericDraft(raw: string, spec: NumericFieldSpec): Valid
 /** Parse, round (if integer), and clamp a numeric draft on commit/blur. */
 export function commitNumericDraft(raw: string, spec: NumericFieldSpec, fallback: number): number {
   const trimmed = raw.trim();
-  if (trimmed === '' || trimmed === '.') {
+  if (trimmed === '' || trimmed === '.' || trimmed === '-' || trimmed === '-.') {
     return clampNumeric(fallback, spec);
   }
   const n = Number(trimmed);
@@ -530,6 +534,349 @@ export function validateSequenceText(
     allNucleic,
     message: summary,
   };
+}
+
+/**
+ * Resolve the per-chain polymer kind (`'protein' | 'rna' | 'dna'`) for a single parsed FASTA
+ * entry's residues, using the same auto-detection rules as `validateSequenceText`.
+ */
+export function resolveEntryChainPolymerKinds(
+  residues: ReadonlyArray<{ chainIdx: number; aa: string }>,
+  polymerModeRaw: SequencePolymerMode = 'auto',
+): Array<'protein' | 'rna' | 'dna'> {
+  const polymerMode = normalizeSequencePolymerMode(polymerModeRaw);
+  const chainSeqs: string[] = [];
+  for (const r of residues) {
+    while (chainSeqs.length <= r.chainIdx) chainSeqs.push('');
+    chainSeqs[r.chainIdx] += r.aa.toUpperCase();
+  }
+  if (chainSeqs.length === 0) return [];
+  if (polymerMode === 'protein' || polymerMode === 'rna' || polymerMode === 'dna') {
+    return chainSeqs.map(() => polymerMode);
+  }
+  const entryHasAutoRna = chainSeqs.some((c) => isAutoDetectedRnaChain(c));
+  return chainSeqs.map((chain) => {
+    if (isAutoDetectedRnaChain(chain)) return 'rna';
+    if (entryHasAutoRna && isAutoDetectedDnaPartnerChain(chain)) return 'dna';
+    return 'protein';
+  });
+}
+
+export interface HoloCcdValidationResult {
+  valid: boolean;
+  codes: string[];
+  invalidTokens: string[];
+  error: string | null;
+}
+
+/**
+ * Validate raw Boltz-2 / AF3 / ESMFold2 / BioEmu2 `ligandCcdCodes` without silently dropping
+ * malformed tokens like `"!!!"` or `>5`-char strings.
+ */
+export function validateHoloLigandCcdCodes(raw: unknown): HoloCcdValidationResult {
+  const rawParts = Array.isArray(raw)
+    ? (raw as unknown[]).map((s) => String(s ?? ''))
+    : [String(raw ?? '')];
+  const joinedRaw = rawParts.join(' ').trim();
+  if (!joinedRaw) {
+    return { valid: true, codes: [], invalidTokens: [], error: null };
+  }
+
+  const tokens = rawParts
+    .flatMap((part) => part.split(/[:,;\s]+/))
+    .map((s) => s.trim().toUpperCase())
+    .filter((s) => s.length > 0);
+
+  if (tokens.length === 0) {
+    return {
+      valid: false,
+      codes: [],
+      invalidTokens: [joinedRaw],
+      error: `Invalid Ligand CCD code input "${joinedRaw}" (expected 1–5 alphanumeric characters, e.g. ATP, STI, ZN).`,
+    };
+  }
+
+  const codes: string[] = [];
+  const invalidTokens: string[] = [];
+  for (const tok of tokens) {
+    if (/^[A-Z0-9]{1,5}$/.test(tok)) {
+      codes.push(tok);
+    } else {
+      invalidTokens.push(tok);
+    }
+  }
+
+  if (invalidTokens.length > 0) {
+    return {
+      valid: false,
+      codes,
+      invalidTokens,
+      error: `Invalid Ligand CCD code${invalidTokens.length > 1 ? 's' : ''}: ${invalidTokens.join(', ')} (expected 1–5 alphanumeric characters, e.g. ATP, STI, HEM, ZN).`,
+    };
+  }
+
+  return { valid: true, codes, invalidTokens: [], error: null };
+}
+
+export interface HoloNucleicValidationResult {
+  valid: boolean;
+  sequences: string[];
+  illegalChars: string[];
+  error: string | null;
+}
+
+/**
+ * Validate raw Boltz-2 / AF3 / ESMFold2 / BioEmu2 `dnaSequences` or `rnaSequences`
+ * WITHOUT silently stripping illegal characters (prevents register shift bugs).
+ */
+export function validateHoloNucleicSequences(
+  raw: unknown,
+  kind: 'dna' | 'rna',
+): HoloNucleicValidationResult {
+  const allowed = kind === 'dna' ? VALID_DNA_SET : VALID_RNA_SET;
+  const label = kind === 'dna' ? 'DNA' : 'RNA';
+  const alphabetHint = kind === 'dna' ? 'A, C, G, T, N' : 'A, C, G, U, N';
+  const wrongBase = kind === 'dna' ? 'U' : 'T';
+  const wrongHint =
+    kind === 'dna' ? ' (uracil "U" belongs in RNA sequences, not DNA)' : ' (thymine "T" belongs in DNA sequences, not RNA)';
+
+  const rawItems = Array.isArray(raw)
+    ? (raw as unknown[]).map((s) => String(s ?? ''))
+    : [String(raw ?? '')];
+  const joinedRaw = rawItems.join('\n').trim();
+  if (!joinedRaw) {
+    return { valid: true, sequences: [], illegalChars: [], error: null };
+  }
+
+  const illegal = new Set<string>();
+  const sequences: string[] = [];
+
+  for (const item of rawItems) {
+    // Allow multiline FASTA headers (`>...`) while rejecting stray `>` inline on single-line inputs
+    const lines = item.split(/\r?\n/);
+    const bodyLines = lines.length > 1 ? lines.filter((l) => !l.trim().startsWith('>')) : lines;
+    const tokens = bodyLines
+      .join(' ')
+      .split(/[:,;\s]+/)
+      .map((s) => s.trim().toUpperCase())
+      .filter(Boolean);
+    for (const tok of tokens) {
+      let clean = '';
+      for (const ch of tok) {
+        if (allowed.has(ch)) {
+          clean += ch;
+        } else {
+          illegal.add(ch);
+        }
+      }
+      if (clean.length > 0) {
+        sequences.push(clean);
+      }
+    }
+  }
+
+  if (illegal.size > 0) {
+    const chars = [...illegal];
+    const shown = chars.slice(0, 6).join(', ');
+    const extra = chars.length > 6 ? ` (+${chars.length - 6} more)` : '';
+    const extraHint = illegal.has(wrongBase) ? wrongHint : '';
+    return {
+      valid: false,
+      sequences,
+      illegalChars: chars,
+      error: `Invalid ${label} character${chars.length > 1 ? 's' : ''}: ${shown}${extra} — allowed bases are ${alphabetHint}${extraHint}.`,
+    };
+  }
+
+  if (sequences.length === 0) {
+    return {
+      valid: false,
+      sequences: [],
+      illegalChars: [],
+      error: `Invalid ${label} sequence input "${joinedRaw}" — allowed bases are ${alphabetHint}.`,
+    };
+  }
+
+  return { valid: true, sequences, illegalChars: [], error: null };
+}
+
+export interface ContigValidationResult {
+  valid: boolean;
+  error: string | null;
+  templateSpans: Array<{ chain: string; start: number; end: number }>;
+}
+
+/**
+ * Validate RFdiffusion (`10-20/A1-15/10-20`, `A1-50/0 50-100`) and RFdiffusion3
+ * (`25,A16-35,25`, `64,/0,A1-40`, `25-25,A16-35`) contig syntax and numeric ranges.
+ */
+export function validateContigSyntax(
+  raw: string,
+  dialect: 'rfdiffusion' | 'rfd3',
+): ContigValidationResult {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) {
+    return { valid: true, error: null, templateSpans: [] };
+  }
+
+  // Reject malformed slashes like `//`, trailing `/`, or non-`/0` leading slash
+  if (/\/\//.test(trimmed) || /\/$/.test(trimmed) || /^\/(?!0(?=$|[\s,]))/.test(trimmed)) {
+    return {
+      valid: false,
+      error: `Malformed contig "${trimmed}" (unexpected "/" separator).`,
+      templateSpans: [],
+    };
+  }
+
+  // Protect valid chain-break markers `/0` before splitting on `/`, `,`, and whitespace
+  const tokenized = trimmed
+    .replace(/(^|[\s,])\/0(?=$|[\s,])/g, '$1 __CHAIN_BREAK__ ')
+    .replace(/\/0(?=$|[\s,])/g, ' __CHAIN_BREAK__ ');
+  const parts = tokenized
+    .split(/[,\s/]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  if (parts.length === 0) {
+    return {
+      valid: false,
+      error: `Invalid contig "${trimmed}".`,
+      templateSpans: [],
+    };
+  }
+
+  const templateSpans: Array<{ chain: string; start: number; end: number }> = [];
+  let nonBreakCount = 0;
+
+  for (const part of parts) {
+    if (part === '__CHAIN_BREAK__') continue;
+    nonBreakCount++;
+
+    // 1. Generated de novo length range: e.g. `10-20`, `50-100`, or RFD3 `25-25P`
+    const genRange =
+      dialect === 'rfd3'
+        ? /^(\d+)-(\d+)[PRDN]?$/i.exec(part)
+        : /^(\d+)-(\d+)$/.exec(part);
+    if (genRange) {
+      const lo = Number(genRange[1]);
+      const hi = Number(genRange[2]);
+      if (lo < 1 || hi < 1) {
+        return {
+          valid: false,
+          error: `Invalid contig length range "${part}" (length must be ≥ 1).`,
+          templateSpans: [],
+        };
+      }
+      if (lo > hi) {
+        return {
+          valid: false,
+          error: `Reversed contig length range "${part}" (start ${lo} > end ${hi}).`,
+          templateSpans: [],
+        };
+      }
+      continue;
+    }
+
+    // 2. Single generated length: e.g. `25`, `64`, or RFD3 `25P`
+    const genSingle =
+      dialect === 'rfd3' ? /^(\d+)[PRDN]?$/i.exec(part) : /^(\d+)$/.exec(part);
+    if (genSingle) {
+      const len = Number(genSingle[1]);
+      if (len < 1) {
+        return {
+          valid: false,
+          error: `Invalid contig segment "${part}" (generated length must be ≥ 1; use "/0" for chain breaks).`,
+          templateSpans: [],
+        };
+      }
+      continue;
+    }
+
+    // 3. Template chain residue span: e.g. `A1-50`, `A16`, or RFD3 `AA:1-50`
+    const tplMatch =
+      dialect === 'rfd3'
+        ? /^(?:([A-Za-z][A-Za-z0-9]{0,3}):|([A-Za-z]))(-?\d+)(?:-(-?\d+))?$/.exec(part)
+        : /^()([A-Za-z])(-?\d+)(?:-(-?\d+))?$/.exec(part);
+    if (tplMatch) {
+      const chain = (tplMatch[1] || tplMatch[2]).toUpperCase();
+      const start = Number(tplMatch[3]);
+      const end = tplMatch[4] !== undefined ? Number(tplMatch[4]) : start;
+      if (start > end) {
+        return {
+          valid: false,
+          error: `Reversed contig residue range "${part}" (start ${start} > end ${end}).`,
+          templateSpans: [],
+        };
+      }
+      templateSpans.push({ chain, start, end });
+      continue;
+    }
+
+    const example = dialect === 'rfd3' ? '25,A16-35,25 or 64,/0,A1-40' : '10-20/A1-15/10-20';
+    return {
+      valid: false,
+      error: `Invalid contig segment "${part}" (expected e.g. ${example}).`,
+      templateSpans: [],
+    };
+  }
+
+  if (nonBreakCount === 0) {
+    return {
+      valid: false,
+      error: `Contig "${trimmed}" contains no residue or length segments.`,
+      templateSpans: [],
+    };
+  }
+
+  return { valid: true, error: null, templateSpans };
+}
+
+export interface HotspotValidationResult {
+  valid: boolean;
+  error: string | null;
+  spans: Array<{ chain: string; start: number; end: number; raw: string }>;
+}
+
+/**
+ * Validate RFD3 binding hotspot tokens (`A54, A56, A66` or `A54-60`).
+ * Requires an explicit chain ID and valid numeric residue index/range.
+ */
+export function validateRfd3HotspotsSyntax(raw: string): HotspotValidationResult {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) {
+    return { valid: true, error: null, spans: [] };
+  }
+  const tokens = trimmed
+    .split(/[,\s]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (tokens.length === 0) {
+    return { valid: true, error: null, spans: [] };
+  }
+
+  const spans: Array<{ chain: string; start: number; end: number; raw: string }> = [];
+  for (const tok of tokens) {
+    const m = /^(?:([A-Za-z][A-Za-z0-9]{0,3}):|([A-Za-z]))(-?\d+)(?:-(-?\d+))?[A-Za-z]?$/.exec(tok);
+    if (!m) {
+      return {
+        valid: false,
+        error: `Invalid hotspot token "${tok}" (expected chain + residue number, e.g. A54, A56, A66).`,
+        spans: [],
+      };
+    }
+    const chain = (m[1] || m[2]).toUpperCase();
+    const start = Number(m[3]);
+    const end = m[4] !== undefined ? Number(m[4]) : start;
+    if (start > end) {
+      return {
+        valid: false,
+        error: `Reversed hotspot range "${tok}" (start ${start} > end ${end}).`,
+        spans: [],
+      };
+    }
+    spans.push({ chain, start, end, raw: tok });
+  }
+  return { valid: true, error: null, spans };
 }
 
 /**
@@ -1016,6 +1363,84 @@ export function validateNodeParams(
         errs.push(
           `"${label}": Uploaded template digest (${actualSha.slice(0, 12)}…) does not match expected inline template${fileNote} (SHA-256 ${expectedSha.slice(0, 12)}…). Re-upload the matching file, or explicitly clear expectedTemplateSha256 to replace the template.`,
         );
+      }
+    }
+  }
+
+  if (node.adapterId === 'localfold-af2') {
+    const modelId = String(p.model ?? 'monomer').trim();
+    const meta = LOCALFOLD_MODEL_OPTIONS.find((m) => m.id === modelId) ?? LOCALFOLD_MODEL_OPTIONS[0];
+    const supportsHolo =
+      meta.family === 'af3' || meta.family === 'esmfold2' || meta.family === 'bioemu2';
+    if (supportsHolo) {
+      const ccdCheck = validateHoloLigandCcdCodes(p.ligandCcdCodes);
+      if (!ccdCheck.valid && ccdCheck.error) {
+        errs.push(`"${label}": ${ccdCheck.error}`);
+      }
+      const dnaCheck = validateHoloNucleicSequences(p.dnaSequences, 'dna');
+      if (!dnaCheck.valid && dnaCheck.error) {
+        errs.push(`"${label}": ${dnaCheck.error}`);
+      }
+      const rnaCheck = validateHoloNucleicSequences(p.rnaSequences, 'rna');
+      if (!rnaCheck.valid && rnaCheck.error) {
+        errs.push(`"${label}": ${rnaCheck.error}`);
+      }
+    }
+  }
+
+  if (node.adapterId === 'rfdiffusion') {
+    const taskMode = String(p.taskMode ?? 'unconditional').trim().toLowerCase();
+    const rawContig = safeStr(p.contig).trim();
+    if (taskMode === 'motif' && rawContig) {
+      const contigCheck = validateContigSyntax(rawContig, 'rfdiffusion');
+      if (!contigCheck.valid && contigCheck.error) {
+        errs.push(`"${label}": ${contigCheck.error}`);
+      }
+    }
+  }
+
+  if (node.adapterId === 'rfd3') {
+    const mode = String(p.mode ?? 'unconditional').trim().toLowerCase();
+    const rawContig = safeStr(p.contig).trim();
+    if ((mode === 'motif' || mode === 'binder' || mode === 'partial') && rawContig) {
+      const contigCheck = validateContigSyntax(rawContig, 'rfd3');
+      if (!contigCheck.valid && contigCheck.error) {
+        errs.push(`"${label}": ${contigCheck.error}`);
+      }
+    }
+    const rawHotspots = safeStr(p.hotspots).trim();
+    if (mode === 'binder' && rawHotspots) {
+      const hotCheck = validateRfd3HotspotsSyntax(rawHotspots);
+      if (!hotCheck.valid && hotCheck.error) {
+        const msg = `"${label}": ${hotCheck.error}`;
+        if (!errs.some((e) => e.includes('hotspots'))) {
+          errs.push(msg);
+        }
+      }
+    }
+  }
+
+  if (node.adapterId === 'admet-ai' && !connectedSet?.has('ligands')) {
+    const rawSmiles = safeStr(p.smiles).trim();
+    if (rawSmiles) {
+      try {
+        parseSmilesInput(rawSmiles);
+      } catch (err) {
+        errs.push(`"${label}": ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  }
+
+  if (node.adapterId === 'molecule-input') {
+    const mode = String(p.mode ?? 'ccd').trim().toLowerCase();
+    if (mode === 'smiles') {
+      const rawSmiles = safeStr(p.smiles).trim();
+      if (rawSmiles) {
+        try {
+          parseSmilesInput(rawSmiles);
+        } catch (err) {
+          errs.push(`"${label}": ${err instanceof Error ? err.message : String(err)}`);
+        }
       }
     }
   }

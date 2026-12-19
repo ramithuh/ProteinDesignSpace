@@ -17,6 +17,7 @@
     inferPdbChainLengths,
     previewTextLines,
     resolveActiveRowChainLengths,
+    resolveFoldIpae,
     resolveFoldIpsae,
     resolveFoldIpsae2,
     type PeekSlot,
@@ -75,6 +76,7 @@
     upstreamStructure?: StructureArtifact | null;
     selectedRowIdx: number;
     selectedFoldIdx: number;
+    selectedMolIdx?: number;
     selectedDesignKey?: string;
     scRmsdThreshold: number;
     plddtThreshold: number;
@@ -87,6 +89,7 @@
     onSelectSlot: (slotId: string) => void;
     onSelectRow: (idx: number) => void;
     onSelectFold: (idx: number) => void;
+    onSelectMolIdx?: (idx: number) => void;
     onSelectDesignKey?: (key: string) => void;
     onRunUpToNode?: (nodeId: string) => void;
     onJumpToScorer?: () => void;
@@ -104,6 +107,7 @@
     upstreamStructure = null,
     selectedRowIdx,
     selectedFoldIdx,
+    selectedMolIdx = 0,
     selectedDesignKey = undefined,
     scRmsdThreshold,
     plddtThreshold,
@@ -116,6 +120,7 @@
     onSelectSlot,
     onSelectRow,
     onSelectFold,
+    onSelectMolIdx = undefined,
     onSelectDesignKey = undefined,
     onRunUpToNode = undefined,
     onJumpToScorer = undefined,
@@ -237,36 +242,6 @@
       return 'INT5';
     }
     return null;
-  }
-
-  function computeIpaeFromPae(
-    pae: Float32Array | undefined,
-    chainLengths: readonly number[] | undefined,
-  ): number | null {
-    if (!pae || !chainLengths || chainLengths.length < 2) return null;
-    const L = chainLengths.reduce((acc, n) => acc + n, 0);
-    if (L <= 0 || pae.length < L * L) return null;
-    const dim = Math.round(Math.sqrt(pae.length));
-    if (dim < L || dim * dim !== pae.length) return null;
-    const chainOf = new Int32Array(L);
-    let off = 0;
-    for (let c = 0; c < chainLengths.length; c++) {
-      for (let k = 0; k < chainLengths[c]; k++) chainOf[off++] = c;
-    }
-    let sum = 0;
-    let count = 0;
-    for (let i = 0; i < L; i++) {
-      const ci = chainOf[i];
-      for (let j = 0; j < L; j++) {
-        if (ci === chainOf[j]) continue;
-        const v = pae[i * dim + j];
-        if (Number.isFinite(v)) {
-          sum += v;
-          count++;
-        }
-      }
-    }
-    return count > 0 ? sum / count : null;
   }
 
   let effectiveIpsaePass = $derived(ipsaeThreshold > 0 ? ipsaeThreshold : 0.6);
@@ -1233,7 +1208,9 @@
       </div>
 
       <div class="pae-row">
-        <PaePlot pae={activeRow.pae} chainLengths={activeRowChainLengths} size={200} />
+        {#if activeRow.pae && activeRow.pae.length > 0}
+          <PaePlot pae={activeRow.pae} chainLengths={activeRowChainLengths} size={200} />
+        {/if}
         <div class="pae-notes">
           <div><b>Fold time:</b> {isFiniteNum(activeRow.foldElapsedMs) ? `${(activeRow.foldElapsedMs / 1000).toFixed(1)} s` : '—'}</div>
           <div><b>MSA:</b> {activeMsaBadge}</div>
@@ -1392,7 +1369,7 @@
           {@const f = entry.fold}
           {@const i = entry.origIdx}
           {@const confAvail = f.confidenceAvailable !== false && isFiniteNum(f.meanPlddt)}
-          {@const fIpae = hasFoldMultiChainMetrics ? computeIpaeFromPae(f.pae, f.chainLengths) : null}
+          {@const fIpae = hasFoldMultiChainMetrics ? resolveFoldIpae(f) : null}
           {@const fIpsae = hasFoldMultiChainMetrics ? resolveFoldIpsae(f) : null}
           {@const fUnit = f.polymerType === 'rna' || f.polymerType === 'dna' ? 'nt' : f.polymerType === 'mixed' ? 'res' : 'aa'}
           <tr class:selected={i === selectedFoldIdx} onclick={() => onSelectFold(i)}>
@@ -1431,9 +1408,9 @@
         activeFold.msaDepth ?? activeFold.provenance?.msaDepth,
       )}
       {@const activeFoldQuant = formatQuantChip(activeFold.provenance, activeFold.foldModelId)}
-      {@const activeFoldIpae = computeIpaeFromPae(activeFold.pae, activeFold.chainLengths)}
       {@const activeFoldIpsae = resolveFoldIpsae(activeFold)}
       {@const activeFoldIpsae2 = resolveFoldIpsae2(activeFold)}
+      {@const activeFoldIpae = resolveFoldIpae(activeFold, activeFoldIpsae2)}
       {@const activeFoldChainLengths =
         activeFold.chainLengths && activeFold.chainLengths.length > 1
           ? activeFold.chainLengths
@@ -1487,7 +1464,9 @@
       </div>
 
       <div class="pae-row">
-        <PaePlot pae={activeFold.pae} chainLengths={activeFold.chainLengths} size={200} />
+        {#if activeFold.pae && activeFold.pae.length > 0}
+          <PaePlot pae={activeFold.pae} chainLengths={activeFold.chainLengths} size={200} />
+        {/if}
         <div class="pae-notes">
           <div><b>Mean pLDDT:</b> {activeFoldConfAvail ? fmtNum(activeFold.meanPlddt, 1) : 'N/A'}</div>
           {#if pStats}
@@ -1965,14 +1944,24 @@
     {/if}
 
     {@const activeStructUnit = resolveStructureArtifactUnit(activeStruct)}
+    {@const isLigandOnlyStruct =
+      activeStruct.length === 0 &&
+      Boolean(activeStruct.diagnostics?.hasLigands) &&
+      !activeStruct.diagnostics?.hasNucleicAcids}
     <div class="stat-chips">
-      <span class="stat-chip">L = {activeStruct.length} {activeStructUnit}</span>
-      {#if activeStruct.diagnostics?.chainCount && activeStruct.diagnostics.chainCount > 1}
-        <span class="stat-chip">{activeStruct.diagnostics.chainCount} chains</span>
+      {#if !isLigandOnlyStruct}
+        <span class="stat-chip">L = {activeStruct.length} {activeStructUnit}</span>
+        {#if activeStruct.diagnostics?.chainCount && activeStruct.diagnostics.chainCount > 1}
+          <span class="stat-chip">{activeStruct.diagnostics.chainCount} chains</span>
+        {/if}
+      {:else}
+        <span class="stat-chip">Ligand 3D</span>
       {/if}
       <span class="stat-chip">R<sub>g</sub> = {fmtNum(activeStruct.geometry?.rg, 1, ' Å')}</span>
-      <span class="stat-chip">breaks: {activeStruct.geometry?.chainBreaks ?? '—'}</span>
-      <span class="stat-chip">clashes: {activeStruct.geometry?.clashes ?? '—'}</span>
+      {#if !isLigandOnlyStruct}
+        <span class="stat-chip">breaks: {activeStruct.geometry?.chainBreaks ?? '—'}</span>
+        <span class="stat-chip">clashes: {activeStruct.geometry?.clashes ?? '—'}</span>
+      {/if}
       {#if activeStruct.representativeSelection}
         <span
           class="stat-chip cond-key"
@@ -2017,22 +2006,24 @@
       <ResidueTrackPlot track={displayedStructTrack} {onDownloadText} {onSelectResidue} {onHoverResidue} />
     {/if}
 
-    <div class="seq-box">
-      <div class="seq-head">
-        <span>Backbone residue sequence ({activeStruct.sequence.length} {activeStructUnit} · {structSeqStats.uniqueAaCount} unique {activeStructUnit === 'nt' ? 'bases' : activeStructUnit === 'res' ? 'residues' : 'AAs'})</span>
-        <button class="link-btn" onclick={() => copyText(activeStruct.sequence, 'struct-seq')}>
-          {copyBtnLabel('struct-seq', 'Copy seq')}
-        </button>
-      </div>
-      {#if structSeqStats.warnings.length > 0}
-        <div class="warn-chips">
-          {#each structSeqStats.warnings as w (w)}
-            <span class="warn-chip">⚠ {w}</span>
-          {/each}
+    {#if !isLigandOnlyStruct || activeStruct.sequence.length > 0}
+      <div class="seq-box">
+        <div class="seq-head">
+          <span>Backbone residue sequence ({activeStruct.sequence.length} {activeStructUnit} · {structSeqStats.uniqueAaCount} unique {activeStructUnit === 'nt' ? 'bases' : activeStructUnit === 'res' ? 'residues' : 'AAs'})</span>
+          <button class="link-btn" onclick={() => copyText(activeStruct.sequence, 'struct-seq')}>
+            {copyBtnLabel('struct-seq', 'Copy seq')}
+          </button>
         </div>
-      {/if}
-      <div class="seq-text">{activeStruct.sequence}</div>
-    </div>
+        {#if structSeqStats.warnings.length > 0}
+          <div class="warn-chips">
+            {#each structSeqStats.warnings as w (w)}
+              <span class="warn-chip">⚠ {w}</span>
+            {/each}
+          </div>
+        {/if}
+        <div class="seq-text">{activeStruct.sequence}</div>
+      </div>
+    {/if}
 
     <details class="raw-details" bind:open={rawPreviewOpen}>
       <summary>
@@ -2150,6 +2141,8 @@
       artifact={molArt}
       {formatAdapterName}
       {safeFilename}
+      selectedIdx={selectedMolIdx}
+      onSelectIdx={onSelectMolIdx}
       {onDownloadText}
     />
   {:else}

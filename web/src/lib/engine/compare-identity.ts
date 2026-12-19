@@ -13,11 +13,12 @@ import type {
 /** B-factor semantics that encode a per-residue scientific track (not pLDDT / crystal B). */
 export type TrackSemantics = Extract<
   BfactorSemantics,
-  'dynamics-prob' | 'ddg-stability' | 'llr-fitness' | 'gnina-contrib'
+  'dynamics-prob' | 'amyloid-prob' | 'ddg-stability' | 'llr-fitness' | 'gnina-contrib'
 >;
 
 const TRACK_SEMANTICS: ReadonlySet<string> = new Set<TrackSemantics>([
   'dynamics-prob',
+  'amyloid-prob',
   'ddg-stability',
   'llr-fitness',
   'gnina-contrib',
@@ -30,6 +31,7 @@ export function isTrackSemantics(sem: string | null | undefined): sem is TrackSe
 /** Human-readable noun for a painted track (used in merged-model captions). */
 export const TRACK_NOUN: Record<TrackSemantics, string> = {
   'dynamics-prob': 'Dyna-1 flexibility',
+  'amyloid-prob': 'PALM amyloid propensity',
   'ddg-stability': 'ΔΔG stability',
   'llr-fitness': 'ESM-C LLR fitness',
   'gnina-contrib': 'GNINA pocket contribution',
@@ -301,6 +303,12 @@ const TRACK_META_BY_SEMANTICS: Record<
   'dynamics-prob': {
     quantity: 'dynamics-prob',
     unit: 'p(exch)',
+    range: [0, 1],
+    threshold: 0.5,
+  },
+  'amyloid-prob': {
+    quantity: 'amyloid-prob',
+    unit: 'prob',
     range: [0, 1],
     threshold: 0.5,
   },

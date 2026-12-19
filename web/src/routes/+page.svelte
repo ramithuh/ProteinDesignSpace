@@ -20,15 +20,18 @@
   import { validateBioCapabilities } from '$lib/engine/bio-capabilities';
   import { autoLayoutGraph, defaultParamsForAdapter, insertBlockSmart, validateGraph } from '$lib/engine/graph-utils';
   import {
+    computePartialRunInvalidationIds,
     extractSubgraphUpTo,
     findContextStructure,
     getNodePeekSlots,
     makeEdgeId,
     pickDefaultPeekSlot,
   } from '$lib/engine/peek';
+  import { paintStructureBfactors } from '$lib/protein-ops/bfactor-paint';
   import {
     buildShareableWorkflowUrl,
     decodeHashToGraph,
+    encodeGraphToFlow,
     encodeGraphToHash,
     parseRecipeToGraph,
     serializeWorkflowJson,
@@ -56,7 +59,6 @@
     summarizeWorkflowResultsForMcp,
     type McpLiveBridgeHandle,
   } from '$lib/engine/mcp-live-bridge';
-  import { encodeGraphToFlow } from '$lib/engine/flow-dsl';
   import {
     buildCloudSessionShareUrl,
     extractCloudSessionFromLocation,
@@ -878,6 +880,59 @@
   let selectedEdgeId = $state<string | null>(null);
   let selectedRowIdx = $state(0);
   let selectedFoldIdx = $state(0);
+  let selectedMolIdx = $state(0);
+  let draftPersistenceReady = $state(false);
+  let suppressTabDraftPersistence = $state(false);
+  const TAB_DRAFT_STORAGE_KEY = 'denovo-tab-draft-v1';
+  const MAX_TAB_DRAFT_CHARS = 512 * 1024;
+
+  function loadTabDraftGraph(): { graph: WorkflowGraph; selectedPresetId?: string } | null {
+    if (typeof window === 'undefined') return null;
+    try {
+      const raw = sessionStorage.getItem(TAB_DRAFT_STORAGE_KEY);
+      if (!raw || raw.length > MAX_TAB_DRAFT_CHARS) return null;
+      const parsed = JSON.parse(raw) as { graph?: WorkflowGraph; selectedPresetId?: string };
+      if (
+        !parsed?.graph ||
+        !Array.isArray(parsed.graph.nodes) ||
+        !Array.isArray(parsed.graph.edges) ||
+        parsed.graph.nodes.length === 0
+      ) {
+        return null;
+      }
+      const nodeIds = new Set<string>();
+      for (const n of parsed.graph.nodes) {
+        if (
+          !n ||
+          typeof n.id !== 'string' ||
+          !n.id.trim() ||
+          typeof n.adapterId !== 'string' ||
+          !(n.adapterId in ADAPTER_REGISTRY) ||
+          (n.params !== undefined && (typeof n.params !== 'object' || n.params === null || Array.isArray(n.params)))
+        ) {
+          return null;
+        }
+        nodeIds.add(n.id);
+      }
+      const validEdges = parsed.graph.edges.filter(
+        (e) =>
+          e &&
+          typeof e.fromNode === 'string' &&
+          typeof e.toNode === 'string' &&
+          typeof e.fromPort === 'string' &&
+          typeof e.toPort === 'string' &&
+          nodeIds.has(e.fromNode) &&
+          nodeIds.has(e.toNode),
+      );
+      return {
+        graph: { ...parsed.graph, edges: validEdges },
+        selectedPresetId:
+          typeof parsed.selectedPresetId === 'string' ? parsed.selectedPresetId : undefined,
+      };
+    } catch {
+      return null;
+    }
+  }
   let showDesigned = $state(true);
   let showRefold = $state(true);
   let showTrajectory = $state(false);
@@ -1551,8 +1606,16 @@
         return { loadedFromHash: true, attemptedSharedHash: isSharedHash };
       }
       if (isSharedHash) {
+        let isReturningVisitor = false;
+        try {
+          isReturningVisitor = localStorage.getItem('denovo-visited') === '1';
+        } catch {
+          isReturningVisitor = false;
+        }
         const msg = isInitialMount
-          ? 'Could not decode shared workflow link — loaded default workflow.'
+          ? isReturningVisitor
+            ? 'Could not decode shared workflow link — opened blank canvas.'
+            : 'Could not decode shared workflow link — loaded default workflow.'
           : 'Could not decode shared workflow link — kept current workflow.';
         hashError = msg;
         showToastMessage(msg, 4500, 'error');
@@ -1572,14 +1635,20 @@
     return { loadedFromHash: false, attemptedSharedHash: isSharedHash };
   }
 
-  function teardownSchedulerOnExit() {
+  function handlePageHide() {
     scheduler.cancelActiveRun('Page unloaded');
-    void scheduler.destroy();
+    void scheduler.destroy({ immediate: true });
+  }
+
+  function handlePageShow(ev: PageTransitionEvent) {
+    if (!ev.persisted) return;
+    localRunning = false;
+    syncSchedulerRemoteExecutor(computeBackend);
   }
 
   onMount(async () => {
-    window.addEventListener('pagehide', teardownSchedulerOnExit);
-    window.addEventListener('beforeunload', teardownSchedulerOnExit);
+    window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('pageshow', handlePageShow);
     try {
       const saved = localStorage.getItem('denovo-theme');
       if (saved === 'light' || saved === 'dark') {
@@ -1646,16 +1715,25 @@
       }
     })();
 
-    // Load saved self-hosted compute backend config & probe same-origin server (H8: keep discovery informational, never silently upload)
+    // Load saved self-hosted compute backend config & probe same-origin server only when
+    // Self-Hosted mode, `?remote=`, or the default self-host server port (:8790) is active
+    // (keeps static hosted origins & `vite preview` DevTools console free of 404 probes).
     const loadedBackend = loadComputeBackendConfig();
     computeBackend = loadedBackend;
     syncSchedulerRemoteExecutor(loadedBackend);
+    const hasRemoteQueryParam =
+      typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('remote');
+    const isDefaultSelfHostOrigin =
+      typeof window !== 'undefined' &&
+      window.location.protocol.startsWith('http') &&
+      window.location.port === '8790';
     if (shouldAutoProbeRemote(loadedBackend)) {
       void probeRemoteBackend(loadedBackend);
     } else if (
       !loadedBackend.serverUrl.trim() &&
       typeof window !== 'undefined' &&
-      window.location.protocol.startsWith('http')
+      window.location.protocol.startsWith('http') &&
+      (loadedBackend.mode !== 'local' || hasRemoteQueryParam || isDefaultSelfHostOrigin)
     ) {
       void checkRemoteServerHealth('', '', fetch, 1500).then((health) => {
         if (!health.ok) return;
@@ -2117,8 +2195,10 @@
             let flowUrl = '';
             try {
               const encoded = encodeGraphToFlow(plainGraph);
-              if (encoded.flow) {
-                flowUrl = `${window.location.origin}${window.location.pathname}?flow=${encodeURIComponent(encoded.flow)}`;
+              if (encoded.query) {
+                flowUrl = `${window.location.origin}${window.location.pathname}?${encoded.query}`;
+              } else if (encoded.flow) {
+                flowUrl = `${window.location.origin}${window.location.pathname}?flow=${encoded.flow}`;
               }
             } catch {
               flowUrl = '';
@@ -2195,10 +2275,20 @@
       if (initialCloudParsed.kind === 'valid') {
         attemptedSharedHash = true;
         loadedFromHash = await applyCloudSessionInput(initialCloudParsed.ref, true);
+        if (loadedFromHash) {
+          // Never persist decrypted E2E-encrypted cloud sessions to plaintext sessionStorage
+          suppressTabDraftPersistence = true;
+        }
       } else if (initialCloudParsed.kind === 'missing-key') {
         attemptedSharedHash = true;
         const msg =
           'Missing decryption key (#k=...) — encrypted cloud links require the full URL including the #k= fragment.';
+        hashError = msg;
+        showToastMessage(msg, 5600, 'error');
+      } else if (initialCloudParsed.kind === 'invalid-id') {
+        attemptedSharedHash = true;
+        const msg =
+          'Invalid or malformed cloud session link (?s=...) — check that the full URL was copied cleanly.';
         hashError = msg;
         showToastMessage(msg, 5600, 'error');
       } else if (initialGistRef) {
@@ -2213,12 +2303,19 @@
       initialBootLoading = null;
     }
 
-    // Returning visitors without a shared link land on a clean blank canvas;
+    // Returning visitors without a shared link restore their active tab draft (if any) or land on a clean blank canvas;
     // first-time visitors see the starter workflow + quick tour.
     try {
       const isReturning = localStorage.getItem('denovo-visited') === '1';
       localStorage.setItem('denovo-visited', '1');
-      if (isReturning && !loadedFromHash && !attemptedSharedHash) {
+      const restoredDraft = !loadedFromHash && !attemptedSharedHash ? loadTabDraftGraph() : null;
+      if (restoredDraft) {
+        loadFullWorkflowGraph(restoredDraft.graph, { clearOutputs: true });
+        if (restoredDraft.selectedPresetId) {
+          selectedPresetId = restoredDraft.selectedPresetId;
+        }
+        showOnboarding = false;
+      } else if (isReturning && !loadedFromHash && !attemptedSharedHash) {
         loadFullWorkflowGraph(
           {
             id: 'custom-workflow',
@@ -2260,6 +2357,8 @@
       }
     } catch {
       /* ignore */
+    } finally {
+      draftPersistenceReady = true;
     }
 
     await Promise.all([webgpuProbePromise, refreshCacheStats()]);
@@ -2267,8 +2366,8 @@
 
   onDestroy(() => {
     if (typeof window !== 'undefined') {
-      window.removeEventListener('pagehide', teardownSchedulerOnExit);
-      window.removeEventListener('beforeunload', teardownSchedulerOnExit);
+      window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('pageshow', handlePageShow);
     }
     unsubscribeRunState();
     clearPendingProgress();
@@ -2280,7 +2379,8 @@
     if (cacheClearConfirmTimer) clearTimeout(cacheClearConfirmTimer);
     mcpLiveBridge?.disconnect();
     mcpLiveBridge = null;
-    teardownSchedulerOnExit();
+    scheduler.cancelActiveRun('Component destroyed');
+    void scheduler.destroy();
   });
 
   async function refreshCacheStats() {
@@ -3500,9 +3600,15 @@
       nodeStates = {};
       outputsByNode = {};
     } else {
-      const targetIds = new Set(targetGraph.nodes.map((n) => n.id));
-      const downstreamOfTargets = getDownstreamNodeIds(plainGraph, targetIds);
-      invalidateNodes(downstreamOfTargets);
+      const toInvalidate = computePartialRunInvalidationIds(
+        plainGraph,
+        targetGraph,
+        upToNodeId,
+        $state.snapshot(outputsByNode) as Record<string, Record<string, CanonicalArtifact>>,
+        $state.snapshot(nodeStates) as Record<string, NodeProgressEvent>,
+        bypassCache,
+      );
+      invalidateNodes(toInvalidate);
     }
 
     try {
@@ -3807,7 +3913,12 @@
 
   function loadFullWorkflowGraph(
     next: WorkflowGraph,
-    opts?: { clearOutputs?: boolean; keepPaperInsight?: boolean; preserveHash?: boolean },
+    opts?: {
+      clearOutputs?: boolean;
+      keepPaperInsight?: boolean;
+      preserveHash?: boolean;
+      recordUndo?: boolean;
+    },
   ) {
     if (!opts?.preserveHash) {
       clearStaleUrlHash();
@@ -3829,10 +3940,14 @@
     const laid = reconciled.nodes.some((n) => !n.position)
       ? autoLayoutGraph(reconciled)
       : reconciled;
-    graphUndoStack = [];
-    graphRedoStack = [];
-    lastParamUndo = null;
-    lastLabelUndo = null;
+    if (opts?.recordUndo) {
+      pushGraphUndo($state.snapshot(graph) as WorkflowGraph, selectedPresetId);
+    } else {
+      graphUndoStack = [];
+      graphRedoStack = [];
+      lastParamUndo = null;
+      lastLabelUndo = null;
+    }
     hashError = null;
     selectedPresetId = laid.id;
     graph = laid;
@@ -3881,7 +3996,7 @@
     try {
       const text = await file.text();
       const normalized = parseRecipeToGraph(text);
-      loadFullWorkflowGraph(normalized, { clearOutputs: true });
+      loadFullWorkflowGraph(normalized, { clearOutputs: true, recordUndo: true });
       showToastMessage(`Imported ${file.name}`);
     } catch (err) {
       runError = err instanceof Error ? err.message : 'Failed to parse workflow JSON / YAML';
@@ -4514,8 +4629,18 @@
   let peekLigands = $derived<SmallMoleculeArtifact | null>(
     activeArtifact?.kind === 'SmallMoleculeArtifact' ? activeArtifact : null,
   );
+  let activePeekMolIdx = $derived(
+    peekLigands && peekLigands.items.length > 0
+      ? Math.max(0, Math.min(peekLigands.items.length - 1, selectedMolIdx))
+      : 0,
+  );
+  let activePeekMolItem = $derived(peekLigands?.items[activePeekMolIdx] ?? peekLigands?.items[0] ?? null);
   let peekLigands3dPdb = $derived.by((): string | null => {
     if (!peekLigands) return null;
+    if (activePeekMolItem) {
+      const selectedPdb = smallMoleculeItemToPdbText(activePeekMolItem);
+      if (selectedPdb) return selectedPdb;
+    }
     for (const item of peekLigands.items) {
       const pdb = smallMoleculeItemToPdbText(item);
       if (pdb) return pdb;
@@ -4527,8 +4652,9 @@
       ? activeArtifact
       : null,
   );
-  // When peeking a per-residue heatmap/track (e.g. ThermoMPNN mutations or Dyna-1 track),
-  // display the node's sibling B-factor-painted StructureArtifact in 3D if present.
+  // When peeking a per-residue heatmap/track (e.g. ThermoMPNN mutations, Dyna-1 track, or
+  // code-transform score-residues), display the node's sibling B-factor-painted StructureArtifact
+  // in 3D if present; if a ResidueTrack has no sibling structure, paint `contextStructure` on the fly.
   let perResidueDisplayStructure = $derived.by((): StructureArtifact | null => {
     if (!peekPerResidue) return null;
     if (selectedNode) {
@@ -4540,7 +4666,148 @@
         if (sibling) return sibling;
       }
     }
+    if (
+      peekPerResidue.kind === 'ResidueTrack' &&
+      contextStructure &&
+      peekPerResidue.values.length > 0 &&
+      peekPerResidue.values.length === contextStructure.length &&
+      (contextStructure.pdbText || contextStructure.cifText)
+    ) {
+      let minVal = Infinity;
+      for (let i = 0; i < peekPerResidue.values.length; i++) {
+        const v = peekPerResidue.values[i];
+        if (Number.isFinite(v) && v < minVal) minVal = v;
+      }
+      const hasSigned = (peekPerResidue.range && peekPerResidue.range[0] < 0) || minVal < 0;
+      const paintOpts = { clampMin: -99.99, clampMax: 999.99, missingValue: 0 };
+      const {
+        collection: _dropCollection,
+        representativeSelection: _dropRep,
+        trajectoryPdb: _dropTrajPdb,
+        trajectoryFrameCount: _dropTrajCount,
+        ...baseCtxStruct
+      } = contextStructure;
+      return {
+        ...baseCtxStruct,
+        id: `${contextStructure.id}__${peekPerResidue.id}`,
+        label: `${contextStructure.label} (${peekPerResidue.label ?? peekPerResidue.quantity})`,
+        pdbText: contextStructure.pdbText
+          ? paintStructureBfactors(contextStructure.pdbText, peekPerResidue.values, paintOpts)
+          : '',
+        ...(contextStructure.cifText
+          ? {
+              cifText: paintStructureBfactors(
+                contextStructure.cifText,
+                peekPerResidue.values,
+                paintOpts,
+              ),
+            }
+          : {}),
+        bfactorSemantics: hasSigned ? 'ddg-stability' : 'dynamics-prob',
+      };
+    }
     return contextStructure;
+  });
+
+  // Decoupled 3D fallback when peeking a non-3D artifact (PropertyTable, SequenceEmbedding, ConditionSpec):
+  // Priority: (1) sibling 3D StructureArtifact / FoldedStructure / SmallMoleculeArtifact on same node
+  //        -> (2) upstream `contextStructure` (or upstream 3D SmallMoleculeArtifact)
+  //        -> (3) null (explicit non-3D empty state, never stale pre-run copy).
+  let isPeekingNon3dModality = $derived(
+    activeArtifact?.kind === 'PropertyTable' ||
+      activeArtifact?.kind === 'SequenceEmbedding' ||
+      activeArtifact?.kind === 'ConditionSpec',
+  );
+  let non3dContextDisplay = $derived.by((): {
+    pdbText: string;
+    structureMeta: StructureArtifact | null;
+    label: string;
+    source: 'sibling' | 'upstream';
+    bfactorSemantics?: BfactorSemantics;
+  } | null => {
+    if (!isPeekingNon3dModality) return null;
+    if (selectedNode) {
+      const outs = outputsByNode[selectedNode.id];
+      if (outs) {
+        const sibStruct = Object.values(outs).find(
+          (a): a is StructureArtifact =>
+            a.kind === 'StructureArtifact' && Boolean(a.cifText || a.pdbText),
+        );
+        if (sibStruct) {
+          return {
+            pdbText: sibStruct.cifText || sibStruct.pdbText,
+            structureMeta: sibStruct,
+            label: sibStruct.label,
+            source: 'sibling',
+            bfactorSemantics:
+              sibStruct.bfactorSemantics ??
+              (sibStruct.sourceModelId === 'pdb-input' ? 'crystal-b' : undefined),
+          };
+        }
+        const sibFold = Object.values(outs).find(
+          (a): a is FoldedStructure =>
+            a.kind === 'FoldedStructure' && Boolean(a.folds[0]?.pdbText),
+        );
+        if (sibFold && sibFold.folds[0]?.pdbText) {
+          const f0 = sibFold.folds[0];
+          return {
+            pdbText: f0.pdbText,
+            structureMeta: null,
+            label: f0.sequenceId || sibFold.id || 'Fold',
+            source: 'sibling',
+            bfactorSemantics: f0.confidenceAvailable === false ? 'none' : 'plddt-0-100',
+          };
+        }
+        const sibMol = Object.values(outs).find(
+          (a): a is SmallMoleculeArtifact => a.kind === 'SmallMoleculeArtifact',
+        );
+        if (sibMol) {
+          for (const it of sibMol.items) {
+            const pdb = smallMoleculeItemToPdbText(it);
+            if (pdb) {
+              return {
+                pdbText: pdb,
+                structureMeta: null,
+                label: it.name || sibMol.label || 'Small Molecule',
+                source: 'sibling',
+              };
+            }
+          }
+        }
+      }
+    }
+    if (contextStructure && (contextStructure.cifText || contextStructure.pdbText)) {
+      return {
+        pdbText: contextStructure.cifText || contextStructure.pdbText,
+        structureMeta: contextStructure,
+        label: contextStructure.label,
+        source: 'upstream',
+        bfactorSemantics:
+          contextStructure.bfactorSemantics ??
+          (contextStructure.sourceModelId === 'pdb-input' ? 'crystal-b' : undefined),
+      };
+    }
+    // Check direct upstream SmallMoleculeArtifact with 3D coordinates (e.g. Molecule Input -> ADMET-AI)
+    if (selectedNode) {
+      for (const e of graph.edges) {
+        if (e.toNode !== selectedNode.id) continue;
+        const upArt = outputsByNode[e.fromNode]?.[e.fromPort];
+        if (upArt?.kind === 'SmallMoleculeArtifact') {
+          for (const it of upArt.items) {
+            const pdb = smallMoleculeItemToPdbText(it);
+            if (pdb) {
+              return {
+                pdbText: pdb,
+                structureMeta: null,
+                label: it.name || upArt.label || 'Small Molecule',
+                source: 'upstream',
+              };
+            }
+          }
+        }
+      }
+    }
+    return null;
   });
 
   // Latest scorer result anywhere in the graph (for "+ Save to Campaign" and "Scorer summary →")
@@ -4622,13 +4889,16 @@
 
   let isPeekingSequenceSlot = $derived(Boolean(peekSequences && rightPanelTab === 'peek'));
 
-  // 3D Mol* viewport bindings derived strictly from the active peek modality
+  // 3D Mol* viewport bindings derived from the active peek modality (with decoupled 3D fallback for non-3D ports)
   let viewerDesignedPdb = $derived.by((): string | null => {
     if (peekMetrics) return activeRow?.designedPdb || contextStructure?.cifText || contextStructure?.pdbText || null;
     if (activePeekStructure) return activePeekStructure.cifText || activePeekStructure.pdbText || null;
     if (peekLigands3dPdb) return peekLigands3dPdb;
     if (perResidueDisplayStructure) {
       return perResidueDisplayStructure.cifText || perResidueDisplayStructure.pdbText || null;
+    }
+    if (non3dContextDisplay) {
+      return non3dContextDisplay.pdbText;
     }
     if (peekSequences) {
       // Clear 3D viewport when peeking a sequence-only wire/port unless user explicitly
@@ -4649,6 +4919,7 @@
   let viewerStructureMeta = $derived<StructureArtifact | null>(
     activePeekStructure ??
       perResidueDisplayStructure ??
+      non3dContextDisplay?.structureMeta ??
       (peekMetrics || (peekSequences && (!isPeekingSequenceSlot || showSeqParentBackbone))
         ? contextStructure
         : null),
@@ -4658,6 +4929,7 @@
     if (isCompareMode) return undefined;
     if (peekStructure) return peekStructure.atomGranularity;
     if (perResidueDisplayStructure) return perResidueDisplayStructure.atomGranularity;
+    if (non3dContextDisplay?.structureMeta) return non3dContextDisplay.structureMeta.atomGranularity;
     if (peekFoldSet) return 'all-atom';
     if (peekMetrics) {
       return showDesigned && !showRefold ? contextStructure?.atomGranularity : undefined;
@@ -4694,6 +4966,9 @@
         (perResidueDisplayStructure.sourceModelId === 'pdb-input' ? 'crystal-b' : undefined)
       );
     }
+    if (non3dContextDisplay) {
+      return non3dContextDisplay.bfactorSemantics;
+    }
     if (peekSequences && (!isPeekingSequenceSlot || showSeqParentBackbone)) {
       return (
         contextStructure?.bfactorSemantics ??
@@ -4714,6 +4989,27 @@
     if (peekLigands && !peekLigands3dPdb) {
       const names = peekLigands.items.slice(0, 3).map((it) => it.name).join(', ');
       return `2D SMILES input (${names || `${peekLigands.items.length} molecules`}) — no 3D coordinates to display.`;
+    }
+    if (activeArtifact?.kind === 'PropertyTable' && !non3dContextDisplay) {
+      return 'This output is tabular — no 3D structure on this node.';
+    }
+    if (activeArtifact?.kind === 'SequenceEmbedding' && !non3dContextDisplay) {
+      return 'This output is a sequence embedding — no 3D structure on this node.';
+    }
+    if (activeArtifact?.kind === 'ConditionSpec' && !non3dContextDisplay) {
+      return 'Condition specification — no 3D structure on this node.';
+    }
+    if (peekPerResidue && !perResidueDisplayStructure) {
+      return 'This output is a 1D per-residue score — no 3D structure on this node.';
+    }
+    if (
+      selectedNode &&
+      !viewerDesignedPdb &&
+      !viewerRefoldPdb &&
+      (nodeStates[selectedNode.id]?.status === 'done' ||
+        nodeStates[selectedNode.id]?.status === 'cached')
+    ) {
+      return 'No 3D coordinates emitted for the active output port.';
     }
     return undefined;
   });
@@ -4738,8 +5034,12 @@
       return `${dirTag} · ${activeFold.sequenceId} · pLDDT ${plddtTxt}`;
     }
     if (peekLigands && peekLigands3dPdb) {
-      const first = peekLigands.items[0];
-      return `${dirTag} · ${first?.name || peekLigands.label || 'Small Molecule'}`;
+      const active = activePeekMolItem ?? peekLigands.items[0];
+      const idxTag =
+        peekLigands.items.length > 1
+          ? ` (#${activePeekMolIdx + 1}/${peekLigands.items.length})`
+          : '';
+      return `${dirTag} · ${active?.name || peekLigands.label || 'Small Molecule'}${idxTag}`;
     }
     if (activePeekStructure) {
       const fromTag = activePeekSlot?.peerNodeLabel ? ` ← ${activePeekSlot.peerNodeLabel}` : '';
@@ -4754,6 +5054,10 @@
     }
     if (peekPerResidue && perResidueDisplayStructure) {
       return `${dirTag} · ${perResidueDisplayStructure.label}`;
+    }
+    if (non3dContextDisplay) {
+      const prefix = non3dContextDisplay.source === 'sibling' ? '3D' : 'Context 3D';
+      return `${prefix} (${non3dContextDisplay.label}) · peeking ${dirTag}`;
     }
     if (peekSequences) {
       if (isPeekingSequenceSlot && !showSeqParentBackbone) {
@@ -4980,22 +5284,44 @@
     if (!isCompareMode || !comparisonState || comparisonState.models.length > 0) return undefined;
     const allHaveOutputs = comparisonState.branches.every((b) => b.hasOutputs);
     const anySeq = comparisonState.branches.some((b) => b.kind === 'sequence');
+    const anyTrack = comparisonState.branches.some((b) => b.kind === 'track');
+    const anyTable = comparisonState.branches.some((b) => b.kind === 'table');
+    if (allHaveOutputs && anyTable) {
+      return 'Tabular comparison — no 3D coordinates emitted by these blocks (see side-by-side table metrics in the Compare panel).';
+    }
+    if (allHaveOutputs && anyTrack) {
+      return 'Per-residue track comparison — no 3D coordinates emitted by these blocks (see aligned residue track plots in the Compare panel).';
+    }
     if (allHaveOutputs && anySeq) {
       return 'Sequence-only comparison — no 3D coordinates emitted by these blocks (see scores, recovery, AA composition & sequence diff in the Compare table).';
     }
+    if (anyTable) {
+      return 'Tabular comparison — run any un-run blocks to compare table outputs.';
+    }
+    if (anyTrack) {
+      return 'Per-residue track comparison — run any un-run blocks to compare residue tracks.';
+    }
     if (anySeq) {
       return 'Sequence-only comparison — run any un-run blocks to compare scores & sequences.';
+    }
+    if (allHaveOutputs) {
+      return 'No 3D coordinates emitted by the selected blocks.';
     }
     return undefined;
   });
 
   let compareViewerLabel = $derived.by((): string => {
     if (!comparisonState) return viewerLabel;
-    if (
-      comparisonState.models.length === 0 &&
-      comparisonState.branches.some((b) => b.kind === 'sequence')
-    ) {
-      return `Compare ${comparisonState.branches.length} blocks · Sequence comparison`;
+    if (comparisonState.models.length === 0) {
+      if (comparisonState.branches.some((b) => b.kind === 'table')) {
+        return `Compare ${comparisonState.branches.length} blocks · Table comparison`;
+      }
+      if (comparisonState.branches.some((b) => b.kind === 'track')) {
+        return `Compare ${comparisonState.branches.length} blocks · Track comparison`;
+      }
+      if (comparisonState.branches.some((b) => b.kind === 'sequence')) {
+        return `Compare ${comparisonState.branches.length} blocks · Sequence comparison`;
+      }
     }
     const alignTag = comparisonState.kabschAligned
       ? comparisonState.pairwise?.isSubstructure
@@ -5022,6 +5348,37 @@
   $effect(() => {
     void peekFoldSet?.id;
     selectedFoldIdx = 0;
+  });
+
+  // Reset selected small-molecule index when switching between different ligand artifacts
+  $effect(() => {
+    void peekLigands?.id;
+    selectedMolIdx = 0;
+  });
+
+  // Persist active tab draft graph to sessionStorage (debounced) so accidental tab reloads preserve work.
+  // Skips E2E-encrypted cloud sessions (?s=...#k=...) so decrypted payloads are never written to plaintext storage.
+  $effect(() => {
+    if (!draftPersistenceReady || suppressTabDraftPersistence || typeof window === 'undefined') return;
+    const plain = $state.snapshot(graph) as WorkflowGraph;
+    const presetId = selectedPresetId;
+    const timer = setTimeout(() => {
+      try {
+        if (plain.nodes.length === 0) {
+          sessionStorage.removeItem(TAB_DRAFT_STORAGE_KEY);
+        } else {
+          const serialized = JSON.stringify({ graph: plain, selectedPresetId: presetId });
+          if (serialized.length <= MAX_TAB_DRAFT_CHARS) {
+            sessionStorage.setItem(TAB_DRAFT_STORAGE_KEY, serialized);
+          } else {
+            sessionStorage.removeItem(TAB_DRAFT_STORAGE_KEY);
+          }
+        }
+      } catch {
+        /* ignore quota / privacy errors */
+      }
+    }, 250);
+    return () => clearTimeout(timer);
   });
 
   // Reset trajectory frame index when structure changes so modelIndex never goes out of bounds
@@ -5867,7 +6224,7 @@
           <RecipeDrawer
             {graph}
             disabled={isRunning}
-            onApplyGraph={(next) => loadFullWorkflowGraph(next, { clearOutputs: true })}
+            onApplyGraph={(next) => loadFullWorkflowGraph(next, { clearOutputs: true, recordUndo: true })}
           />
         </div>
       {/if}
@@ -6386,14 +6743,23 @@
         </div>
 
         {#if !isCompareMode && viewerStructureMeta}
+          {@const isLigandOnlyMeta =
+            viewerStructureMeta.length === 0 &&
+            Boolean(viewerStructureMeta.diagnostics?.hasLigands) &&
+            !viewerStructureMeta.diagnostics?.hasNucleicAcids}
           <div class="geom-strip">
             <span class="geom-lbl">
               {formatGeomStripLabel(activePeekSlot?.viewportRole, viewerStructureMeta.sourceModelId, Boolean(peekMetrics))}
             </span>
-            <span>L = <b>{viewerStructureMeta.length} {resolveStructureArtifactUnit(viewerStructureMeta)}</b></span>
-            <span>R<sub>g</sub> = <b>{viewerStructureMeta.geometry.rg.toFixed(1)} Å</b></span>
-            <span>Cα breaks: <b>{viewerStructureMeta.geometry.chainBreaks}</b></span>
-            <span>Clashes: <b>{viewerStructureMeta.geometry.clashes}</b></span>
+            {#if isLigandOnlyMeta}
+              <span>Ligand: <b>{viewerStructureMeta.diagnostics?.ligandNames?.join(', ') || viewerStructureMeta.label}</b></span>
+              <span>R<sub>g</sub> = <b>{viewerStructureMeta.geometry.rg.toFixed(1)} Å</b></span>
+            {:else}
+              <span>L = <b>{viewerStructureMeta.length} {resolveStructureArtifactUnit(viewerStructureMeta)}</b></span>
+              <span>R<sub>g</sub> = <b>{viewerStructureMeta.geometry.rg.toFixed(1)} Å</b></span>
+              <span>Cα breaks: <b>{viewerStructureMeta.geometry.chainBreaks}</b></span>
+              <span>Clashes: <b>{viewerStructureMeta.geometry.clashes}</b></span>
+            {/if}
             {#if totalElapsedMs !== null}
               <span>Total: <b>{(totalElapsedMs / 1000).toFixed(1)}s</b></span>
             {/if}
@@ -6505,6 +6871,7 @@
                 {contextStructure}
                 {selectedRowIdx}
                 {selectedFoldIdx}
+                {selectedMolIdx}
                 {selectedDesignKey}
                 {scRmsdThreshold}
                 {plddtThreshold}
@@ -6517,6 +6884,7 @@
                 onSelectSlot={handleSelectPeekSlot}
                 onSelectRow={(idx) => (selectedRowIdx = idx)}
                 onSelectFold={(idx) => (selectedFoldIdx = idx)}
+                onSelectMolIdx={(idx) => (selectedMolIdx = idx)}
                 onSelectDesignKey={handleSelectPeekDesignKey}
                 onRunUpToNode={(id) => runWorkflow(false, id)}
                 onJumpToScorer={() => {
@@ -6699,6 +7067,7 @@
               {contextStructure}
               {selectedRowIdx}
               {selectedFoldIdx}
+              {selectedMolIdx}
               {selectedDesignKey}
               {scRmsdThreshold}
               {plddtThreshold}
@@ -6711,6 +7080,7 @@
               onSelectSlot={handleSelectPeekSlot}
               onSelectRow={(idx) => (selectedRowIdx = idx)}
               onSelectFold={(idx) => (selectedFoldIdx = idx)}
+              onSelectMolIdx={(idx) => (selectedMolIdx = idx)}
               onSelectDesignKey={handleSelectPeekDesignKey}
               onRunUpToNode={(id) => runWorkflow(false, id)}
               onJumpToScorer={() => {

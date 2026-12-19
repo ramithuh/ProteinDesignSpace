@@ -5,11 +5,25 @@
     artifact: SmallMoleculeArtifact;
     formatAdapterName: (id: string) => string;
     safeFilename: (raw: string, fallback?: string) => string;
-    onDownloadText?: (filename: string, content: string, mime?: string) => void;
+    selectedIdx?: number;
+    onSelectIdx?: (idx: number) => void;
+    onDownloadText?: (text: string, filename: string) => void;
   }
 
-  let { artifact, formatAdapterName, safeFilename, onDownloadText }: Props = $props();
+  let {
+    artifact,
+    formatAdapterName,
+    safeFilename,
+    selectedIdx = 0,
+    onSelectIdx = undefined,
+    onDownloadText,
+  }: Props = $props();
 
+  let activeIdx = $derived(
+    artifact.items.length > 0
+      ? Math.max(0, Math.min(artifact.items.length - 1, selectedIdx))
+      : 0,
+  );
   let hasAnySdf = $derived(artifact.items.some((it) => Boolean(it.sdfText?.trim())));
   let hasAnySmiles = $derived(artifact.items.some((it) => Boolean(it.smiles?.trim())));
 
@@ -20,7 +34,8 @@
       .filter((s): s is string => Boolean(s));
     if (chunks.length === 0) return;
     const body = chunks.map((c) => (c.endsWith('$$$$') ? c : `${c}\n$$$$`)).join('\n') + '\n';
-    onDownloadText(`${safeFilename(artifact.label ?? artifact.id, 'molecules')}.sdf`, body, 'chemical/x-mdl-sdfile');
+    const stem = safeFilename((artifact.label || artifact.id || 'molecules').trim() || 'molecules', 'molecules');
+    onDownloadText(body, `${stem}.sdf`);
   }
 
   function downloadAllSmiles() {
@@ -29,7 +44,8 @@
       .filter((it) => Boolean(it.smiles?.trim()))
       .map((it) => `${it.name}\t${it.smiles!.trim()}`);
     if (lines.length === 0) return;
-    onDownloadText(`${safeFilename(artifact.label ?? artifact.id, 'molecules')}.smi`, `${lines.join('\n')}\n`, 'text/plain');
+    const stem = safeFilename((artifact.label || artifact.id || 'molecules').trim() || 'molecules', 'molecules');
+    onDownloadText(`${lines.join('\n')}\n`, `${stem}.smi`);
   }
 </script>
 
@@ -54,11 +70,32 @@
   </div>
 
   <div class="sm-list">
-    {#each artifact.items as item (item.id)}
-      <div class="sm-card">
+    {#each artifact.items as item, idx (item.id)}
+      {@const selectable = Boolean(onSelectIdx && artifact.items.length > 1)}
+      {@const isSelected = idx === activeIdx}
+      {@const has3d = Boolean(item.sdfText?.trim() || item.xyzText?.trim())}
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+      <div
+        class="sm-card"
+        class:selectable
+        class:selected={selectable && isSelected}
+        role={selectable ? 'button' : undefined}
+        tabindex={selectable ? 0 : undefined}
+        aria-pressed={selectable ? isSelected : undefined}
+        onclick={() => selectable && onSelectIdx?.(idx)}
+        onkeydown={(e) => {
+          if (selectable && (e.key === 'Enter' || e.key === ' ')) {
+            e.preventDefault();
+            onSelectIdx?.(idx);
+          }
+        }}
+      >
         <div class="sm-card-top">
           <span class="sm-name">{item.name}</span>
           <div class="sm-badges">
+            {#if selectable && isSelected && has3d}
+              <span class="sm-pill active-3d">3D</span>
+            {/if}
             {#if item.ccdCode}
               <span class="sm-pill ccd">CCD {item.ccdCode}</span>
             {/if}
@@ -165,6 +202,23 @@
     border-radius: 6px;
     background: var(--bg-surface);
     border: 1px solid var(--border);
+  }
+  .sm-card.selectable {
+    cursor: pointer;
+    transition: border-color 120ms ease, background-color 120ms ease;
+  }
+  .sm-card.selectable:hover {
+    border-color: var(--accent);
+  }
+  .sm-card.selected {
+    border-color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 8%, var(--bg-surface));
+  }
+  .sm-pill.active-3d {
+    background: var(--accent);
+    color: #fff;
+    border-color: var(--accent);
+    font-weight: 600;
   }
   .sm-card-top {
     display: flex;

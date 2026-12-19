@@ -180,6 +180,7 @@
       | string
       | undefined;
     if (sem === 'dynamics-prob') return `${h.bFactor.toFixed(2)} p(exch)`;
+    if (sem === 'amyloid-prob') return `${h.bFactor.toFixed(2)} p(amyloid)`;
     if (sem === 'ddg-stability') {
       return `${h.bFactor >= 0 ? '+' : ''}${h.bFactor.toFixed(2)} kcal/mol`;
     }
@@ -1385,6 +1386,12 @@
       aria: 'Dynamics probability B-factor scale: Rigid 0.0 to Flexible 1.0',
       reversed: false,
     },
+    'amyloid-prob': {
+      lo: 'Non-amyloid',
+      hi: 'Amyloidogenic',
+      aria: 'Amyloid propensity B-factor scale: Non-amyloid 0.0 to Amyloidogenic 1.0',
+      reversed: false,
+    },
     'ddg-stability': {
       lo: 'Stabilizing',
       hi: 'Destabilizing (ΔΔG)',
@@ -1414,9 +1421,10 @@
 
   /** Numeric [left, right] legend endpoints (reversed ramps are drawn reversed, so min is always left). */
   function legendEnds(sem: TrackSemantics, domain: [number, number] | undefined): [string, string] | null {
-    const d = domain ?? (sem === 'dynamics-prob' ? ([0, 1] as [number, number]) : undefined);
+    const isUnitProb = sem === 'dynamics-prob' || sem === 'amyloid-prob';
+    const d = domain ?? (isUnitProb ? ([0, 1] as [number, number]) : undefined);
     if (!d) return null;
-    const signed = sem !== 'dynamics-prob';
+    const signed = !isUnitProb;
     return [
       formatLegendEnd(Math.min(d[0], d[1]), signed),
       formatLegendEnd(Math.max(d[0], d[1]), signed),

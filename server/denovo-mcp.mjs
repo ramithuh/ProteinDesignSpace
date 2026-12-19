@@ -56,17 +56,39 @@ const SERVER_INSTRUCTIONS =
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
 
+function formatCliUsage() {
+  return (
+    [
+      `denovo-mcp v${SERVER_INFO.version} — Local stdio MCP bridge for denovo.run`,
+      '',
+      'Usage: node denovo-mcp.mjs [options]',
+      '',
+      'Options:',
+      '  --port <port>       Loopback HTTP/SSE port (default: 8795, env: DENOVO_MCP_PORT)',
+      '  --token <token>     Pairing bearer token (default: random per-boot, env: DENOVO_MCP_TOKEN)',
+      '  --app-url <url>     Base denovo.run URL (default: https://denovo.run, env: DENOVO_APP_URL)',
+      '  -h, --help          Show this help message and exit',
+      '',
+      'Docs: https://denovo.run/skill.md',
+    ].join('\n') + '\n'
+  );
+}
+
 function parseCliArgs(argv) {
   let port = Number(process.env.DENOVO_MCP_PORT || 8795);
   let token = (process.env.DENOVO_MCP_TOKEN || '').trim();
   let appUrl = (process.env.DENOVO_APP_URL || 'https://denovo.run').trim().replace(/\/+$/, '');
+  let help = false;
+  const isCliFlag = (s) => s === '-h' || s === '--help' || s === '--port' || s === '--token' || s === '--app-url';
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === '--port' && argv[i + 1]) {
+    if (arg === '-h' || arg === '--help') {
+      help = true;
+    } else if (arg === '--port' && argv[i + 1] && !isCliFlag(argv[i + 1])) {
       port = Number(argv[++i]);
-    } else if (arg === '--token' && argv[i + 1]) {
+    } else if (arg === '--token' && argv[i + 1] && !isCliFlag(argv[i + 1])) {
       token = String(argv[++i]).trim();
-    } else if (arg === '--app-url' && argv[i + 1]) {
+    } else if (arg === '--app-url' && argv[i + 1] && !isCliFlag(argv[i + 1])) {
       appUrl = String(argv[++i]).trim().replace(/\/+$/, '');
     }
   }
@@ -74,7 +96,7 @@ function parseCliArgs(argv) {
   if (!token) {
     token = crypto.randomBytes(24).toString('base64url');
   }
-  return { port, token, appUrl };
+  return { port, token, appUrl, help };
 }
 
 function isAllowedOrigin(origin) {
@@ -247,13 +269,17 @@ function parseLlmsCatalog(fullText) {
     if (line.startsWith('### ')) {
       const heading = line.slice(4).trim();
       const idMatch = /^`([^`]+)`/.exec(heading);
-      currentH3 = {
-        id: idMatch ? idMatch[1] : heading,
-        heading,
-        parentSection: currentH2?.title || '',
-        lines: [line],
-      };
-      blocks.push(currentH3);
+      if (idMatch) {
+        currentH3 = {
+          id: idMatch[1],
+          heading,
+          parentSection: currentH2?.title || '',
+          lines: [line],
+        };
+        blocks.push(currentH3);
+      } else {
+        currentH3 = null;
+      }
       if (currentH2) currentH2.lines.push(line);
       continue;
     }
@@ -446,6 +472,41 @@ function validateToolArgs(schema, args) {
       }
       if (typeof spec.maxItems === 'number' && val.length > spec.maxItems) {
         return `Argument "${key}" must have at most ${spec.maxItems} items.`;
+      }
+      if (spec.items && typeof spec.items === 'object') {
+        const itemSpec = spec.items;
+        for (let idx = 0; idx < val.length; idx++) {
+          const item = val[idx];
+          if (itemSpec.type === 'string' && typeof item !== 'string') {
+            return `Argument "${key}[${idx}]" must be a string.`;
+          }
+          if (itemSpec.type === 'boolean' && typeof item !== 'boolean') {
+            return `Argument "${key}[${idx}]" must be a boolean.`;
+          }
+          if (itemSpec.type === 'number' || itemSpec.type === 'integer') {
+            if (typeof item !== 'number' || !Number.isFinite(item)) {
+              return `Argument "${key}[${idx}]" must be a finite number.`;
+            }
+            if (itemSpec.type === 'integer' && !Number.isInteger(item)) {
+              return `Argument "${key}[${idx}]" must be an integer.`;
+            }
+            if (typeof itemSpec.minimum === 'number' && item < itemSpec.minimum) {
+              return `Argument "${key}[${idx}]" must be >= ${itemSpec.minimum}.`;
+            }
+            if (typeof itemSpec.maximum === 'number' && item > itemSpec.maximum) {
+              return `Argument "${key}[${idx}]" must be <= ${itemSpec.maximum}.`;
+            }
+          }
+          if (
+            itemSpec.type === 'object' &&
+            (typeof item !== 'object' || item === null || Array.isArray(item))
+          ) {
+            return `Argument "${key}[${idx}]" must be an object.`;
+          }
+          if (Array.isArray(itemSpec.enum) && !itemSpec.enum.includes(item)) {
+            return `Argument "${key}[${idx}]" must be one of: ${itemSpec.enum.join(', ')}.`;
+          }
+        }
       }
     }
     if (spec.type === 'object' && (typeof val !== 'object' || val === null || Array.isArray(val))) {
@@ -877,7 +938,7 @@ export function createDenovoMcpBridge(options = {}) {
     {
       name: 'denovo_validate_workflow',
       description:
-        'Validate a denovo.run Flow DSL string (e.g. "pdb(id=1ubq) -> mpnn(n=4) -> af2()") and return parsed nodes, edges, validation errors, and canonical shareable URLs.',
+        'Validate a denovo.run Flow DSL string (e.g. "pdb(pdbId=1ubq) -> mpnn(numSequences=4) -> af2()") and return parsed nodes, edges, validation errors, and canonical shareable URLs.',
       annotations: {
         readOnlyHint: true,
         destructiveHint: false,
@@ -1788,6 +1849,10 @@ export function createDenovoMcpBridge(options = {}) {
 
 async function runCli() {
   const cli = parseCliArgs(process.argv.slice(2));
+  if (cli.help) {
+    process.stdout.write(formatCliUsage());
+    return;
+  }
   const bridge = createDenovoMcpBridge({
     ...cli,
     onNotification: (notif) => {
@@ -1807,6 +1872,9 @@ async function runCli() {
     crlfDelay: Infinity,
   });
 
+  /** @type {Set<Promise<void>>} */
+  const inFlight = new Set();
+
   rl.on('line', (line) => {
     const trimmed = line.trim();
     if (!trimmed) return;
@@ -1823,27 +1891,60 @@ async function runCli() {
       );
       return;
     }
-    void bridge.handleJsonRpcMessage(parsed).then((resp) => {
-      if (resp !== null) {
-        process.stdout.write(JSON.stringify(resp) + '\n');
-      }
-    });
+    const task = Promise.resolve()
+      .then(() => bridge.handleJsonRpcMessage(parsed))
+      .then((resp) => {
+        if (resp !== null) {
+          process.stdout.write(JSON.stringify(resp) + '\n');
+        }
+      })
+      .catch((err) => {
+        if (parsed && typeof parsed === 'object' && 'id' in parsed && parsed.id !== undefined) {
+          process.stdout.write(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: parsed.id,
+              error: { code: -32603, message: err instanceof Error ? err.message : String(err) },
+            }) + '\n',
+          );
+        }
+      })
+      .finally(() => {
+        inFlight.delete(task);
+      });
+    inFlight.add(task);
   });
 
   let shuttingDown = false;
-  const shutdown = () => {
+  const shutdown = (reason = 'eof') => {
     if (shuttingDown) return;
     shuttingDown = true;
-    const hardExit = setTimeout(() => process.exit(0), 2000);
+    const hardExit = setTimeout(() => process.exit(0), reason === 'eof' ? 6000 : 2000);
     hardExit.unref?.();
-    void bridge.close().finally(() => {
+    const finish = async () => {
+      if (reason === 'eof' && inFlight.size > 0) {
+        // Let fast/local piped RPCs finish cleanly before closing the bridge; cap wait so
+        // browser-pending commands don't stall shutdown, then reject them via bridge.close().
+        await Promise.race([
+          Promise.allSettled([...inFlight]),
+          new Promise((r) => setTimeout(r, 3000)),
+        ]);
+      }
+      await bridge.close();
+      if (reason === 'eof' && inFlight.size > 0) {
+        await Promise.race([
+          Promise.allSettled([...inFlight]),
+          new Promise((r) => setTimeout(r, 500)),
+        ]);
+      }
+    };
+    void finish().finally(() => {
       process.stdout.write('', () => process.exit(0));
     });
   };
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
-  process.stdin.on('end', shutdown);
-  rl.on('close', shutdown);
+  process.on('SIGINT', () => shutdown('signal'));
+  process.on('SIGTERM', () => shutdown('signal'));
+  rl.on('close', () => shutdown('eof'));
 }
 
 let isDirectRun = false;

@@ -494,7 +494,13 @@ async function ensureModelLoaded(ctx: WorkerRunContext, modelKey: string, maxTar
   }
 
   if (BIOEMU2_MODELS.has(modelKey)) {
-    loadedBioemu2 = await loadBioemu2(importVendor, makeWeightProgress('BioEmu2'));
+    const makeBioemu2WeightProgress = (prog: { loadedBytes: number; totalBytes: number }) => {
+      const frac = prog.totalBytes > 0 ? Math.min(1, prog.loadedBytes / prog.totalBytes) : 0;
+      const mb = (prog.loadedBytes / 1024 / 1024).toFixed(1);
+      const totMb = (prog.totalBytes / 1024 / 1024).toFixed(0);
+      ctx.progress('weights', 0.04 + frac * 0.36, `BioEmu2 weights: ${mb} / ${totMb} MB`);
+    };
+    loadedBioemu2 = await loadBioemu2(importVendor, makeBioemu2WeightProgress);
     loadedModelKey = modelKey;
     return;
   }
@@ -1062,14 +1068,14 @@ createWorkerHarness({
           cache: msaCache,
           signal: ctx.signal,
           onProgress: (ev) => {
-            ctx.progress('msa', i / targets.length, `${cand.id}: ${ev.detail}`);
+            ctx.progress('msa', 0.4 + (i / targets.length) * 0.04, `${cand.id}: ${ev.detail}`);
           },
         });
         const foldStart = performance.now();
         const holoTag = `${ligandCcdCodes.length ? ` + ${ligandCcdCodes.join(',')}` : ''}${ligandSmiles.length ? ` + ${ligandSmiles.length} SMILES` : ''}${dnaSeqs.length ? ` + ${dnaSeqs.length} DNA` : ''}${rnaSeqs.length ? ` + ${rnaSeqs.length} RNA` : ''}`;
         ctx.progress(
           'fold',
-          i / targets.length,
+          0.44 + (i / targets.length) * 0.54,
           isBioemu2Propagation
             ? `Propagating ${numSamples} BioEmu2 MD trajector${numSamples === 1 ? 'y' : 'ies'} × ${propagationSteps} frame${propagationSteps === 1 ? '' : 's'} (lag ${formatBioemu2LagNs(propagationLagNs)}) for ${cand.id} (${parsedCand.cleanSeq.length} aa${holoTag}, ${recycles} rec, ${diffusionSteps} steps${msa.msaDepth > 1 ? `, MSA ${msa.msaDepth}` : ''})...`
             : `Sampling ${numSamples} BioEmu2 ${bioemu2Mode} conformer${numSamples === 1 ? '' : 's'} for ${cand.id} (${parsedCand.cleanSeq.length} aa${holoTag}, ${recycles} rec, ${diffusionSteps} steps${msa.msaDepth > 1 ? `, MSA ${msa.msaDepth}` : ''})...`,
@@ -1103,7 +1109,11 @@ createWorkerHarness({
             signal: ctx.signal,
             maxTokens: maxFoldResidues,
             onProgress: (frac, stage) =>
-              ctx.progress('fold', (i + frac) / targets.length, `BioEmu2 ${cand.id}: ${stage}`),
+              ctx.progress(
+                'fold',
+                0.44 + ((i + frac) / targets.length) * 0.54,
+                `BioEmu2 ${cand.id}: ${stage}`,
+              ),
           },
         );
         const elapsedMs = (performance.now() - foldStart) / result.conformers.length;

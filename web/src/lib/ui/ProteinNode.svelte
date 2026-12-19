@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Handle, Position } from '@xyflow/svelte';
+  import { Handle, Position, useNodeConnections } from '@xyflow/svelte';
   import {
     ADAPTER_REGISTRY,
     LOCALFOLD_MODEL_OPTIONS,
@@ -49,12 +49,67 @@
 
   let { id, data, selected = false }: Props = $props();
 
+  const sourceConnections = useNodeConnections(() => ({ handleType: 'source' }));
+  let connectedOutputPorts = $derived(
+    new Set(
+      sourceConnections.current
+        .map((c) => c.sourceHandle)
+        .filter((h): h is string => Boolean(h)),
+    ),
+  );
+
   let manifest = $derived(ADAPTER_REGISTRY[data.adapterId]);
-  let inputs = $derived(Object.entries(manifest?.inputs ?? {}));
-  let outputs = $derived(Object.entries(manifest?.outputs ?? {}));
+  let allInputs = $derived(Object.entries(manifest?.inputs ?? {}));
+  let allOutputs = $derived(Object.entries(manifest?.outputs ?? {}));
+  let showAllPorts = $state(false);
+  let activeModeId = $derived(
+    manifest?.modeParamKey ? String(data.params?.[manifest.modeParamKey] ?? '') : '',
+  );
+  let activeModeSpec = $derived(
+    manifest?.modes?.find((m) => m.id === activeModeId) ?? manifest?.modes?.[0] ?? null,
+  );
+  let shouldCollapseInactivePorts = $derived(
+    data.adapterId === 'code-transform' &&
+      activeModeSpec !== null &&
+      activeModeSpec.id !== 'assay',
+  );
+  let inputs = $derived.by(() => {
+    if (!shouldCollapseInactivePorts || showAllPorts) return allInputs;
+    const reqSet = new Set(activeModeSpec?.requiredInputs ?? []);
+    return allInputs.filter(
+      ([portName]) =>
+        reqSet.has(portName) ||
+        Boolean(data.inputPortsConnected?.[portName]) ||
+        data.activePeekSlotId === `in:${portName}`,
+    );
+  });
+  let outputs = $derived.by(() => {
+    if (!shouldCollapseInactivePorts || showAllPorts) return allOutputs;
+    const activeSet = new Set(activeModeSpec?.activeOutputs ?? []);
+    return allOutputs.filter(
+      ([portName]) =>
+        activeSet.has(portName) ||
+        connectedOutputPorts.has(portName) ||
+        Boolean(data.outputPortsReady?.[portName]) ||
+        data.activePeekSlotId === `out:${portName}`,
+    );
+  });
+  let hiddenPortCount = $derived(
+    shouldCollapseInactivePorts
+      ? allInputs.length - inputs.length + (allOutputs.length - outputs.length)
+      : 0,
+  );
   let stageColor = $derived(STAGE_COLORS[manifest?.stage ?? 'source'] ?? '#64748b');
   let stageLabel = $derived(STAGE_LABELS[manifest?.stage ?? ''] ?? manifest?.stage ?? 'node');
   let runtimeLabel = $derived(manifest?.runtime === 'cpu-ts' ? 'CPU' : 'GPU');
+  let isCpuFallback = $derived.by((): boolean => {
+    if (data.state?.executionBackend === 'cpu-fallback') return true;
+    const outs = data.outputs;
+    if (!outs) return false;
+    return Object.values(outs).some(
+      (art) => 'provenance' in art && art.provenance?.executionBackend === 'cpu-fallback',
+    );
+  });
   let activeWeightsMB = $derived.by((): number => {
     if (data.adapterId === 'localfold-af2') {
       const modelId = String(data.params?.model ?? 'monomer').trim();
@@ -91,7 +146,7 @@
     }),
   );
 
-  let primaryOutput = $derived(selectPrimaryOutputPort(data.outputs));
+  let primaryOutput = $derived(selectPrimaryOutputPort(data.outputs, data.adapterId));
   let primaryOutputInfo = $derived(
     primaryOutput ? { portName: primaryOutput.portName, is3D: primaryOutput.is3D } : null,
   );
@@ -117,12 +172,20 @@
           : `${nPos} pos · ${art.quantity}`;
       }
       if (art.kind === 'FoldedStructure' && art.folds.length > 0) {
-        const bestP = Math.max(...art.folds.map((f) => f.meanPlddt));
+        const confFolds = art.folds.filter(
+          (f) => f.confidenceAvailable !== false && Number.isFinite(f.meanPlddt),
+        );
+        const hasConfidence = confFolds.length > 0;
         const skipped = art.excludedCandidates?.length ?? 0;
+        const noun = hasConfidence ? 'fold' : 'conformer';
         const countTag =
           skipped > 0
-            ? `${art.folds.length}/${art.folds.length + skipped} folds`
-            : `${art.folds.length} fold${art.folds.length > 1 ? 's' : ''}`;
+            ? `${art.folds.length}/${art.folds.length + skipped} ${noun}s`
+            : `${art.folds.length} ${noun}${art.folds.length > 1 ? 's' : ''}`;
+        if (!hasConfidence) {
+          return `${countTag} · pLDDT N/A`;
+        }
+        const bestP = Math.max(...confFolds.map((f) => f.meanPlddt));
         return `${countTag} · pLDDT ${bestP.toFixed(1)}`;
       }
       if (art.kind === 'SequenceSet') {
@@ -445,7 +508,13 @@
 
   <div class="header">
     <span class="stage">{stageLabel}</span>
-    <span class="rt">{runtimeLabel}</span>
+    {#if isCpuFallback}
+      <span class="rt cpu-fallback" title="WebGPU unavailable or fell back to CPU execution">
+        CPU fallback
+      </span>
+    {:else}
+      <span class="rt">{runtimeLabel}</span>
+    {/if}
     {#if data.onOpenStudio}
       <button
         type="button"
@@ -557,6 +626,20 @@
       {/each}
     </div>
   </div>
+  {#if shouldCollapseInactivePorts && (hiddenPortCount > 0 || showAllPorts)}
+    <div class="ports-toggle-row">
+      <button
+        type="button"
+        class="ports-toggle-btn"
+        onclick={(e) => {
+          e.stopPropagation();
+          showAllPorts = !showAllPorts;
+        }}
+      >
+        {showAllPorts ? 'Hide unused ports' : `+${hiddenPortCount} inactive port${hiddenPortCount === 1 ? '' : 's'}`}
+      </button>
+    </div>
+  {/if}
 
   <!-- Status / Progress / Output Telemetry -->
   <div
@@ -905,6 +988,35 @@
     color: var(--text-dim);
     opacity: 0.72;
     font-size: 8.5px;
+  }
+  .rt.cpu-fallback {
+    opacity: 1;
+    padding: 1px 5px;
+    border-radius: 999px;
+    background: var(--warn-bg, rgba(245, 158, 11, 0.14));
+    border: 1px solid var(--warn-border, rgba(245, 158, 11, 0.45));
+    color: var(--warn-text, #f59e0b);
+    font-weight: 700;
+    letter-spacing: 0.02em;
+  }
+  .ports-toggle-row {
+    display: flex;
+    justify-content: center;
+    padding: 0 10px 4px;
+  }
+  .ports-toggle-btn {
+    border: none;
+    background: transparent;
+    color: var(--text-dim);
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
+    font-size: 9px;
+    cursor: pointer;
+    padding: 1px 4px;
+    border-radius: 3px;
+  }
+  .ports-toggle-btn:hover {
+    color: var(--accent-soft);
+    background: var(--bg-surface-2);
   }
   .studio-btn {
     display: inline-flex;

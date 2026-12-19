@@ -290,8 +290,11 @@ createWorkerHarness({
       const provenance = {
         quantization: precision,
         ...(activeBackend === 'cpu'
-          ? { degradedFallback: 'CPU JS fallback (WebGPU unavailable)' }
-          : {}),
+          ? {
+              executionBackend: 'cpu-fallback' as const,
+              degradedFallback: 'CPU JS fallback (WebGPU unavailable)',
+            }
+          : { executionBackend: 'webgpu' as const }),
       } as const;
 
       const runHash = fnv1a(
@@ -398,7 +401,7 @@ createWorkerHarness({
           ...(obsMaskCopy ? { observedBackboneMask: obsMaskCopy } : {}),
           pdbText: paintedPdb,
           ...(paintedCif !== undefined ? { cifText: paintedCif } : {}),
-          bfactorSemantics: 'dynamics-prob',
+          bfactorSemantics: 'amyloid-prob',
           provenance: {
             ...structure.provenance,
             ...provenance,

@@ -129,6 +129,111 @@ export function diffSequencesToStabMutations(
   return mutations;
 }
 
+export interface StabDdgResidueMetaLike {
+  chain?: string;
+  position?: number;
+  number?: number;
+  ins?: string;
+  /** Legacy fallback aliases (older parsers). */
+  seq?: number;
+  icode?: string;
+  aa?: string;
+}
+
+export interface StabDdgMutantInputLike {
+  label: string;
+  mutations: ReadonlyArray<{ wt: string; chain: string; position: number; mut: string }>;
+}
+
+export interface StabDdgResidueAggregation {
+  residueIds: string[];
+  wtChars: string[];
+  meanPerPosition: Float32Array;
+  /** Keyed by `${chain}:${resNum}:${ins}` to match `StructureArtifact.sourceResidues`. */
+  aggByKey: Map<string, number>;
+  chainPosToIdx: Map<string, number>;
+}
+
+/**
+ * Aggregate per-mutant ΔΔG values onto per-residue positions and PDB `(chain, number, ins)` keys.
+ * Supports `vendor/stab-ddg/shared/structure.js` (`{ chain, position, number, ins, aa }`) as well
+ * as legacy `{ seq, icode }` metadata fields.
+ */
+function formatStabResidueId(chain: string, resNum: number, ins: string): string {
+  if (!chain) return `${resNum}${ins}`;
+  return chain.length > 1 || !/^[A-Za-z]$/.test(chain)
+    ? `${chain}:${resNum}${ins}`
+    : `${chain}${resNum}${ins}`;
+}
+
+export function aggregateStabDdgPerResidue(
+  refStruct: {
+    length: number;
+    sequence?: string;
+    residues?: ReadonlyArray<StabDdgResidueMetaLike>;
+  },
+  mutants: ReadonlyArray<StabDdgMutantInputLike>,
+  ddgValues: ArrayLike<number>,
+): StabDdgResidueAggregation {
+  const residuesMeta = refStruct.residues ?? [];
+  const L = refStruct.length;
+  const residueIds: string[] = new Array(L);
+  const wtChars: string[] = new Array(L);
+  const resolvedChains: string[] = new Array(L);
+  const resolvedNums: number[] = new Array(L);
+  const resolvedIns: string[] = new Array(L);
+
+  const chainPosToIdx = new Map<string, number>();
+  const chainCounters = new Map<string, number>();
+  for (let i = 0; i < L; i++) {
+    const r = residuesMeta[i];
+    const chain = r?.chain ?? 'A';
+    const prev = chainCounters.get(chain) ?? 0;
+    const pos1 = prev + 1;
+    chainCounters.set(chain, pos1);
+    const num = r?.number ?? r?.seq ?? pos1;
+    const ins = (r?.ins ?? r?.icode ?? '').trim();
+    resolvedChains[i] = chain;
+    resolvedNums[i] = num;
+    resolvedIns[i] = ins;
+    chainPosToIdx.set(`${chain}|${pos1}`, i);
+    residueIds[i] = formatStabResidueId(chain, num, ins);
+    wtChars[i] = (r?.aa ?? refStruct.sequence?.[i] ?? 'X').toUpperCase();
+  }
+
+  const posSum = new Float64Array(L);
+  const posCount = new Int32Array(L);
+  for (let n = 0; n < mutants.length; n++) {
+    const score = Number(ddgValues[n]);
+    if (!Number.isFinite(score)) continue;
+    for (const pt of mutants[n].mutations) {
+      const idx = chainPosToIdx.get(`${pt.chain}|${pt.position}`);
+      if (idx !== undefined) {
+        posSum[idx] += score;
+        posCount[idx] += 1;
+      }
+    }
+  }
+
+  const meanPerPosition = new Float32Array(L).fill(Number.NaN);
+  const aggByKey = new Map<string, number>();
+  for (let i = 0; i < L; i++) {
+    if (posCount[i] > 0) {
+      const avg = posSum[i] / posCount[i];
+      meanPerPosition[i] = avg;
+      aggByKey.set(`${resolvedChains[i]}:${resolvedNums[i]}:${resolvedIns[i]}`, avg);
+    }
+  }
+
+  return {
+    residueIds,
+    wtChars,
+    meanPerPosition,
+    aggByKey,
+    chainPosToIdx,
+  };
+}
+
 export function formatStabDdgSummary(params: Record<string, unknown>): string {
   const variant = String(params.variant ?? 'binding');
   const prec = String(params.precision ?? 'fp16').toUpperCase();

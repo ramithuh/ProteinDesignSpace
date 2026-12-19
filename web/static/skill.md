@@ -78,7 +78,7 @@ args = ["/absolute/path/to/denovo-mcp.mjs"]
    - If the run finishes within `waitSeconds`, you get the compact final metrics immediately.
    - If it returns `{ ok: true, status: "running", runId }`, **the run continues in the browser** — poll `denovo_get_workflow` until `isRunning: false` (or call `denovo_cancel_run`).
    - If it returns `code: "AWAITING_USER_CONSENT"` or `code: "AWAITING_SCRIPT_REVIEW"`, pause and ask the human to review/confirm in the browser tab.
-5. Call `denovo_inspect_output` to pull filtered `PropertyTable` columns/categories, `MutationMatrix` top-K stabilizing/destabilizing mutations, `ResidueTrack` peaks/spans, or `FoldedStructure` pLDDT quantiles/low-confidence spans/interface contacts (capped at `<= 16 KB`; raw PDB text is never dumped).
+5. Call `denovo_inspect_output` to pull filtered `PropertyTable` columns/categories, `MutationMatrix` top-K stabilizing/destabilizing mutations, `ResidueTrack` peaks/spans, or `FoldedStructure` pLDDT quantiles/low-confidence spans/interface contacts (capped at `<= 16 KB`; raw PDB text is never dumped). Multi-entity LocalFold folds (AF3, Boltz-2, RoseTTAFold 3, AF2-Multimer, Nucleo) also compute **ipSAE2** (`ipsae2`, directional protein/RNA/DNA/ligand/ion interface scoring) automatically — no separate ipSAE2 block is required.
 6. Call `denovo_focus_view` so the human sees the exact block/port you are analyzing, and `denovo_save_snapshot` to preserve a shareable link.
 
 ## Tool Reference (11 Tools)
@@ -101,33 +101,33 @@ args = ["/absolute/path/to/denovo-mcp.mjs"]
 
 - **Small-molecule ADMET profiling (Wave 1 `admet-ai` — 41 endpoints):**
   ```text
-  admet-ai()
+  admet-ai(smiles="CC(=O)Oc1ccccc1C(=O)O")
   ```
   Then inspect toxicity endpoints cleanly:
-  `denovo_inspect_output({ nodeId: "admet_ai_1", category: "Toxicity" })`
+  `denovo_inspect_output({ nodeId: "admet-ai", category: "Toxicity" })`
 
-- **RNA 3D folding (`Nucleo` — post-CASP v1.0.3, reports `ptmRna`):**
+- **RNA 3D folding (`Nucleo` — post-CASP v1.0.3, reports `ptmRna` & `ipSAE2` on complexes):**
   ```text
   seq(sequence=GGGAAACCC) -> nucleo()
   ```
   Then inspect pLDDT quantiles & low-confidence spans:
-  `denovo_inspect_output({ nodeId: "localfold_af2_2", detail: "spans" })`
+  `denovo_inspect_output({ nodeId: "nucleo", detail: "spans" })`
 
 - **Binding / folding stability ΔΔG scan (Wave 1 `stab-ddg`):**
   ```text
-  pdb(id=1ubq) -> stab-ddg()
+  pdb(pdbId=1ubq) -> stab-ddg(variant=stability, mutations="KA11M;EA24Q")
   ```
   Then get top-10 stabilizing mutations:
-  `denovo_inspect_output({ nodeId: "stab_ddg_2", topK: 10, direction: "favorable" })`
+  `denovo_inspect_output({ nodeId: "stab-ddg", topK: 10, direction: "favorable" })`
 
 - **Amyloidogenicity hotspot track (Wave 1 `palm`) & antibody LM (Wave 1 `ablang2`):**
   ```text
   seq(sequence=MVLSPADKTNVKAAWGKVGAHAGEYGAEALERMFLSFPTTKTYFPHF) -> palm()
   ```
   Then inspect contiguous hotspot spans:
-  `denovo_inspect_output({ nodeId: "palm_2", topK: 5 })`
+  `denovo_inspect_output({ nodeId: "palm", topK: 5 })`
 
 - **Inverse folding + refolding + self-consistency scoring:**
   ```text
-  pdb(id=1ubq) -> mpnn(n=4) -> af2() -> score()
+  pdb(pdbId=1ubq) -> mpnn(numSequences=4) -> af2() -> scorer()
   ```

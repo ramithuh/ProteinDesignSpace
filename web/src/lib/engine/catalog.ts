@@ -218,7 +218,7 @@ function buildSubGroupsForAdapter(adapterId: string): {
         opt.license,
         'af3',
         'af3-class',
-        'alphafold3',
+        opt.id === 'af3' ? 'alphafold3' : '',
         'all-atom',
         opt.nonCommercial ? 'non-commercial' : '',
       ]
@@ -1197,7 +1197,7 @@ export const CATALOG_CATEGORIES: CatalogCategory[] = [
     };
     const subGroups = [...lf.subGroups, idpSubGroup];
     const total = subGroups.reduce((a, g) => a + g.items.length, 0);
-    const identityBlob = 'structure prediction folding fold localfold idpfold2 idp ensemble predict';
+    const identityBlob = 'structure prediction folding fold localfold predict';
     const searchBlob = `${identityBlob} ${subGroups.flatMap((g) => [g.title.toLowerCase(), ...g.items.map((i) => i.searchBlob)]).join(' ')}`;
     return {
       id: 'prediction',
@@ -1305,7 +1305,7 @@ export const CATALOG_CATEGORIES: CatalogCategory[] = [
       },
     ];
     const subGroups: CatalogSubGroup[] = [{ title: 'Stability, Binding, Fitness, Amyloid, Dynamics, Docking, ADMET & MLIP', items }];
-    const identityBlob = 'property prediction properties biophysical stability binding fitness antibody amyloid aggregation dynamics flexibility docking ligand affinity admet smiles toxicity ddg llr nmr vina cnn aimnet2 mlip dft quantum';
+    const identityBlob = 'property prediction properties biophysical';
     const searchBlob = `${identityBlob} ${items.map((i) => i.searchBlob).join(' ')}`;
     return {
       id: 'property-prediction',
@@ -1355,7 +1355,7 @@ export const CATALOG_CATEGORIES: CatalogCategory[] = [
       },
     ];
     const subGroups: CatalogSubGroup[] = [{ title: 'Filtering, Designability & 3D Compare', items }];
-    const identityBlob = 'evaluation score scoring metrics filter compare superpose';
+    const identityBlob = 'evaluation score scoring metrics';
     const searchBlob = `${identityBlob} ${items.map((i) => i.searchBlob).join(' ')}`;
     return {
       id: 'evaluation',

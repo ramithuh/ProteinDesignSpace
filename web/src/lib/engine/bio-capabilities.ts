@@ -6,9 +6,20 @@
 import { resolveEffectiveMaxSequences } from './batch-flow';
 import { resolveGninaLigandSource } from '$lib/protein-ops/gnina-prep';
 import { esmfold2Chains, esmfold2ParamIssue } from './localfold-esmfold2';
-import { parseCandidatePolymerChains, parseCandidateProteinChains } from './localfold-msa';
+import {
+  parseCandidatePolymerChains,
+  parseCandidateProteinChains,
+  validateAndParseA3mText,
+} from './localfold-msa';
 import { isBioemu2PropagationParams } from './bioemu2-constants';
 import { ADAPTER_REGISTRY, LOCALFOLD_MODEL_OPTIONS } from './registry';
+import { parseSmilesInput } from '$lib/plugins/admet-ai/helpers';
+import {
+  validateContigSyntax,
+  validateHoloLigandCcdCodes,
+  validateHoloNucleicSequences,
+  validateRfd3HotspotsSyntax,
+} from './param-validation';
 import { BENCHMARK_TARGETS, getBenchmarkById, type BenchmarkTargetMeta } from './benchmarks';
 import { planLocalFoldFanout } from './work-plan';
 import {
@@ -74,10 +85,185 @@ import {
   type RuntimeInputVerificationResult,
   type SequenceCandidate,
   type SequenceSet,
+  type SmallMoleculeArtifact,
   type StructureArtifact,
   type WorkflowGraph,
   type WorkflowNode,
 } from './types';
+
+const AIMNET2_SUPPORTED_ELEMENTS = new Set([
+  'H', 'B', 'C', 'N', 'O', 'F', 'SI', 'P', 'S', 'CL', 'AS', 'SE', 'BR', 'I',
+]);
+
+const AIMNET2_UNSUPPORTED_METAL_CCDS = new Set([
+  'MG', 'ZN', 'CA', 'NA', 'K', 'FE', 'FE2', 'MN', 'MN3', 'CU', 'CU1', 'CU3',
+  'CO', 'CO3', 'NI', 'CD', 'HG', 'PT', 'AU', 'AG', 'LI', 'AL', 'BA', 'SR',
+  'CS', 'RB', 'PB', 'CR', 'V', 'MO', 'W', 'RU', 'RH', 'PD', 'OS', 'IR',
+  'U', 'TI', 'ZR', 'GA', 'IN', 'TL', 'BI', 'SN',
+]);
+
+function formatBioNodeLabel(node: WorkflowNode | null | undefined, fallback = 'Upstream node'): string {
+  const trimmed = typeof node?.label === 'string' ? node.label.trim() : '';
+  if (trimmed) return trimmed;
+  if (node?.adapterId) {
+    return ADAPTER_REGISTRY[node.adapterId]?.displayName ?? node.adapterId;
+  }
+  return node?.id || fallback;
+}
+
+function inspectAimnet2MolText(rawText: string): {
+  atomCount: number;
+  unsupportedElements: string[];
+  hasExplicitH: boolean;
+} {
+  const text = String(rawText ?? '').trim();
+  if (!text) return { atomCount: 0, unsupportedElements: [], hasExplicitH: false };
+
+  let atomCount = 0;
+  let blockCount = 0;
+  let anyBlockMissingH = false;
+  const unsupported = new Set<string>();
+
+  const parseElement = (rawEl: string): 'H' | 'other' | null => {
+    const clean = rawEl.trim();
+    if (!clean) return null;
+    const upper = clean.toUpperCase();
+    atomCount++;
+    if (upper === 'H' || upper === 'D' || upper === 'T') {
+      return 'H';
+    }
+    if (!AIMNET2_SUPPORTED_ELEMENTS.has(upper)) {
+      unsupported.add(clean);
+    }
+    return 'other';
+  };
+
+  if (text.includes('V2000') || text.includes('M  END')) {
+    const blocks = text.split(/\$\$\$\$/);
+    for (const block of blocks) {
+      if (!block.trim()) continue;
+      const lines = block.replace(/^\r?\n/, '').split(/\r?\n/);
+      let countsIdx = lines.findIndex((l) => /V2000\s*$/.test(l));
+      if (countsIdx < 0 && lines.length >= 4 && /^\s*\d+\s+\d+/.test(lines[3])) {
+        countsIdx = 3;
+      }
+      if (countsIdx < 0) continue;
+      const countsLine = lines[countsIdx];
+      const nAtoms = parseInt(countsLine.slice(0, 3).trim(), 10);
+      if (!Number.isInteger(nAtoms) || nAtoms <= 0) continue;
+      let blockAtoms = 0;
+      let blockHasH = false;
+      for (let i = 1; i <= nAtoms && countsIdx + i < lines.length; i++) {
+        const atomLine = lines[countsIdx + i];
+        const colEl = atomLine.length >= 34 ? atomLine.slice(31, 34).trim() : '';
+        const el = colEl || atomLine.trim().split(/\s+/)[3] || '';
+        const kind = parseElement(el);
+        if (kind) {
+          blockAtoms++;
+          if (kind === 'H') blockHasH = true;
+        }
+      }
+      if (blockAtoms > 0) {
+        blockCount++;
+        if (!blockHasH) anyBlockMissingH = true;
+      }
+    }
+  } else {
+    // Parse XYZ format (one or more frames)
+    const lines = text.split(/\r?\n/);
+    let i = 0;
+    while (i < lines.length) {
+      while (i < lines.length && !lines[i].trim()) i++;
+      if (i >= lines.length) break;
+      const nAtoms = parseInt(lines[i].trim(), 10);
+      if (!Number.isInteger(nAtoms) || nAtoms <= 0 || i + 1 + nAtoms > lines.length) break;
+      let blockAtoms = 0;
+      let blockHasH = false;
+      for (let k = 0; k < nAtoms; k++) {
+        const parts = lines[i + 2 + k].trim().split(/\s+/);
+        if (parts.length >= 4 && /^[A-Za-z]{1,2}$/.test(parts[0])) {
+          const kind = parseElement(parts[0]);
+          if (kind) {
+            blockAtoms++;
+            if (kind === 'H') blockHasH = true;
+          }
+        }
+      }
+      if (blockAtoms > 0) {
+        blockCount++;
+        if (!blockHasH) anyBlockMissingH = true;
+      }
+      i += 2 + nAtoms;
+    }
+  }
+
+  return {
+    atomCount,
+    unsupportedElements: [...unsupported],
+    hasExplicitH: blockCount > 0 && !anyBlockMissingH,
+  };
+}
+
+function extractStaticTemplateResidues(
+  tplNode: WorkflowNode | null | undefined,
+  outputsByNode?: Record<string, Record<string, CanonicalArtifact>>,
+): Map<string, Set<number>> | null {
+  if (!tplNode) return null;
+  const addSourceResidues = (
+    list: ReadonlyArray<{ authChainId: string; resNum: number }>,
+  ): Map<string, Set<number>> => {
+    const map = new Map<string, Set<number>>();
+    for (const r of list) {
+      const ch = r.authChainId.trim().toUpperCase();
+      if (!ch) continue;
+      let set = map.get(ch);
+      if (!set) {
+        set = new Set<number>();
+        map.set(ch, set);
+      }
+      set.add(r.resNum);
+    }
+    return map;
+  };
+
+  const liveStruct = outputsByNode?.[tplNode.id]?.structure as StructureArtifact | undefined;
+  if (liveStruct) {
+    if (liveStruct.sourceResidues && liveStruct.sourceResidues.length > 0) {
+      return addSourceResidues(liveStruct.sourceResidues);
+    }
+    const rawLive = (liveStruct.pdbText || liveStruct.cifText || '').trim();
+    if (rawLive) {
+      try {
+        const parsed = parseStructureText(rawLive);
+        if (parsed.sourceResidues.length > 0) return addSourceResidues(parsed.sourceResidues);
+      } catch {
+        return null;
+      }
+    }
+  }
+
+  if (tplNode.adapterId === 'pdb-input') {
+    const mode = String(tplNode.params.mode ?? 'demo-bundle').trim();
+    if (mode === 'demo-bundle') {
+      const demo = new Set<number>();
+      for (let r = 1; r <= 53; r++) demo.add(r);
+      return new Map([['A', demo]]);
+    }
+    const rawTxt = String(tplNode.params.pdbText ?? '').trim();
+    if (rawTxt) {
+      const cropSpec = String(tplNode.params.cropSegments ?? '').trim();
+      try {
+        const text = cropSpec ? cropRawAllAtomStructure(rawTxt, cropSpec).text : rawTxt;
+        const parsed = parseStructureText(text);
+        if (parsed.sourceResidues.length > 0) return addSourceResidues(parsed.sourceResidues);
+      } catch {
+        return null;
+      }
+    }
+  }
+
+  return null;
+}
 
 interface CachedStructureBioSummary {
   nResidues: number;
@@ -3865,6 +4051,139 @@ function validateBioCapabilitiesCore(
             });
           }
         }
+        const rawContig = String(node.params.contig ?? '').trim();
+        if (rawContig) {
+          const contigCheck = validateContigSyntax(rawContig, 'rfdiffusion');
+          if (!contigCheck.valid && contigCheck.error) {
+            issues.push({
+              severity: 'error',
+              code: 'rfdiffusion-invalid-contig',
+              nodeId: node.id,
+              message: `${formatBioNodeLabel(node, 'RFdiffusion')}: ${contigCheck.error}`,
+            });
+          } else if (tplNode && contigCheck.templateSpans.length > 0) {
+            const tplResidues = extractStaticTemplateResidues(tplNode, outputsByNode);
+            if (tplResidues && tplResidues.size > 0) {
+              const availableChains = [...tplResidues.keys()].join(', ');
+              for (const span of contigCheck.templateSpans) {
+                const chainSet = tplResidues.get(span.chain);
+                if (!chainSet) {
+                  issues.push({
+                    severity: 'error',
+                    code: 'rfdiffusion-contig-out-of-range',
+                    nodeId: node.id,
+                    message: `${formatBioNodeLabel(node, 'RFdiffusion')} contig references chain "${span.chain}" (${span.chain}${span.start}-${span.end}), which does not exist in "${formatBioNodeLabel(tplNode, 'upstream structure')}" (available chains: ${availableChains}).`,
+                  });
+                  break;
+                }
+                let matched = 0;
+                for (let r = span.start; r <= span.end; r++) {
+                  if (chainSet.has(r)) matched++;
+                }
+                if (matched === 0) {
+                  const sorted = [...chainSet].sort((a, b) => a - b);
+                  issues.push({
+                    severity: 'error',
+                    code: 'rfdiffusion-contig-out-of-range',
+                    nodeId: node.id,
+                    message: `${formatBioNodeLabel(node, 'RFdiffusion')} contig span ${span.chain}${span.start}-${span.end} matches 0 residues in chain ${span.chain} of "${formatBioNodeLabel(tplNode, 'upstream structure')}" (observed range ${sorted[0]}–${sorted[sorted.length - 1]}).`,
+                  });
+                  break;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // V04: RFdiffusion3 contig & hotspot syntax and upstream structure cross-check
+    if (node.adapterId === 'rfd3') {
+      const rfd3Mode = String(node.params.mode ?? 'unconditional').trim().toLowerCase();
+      const tplEdge = graph.edges.find((e) => e.toNode === node.id && e.toPort === 'structure');
+      const tplNode = tplEdge ? graph.nodes.find((n) => n.id === tplEdge.fromNode) : null;
+      const tplResidues = extractStaticTemplateResidues(tplNode, outputsByNode);
+
+      const rawContig = String(node.params.contig ?? '').trim();
+      if ((rfd3Mode === 'motif' || rfd3Mode === 'binder' || rfd3Mode === 'partial') && rawContig) {
+        const contigCheck = validateContigSyntax(rawContig, 'rfd3');
+        if (!contigCheck.valid && contigCheck.error) {
+          issues.push({
+            severity: 'error',
+            code: 'rfd3-invalid-contig',
+            nodeId: node.id,
+            message: `${formatBioNodeLabel(node, 'RFdiffusion3')}: ${contigCheck.error}`,
+          });
+        } else if (tplResidues && tplResidues.size > 0 && contigCheck.templateSpans.length > 0) {
+          const availableChains = [...tplResidues.keys()].join(', ');
+          for (const span of contigCheck.templateSpans) {
+            const chainSet = tplResidues.get(span.chain);
+            if (!chainSet) {
+              issues.push({
+                severity: 'error',
+                code: 'rfd3-contig-out-of-range',
+                nodeId: node.id,
+                message: `${formatBioNodeLabel(node, 'RFdiffusion3')} contig references chain "${span.chain}" (${span.chain}${span.start}-${span.end}), which does not exist in "${formatBioNodeLabel(tplNode, 'upstream structure')}" (available chains: ${availableChains}).`,
+              });
+              break;
+            }
+            let matched = 0;
+            for (let r = span.start; r <= span.end; r++) {
+              if (chainSet.has(r)) matched++;
+            }
+            if (matched === 0) {
+              const sorted = [...chainSet].sort((a, b) => a - b);
+              issues.push({
+                severity: 'error',
+                code: 'rfd3-contig-out-of-range',
+                nodeId: node.id,
+                message: `${formatBioNodeLabel(node, 'RFdiffusion3')} contig span ${span.chain}${span.start}-${span.end} matches 0 residues in chain ${span.chain} of "${formatBioNodeLabel(tplNode, 'upstream structure')}" (observed range ${sorted[0]}–${sorted[sorted.length - 1]}).`,
+              });
+              break;
+            }
+          }
+        }
+      }
+
+      const rawHotspots = String(node.params.hotspots ?? '').trim();
+      if (rfd3Mode === 'binder' && rawHotspots) {
+        const hotCheck = validateRfd3HotspotsSyntax(rawHotspots);
+        if (!hotCheck.valid && hotCheck.error) {
+          issues.push({
+            severity: 'error',
+            code: 'rfd3-invalid-hotspots',
+            nodeId: node.id,
+            message: `${formatBioNodeLabel(node, 'RFdiffusion3')}: ${hotCheck.error}`,
+          });
+        } else if (tplResidues && tplResidues.size > 0 && hotCheck.spans.length > 0) {
+          const availableChains = [...tplResidues.keys()].join(', ');
+          for (const span of hotCheck.spans) {
+            const chainSet = tplResidues.get(span.chain);
+            if (!chainSet) {
+              issues.push({
+                severity: 'error',
+                code: 'rfd3-hotspot-out-of-range',
+                nodeId: node.id,
+                message: `${formatBioNodeLabel(node, 'RFdiffusion3')} hotspot "${span.raw}" references nonexistent chain "${span.chain}" in "${formatBioNodeLabel(tplNode, 'upstream structure')}" (available chains: ${availableChains}).`,
+              });
+              break;
+            }
+            let matched = 0;
+            for (let r = span.start; r <= span.end; r++) {
+              if (chainSet.has(r)) matched++;
+            }
+            if (matched === 0) {
+              const sorted = [...chainSet].sort((a, b) => a - b);
+              issues.push({
+                severity: 'error',
+                code: 'rfd3-hotspot-out-of-range',
+                nodeId: node.id,
+                message: `${formatBioNodeLabel(node, 'RFdiffusion3')} hotspot "${span.raw}" is outside chain ${span.chain} of "${formatBioNodeLabel(tplNode, 'upstream structure')}" (observed range ${sorted[0]}–${sorted[sorted.length - 1]}).`,
+              });
+              break;
+            }
+          }
+        }
       }
     }
 
@@ -4049,22 +4368,156 @@ function validateBioCapabilitiesCore(
       }
     }
 
-    // GNINA 1.3: requires a wired all-atom structure and either a holo organic ligand, RCSB CCD (dock), or pasted SDF/MOL2
+    // GNINA 1.3: requires a wired all-atom structure and either a holo organic ligand, wired SmallMoleculeArtifact, RCSB CCD (dock), or pasted SDF/MOL2
     if (node.adapterId === 'gnina') {
       const structEdge = graph.edges.find((e) => e.toNode === node.id && e.toPort === 'structure');
+      const ligEdge = graph.edges.find((e) => e.toNode === node.id && e.toPort === 'ligands');
+      const ligSrc = ligEdge ? graph.nodes.find((n) => n.id === ligEdge.fromNode) : null;
+      const gninaLabel = formatBioNodeLabel(node, 'GNINA 1.3');
       const { taskMode, dockLigandCcd: dockCcd, ligandCode, source: ligandSource } =
         resolveGninaLigandSource(node.params);
       const hasExternalLig = ligandSource === 'external';
       const hasDockCcd = ligandSource === 'rcsb-ccd';
       const hasPocketSpec = String(node.params.pocketResidues ?? '').trim().length > 0;
       const requestedCode = ligandCode.toUpperCase();
-      if (taskMode === 'dock' && !hasExternalLig && hasDockCcd) {
+
+      // D04: Inspect wired `ligands` port (e.g. Molecule Input, upstream GNINA, AIMNet2)
+      let hasWiredValidLigand = false;
+      let wiredLigandDesc = '';
+      if (ligEdge) {
+        const ligSrcLabel = formatBioNodeLabel(ligSrc, 'Molecule Input');
+        const liveLigands = ligSrc
+          ? (outputsByNode?.[ligSrc.id]?.[ligEdge.fromPort] as SmallMoleculeArtifact | undefined)
+          : undefined;
+        let wiredBlocked = false;
+
+        if (ligSrc?.adapterId === 'molecule-input') {
+          const molMode = String(ligSrc.params.mode ?? 'ccd').trim().toLowerCase();
+          if (molMode === 'smiles') {
+            wiredBlocked = true;
+            issues.push({
+              severity: 'error',
+              code: 'gnina-smiles-only-ligands',
+              nodeId: node.id,
+              affectedPorts: ['ligands'],
+              message: `${gninaLabel} requires 3D ligand coordinates (SDF/MOL2 or RCSB CCD), but "${ligSrcLabel}" is in SMILES-only mode. Switch Molecule Input to RCSB CCD or 3D SDF/XYZ.`,
+            });
+          } else if (molMode === 'ccd') {
+            const ccd = String(ligSrc.params.ccdCode ?? '').trim().toUpperCase();
+            if (ccd && /^[A-Z0-9]{1,5}$/.test(ccd)) {
+              if (
+                STANDARD_AA_RESNAMES.has(ccd) ||
+                NUCLEIC_ACID_RESNAMES.has(ccd) ||
+                classifyHetatmCompId(ccd) !== 'organic-ligand'
+              ) {
+                wiredBlocked = true;
+                issues.push({
+                  severity: 'error',
+                  code: 'gnina-non-organic-wired-ligand',
+                  nodeId: node.id,
+                  affectedPorts: ['ligands'],
+                  message: `${gninaLabel} cannot dock or score "${ccd}" from "${ligSrcLabel}" — inorganic ions, waters, buffers, and standard residues are not organic small-molecule ligands.`,
+                });
+              } else {
+                wiredLigandDesc = `CCD "${ccd}"`;
+              }
+            }
+          } else {
+            const rawMol = String(ligSrc.params.molText ?? '').trim();
+            if (
+              rawMol &&
+              !rawMol.includes('V2000') &&
+              !rawMol.includes('M  END') &&
+              !rawMol.includes('@<TRIPOS>')
+            ) {
+              wiredBlocked = true;
+              issues.push({
+                severity: 'error',
+                code: 'gnina-xyz-unsupported-ligands',
+                nodeId: node.id,
+                affectedPorts: ['ligands'],
+                message: `${gninaLabel} requires bonded 3D SDF/MOL2 or RCSB CCD ligand coordinates, but "${ligSrcLabel}" contains XYZ coordinates without a bond table. Provide V2000 SDF/MOL2 or switch Molecule Input to RCSB CCD.`,
+              });
+            } else {
+              wiredLigandDesc = `3D ligand from "${ligSrcLabel}"`;
+            }
+          }
+        } else if (liveLigands && liveLigands.kind === 'SmallMoleculeArtifact') {
+          const items = liveLigands.items ?? [];
+          if (items.length > 0 && items.every((it) => !it.sdfText?.trim() && !it.ccdCode)) {
+            wiredBlocked = true;
+            issues.push({
+              severity: 'error',
+              code: 'gnina-smiles-only-ligands',
+              nodeId: node.id,
+              affectedPorts: ['ligands'],
+              message: `${gninaLabel} requires 3D ligand coordinates (SDF/MOL2 or RCSB CCD), but "${ligSrcLabel}" has only SMILES.`,
+            });
+          } else if (
+            items.length > 0 &&
+            items.every((it) => {
+              const c = (it.ccdCode ?? '').trim().toUpperCase();
+              return Boolean(c) && (
+                STANDARD_AA_RESNAMES.has(c) ||
+                NUCLEIC_ACID_RESNAMES.has(c) ||
+                classifyHetatmCompId(c) !== 'organic-ligand'
+              );
+            })
+          ) {
+            wiredBlocked = true;
+            issues.push({
+              severity: 'error',
+              code: 'gnina-non-organic-wired-ligand',
+              nodeId: node.id,
+              affectedPorts: ['ligands'],
+              message: `${gninaLabel} cannot dock or score inorganic/non-organic ligand "${items[0].ccdCode}" from "${ligSrcLabel}".`,
+            });
+          } else {
+            wiredLigandDesc = `ligand from "${ligSrcLabel}"`;
+          }
+        } else {
+          wiredLigandDesc = `ligand from "${ligSrcLabel}"`;
+        }
+
+        if (!wiredBlocked) {
+          hasWiredValidLigand = true;
+          // Coordinate with D07: warn early when an undocked origin-centered CCD Molecule Input
+          // is wired into Score Pose / Minimize / Pocket Scan (not legitimate docked SDFs).
+          const isUndockedCcdInput =
+            (ligSrc?.adapterId === 'molecule-input' &&
+              String(ligSrc.params.mode ?? 'ccd').trim().toLowerCase() === 'ccd') ||
+            Boolean(
+              liveLigands?.items?.some(
+                (it) => it.sourceRole === 'input' && Boolean(it.ccdCode),
+              ),
+            );
+          if (
+            isUndockedCcdInput &&
+            (taskMode === 'score' || taskMode === 'minimize' || taskMode === 'pocket-scan')
+          ) {
+            issues.push({
+              severity: 'warning',
+              code: 'gnina-undocked-ccd-score-pose',
+              nodeId: node.id,
+              affectedPorts: ['ligands'],
+              message: `${gninaLabel} is in ${taskMode === 'score' ? 'Score Pose' : taskMode === 'minimize' ? 'Minimize' : 'Pocket Scan'} mode, but "${ligSrcLabel}" supplies ideal RCSB CCD coordinates centered near (0, 0, 0) rather than in the receptor binding frame. Switch to Dock Ligand first or wire a docked pose.`,
+              fix: {
+                label: 'Switch to Dock Ligand',
+                nodeId: node.id,
+                paramsPatch: { taskMode: 'dock' },
+              },
+            });
+          }
+        }
+      }
+
+      if (taskMode === 'dock' && !hasExternalLig && !hasWiredValidLigand && hasDockCcd) {
         if (!/^[A-Z0-9]{1,5}$/.test(dockCcd)) {
           issues.push({
             severity: 'error',
             code: 'gnina-invalid-dock-ccd',
             nodeId: node.id,
-            message: `${node.label ?? 'GNINA 1.3'} has invalid Ligand CCD code "${dockCcd}" (expected 1–5 alphanumeric characters, e.g. BTN, ATP, I4B).`,
+            message: `${gninaLabel} has invalid Ligand CCD code "${dockCcd}" (expected 1–5 alphanumeric characters, e.g. BTN, ATP, I4B).`,
           });
         } else if (
           STANDARD_AA_RESNAMES.has(dockCcd) ||
@@ -4075,7 +4528,7 @@ function validateBioCapabilitiesCore(
             severity: 'error',
             code: 'gnina-non-organic-dock-ccd',
             nodeId: node.id,
-            message: `${node.label ?? 'GNINA 1.3'} Ligand CCD "${dockCcd}" is not an organic small-molecule ligand (monoatomic ions, waters, buffers, and standard residues cannot be docked as small molecules).`,
+            message: `${gninaLabel} Ligand CCD "${dockCcd}" is not an organic small-molecule ligand (monoatomic ions, waters, buffers, and standard residues cannot be docked as small molecules).`,
           });
         }
       }
@@ -4084,11 +4537,12 @@ function validateBioCapabilitiesCore(
           severity: 'error',
           code: 'gnina-missing-input',
           nodeId: node.id,
-          message: `${node.label ?? 'GNINA 1.3'} requires a wired "structure" input (holo protein–ligand complex or receptor).`,
+          message: `${gninaLabel} requires a wired "structure" input (holo protein–ligand complex or receptor).`,
         });
       } else {
         const src = graph.nodes.find((n) => n.id === structEdge.fromNode);
         if (src) {
+          const srcLabel = formatBioNodeLabel(src, 'upstream structure');
           const upGnina = inferNodeOutputProfile(src, graph, cache, visiting, outputsByNode);
           if (!upGnina.isCaOnly && upGnina.atomGranularity === 'backbone4') {
             issues.push({
@@ -4096,7 +4550,7 @@ function validateBioCapabilitiesCore(
               code: 'gnina-backbone-only-receptor',
               nodeId: node.id,
               affectedPorts: ['structure'],
-              message: `${node.label ?? 'GNINA 1.3'} requires all-atom receptor coordinates (including side chains), whereas "${src.label ?? src.id}" outputs 4-atom backbone coordinates only. Insert PULCHRA or cg2all downstream before GNINA 1.3.`,
+              message: `${gninaLabel} requires all-atom receptor coordinates (including side chains), whereas "${srcLabel}" outputs 4-atom backbone coordinates only. Insert PULCHRA or cg2all downstream before GNINA 1.3.`,
             });
           }
           const liveStruct = outputsByNode?.[src.id]?.[structEdge.fromPort] as StructureArtifact | undefined;
@@ -4220,26 +4674,33 @@ function validateBioCapabilitiesCore(
                 classifyHetatmCompId(code) === 'organic-ligand'
               );
             });
-            if (hasExternalLig || hasDockCcd) {
+            const hasSuppliedLigand = hasExternalLig || hasDockCcd || hasWiredValidLigand;
+            if (hasSuppliedLigand) {
               if (taskMode === 'dock' && organic.length === 0 && !hasPocketSpec) {
+                const ligDesc = hasWiredValidLigand
+                  ? (wiredLigandDesc || 'a wired ligand')
+                  : hasDockCcd
+                    ? `CCD "${dockCcd}"`
+                    : 'an external ligand';
                 issues.push({
                   severity: 'error',
                   code: 'gnina-dock-missing-pocket',
                   nodeId: node.id,
-                  message: `${node.label ?? 'GNINA 1.3'} is docking ${hasDockCcd ? `CCD "${dockCcd}"` : 'an external ligand'} into apo structure "${src.label ?? src.id}" with no autobox ligand. Specify Pocket Box Residues (e.g. A45, A79, A90) or wire a holo complex.`,
+                  message: `${gninaLabel} is docking ${ligDesc} into apo structure "${srcLabel}" with no autobox ligand. Specify Pocket Box Residues (e.g. A45, A79, A90) or wire a holo complex.`,
                 });
               }
-            } else if (organic.length === 0) {
+            } else if (!ligEdge && organic.length === 0) {
               issues.push({
                 severity: 'error',
                 code: 'gnina-no-organic-ligand',
                 nodeId: node.id,
                 message:
                   taskMode === 'dock'
-                    ? `${node.label ?? 'GNINA 1.3'} found no organic ligand in "${src.label ?? src.id}"${ligandNames.length > 0 ? ` (only ${ligandNames.join(', ')})` : ''}. Enter a Ligand CCD Code (e.g. BTN, ATP, I4B) + Pocket Box Residues, paste a ligand SDF/MOL2, or wire a holo complex.`
-                    : `${node.label ?? 'GNINA 1.3'} found no organic small-molecule ligand in "${src.label ?? src.id}"${ligandNames.length > 0 ? ` (only ${ligandNames.join(', ')})` : ''}. Wire a holo protein–ligand complex (e.g. 1STP, 1CTT, 184L) or paste a ligand SDF/MOL2 in Advanced parameters.`,
+                    ? `${gninaLabel} found no organic ligand in "${srcLabel}"${ligandNames.length > 0 ? ` (only ${ligandNames.join(', ')})` : ''}. Wire a Molecule Input or enter a Ligand CCD Code (e.g. BTN, ATP, I4B) + Pocket Box Residues, paste a ligand SDF/MOL2, or wire a holo complex.`
+                    : `${gninaLabel} found no organic small-molecule ligand in "${srcLabel}"${ligandNames.length > 0 ? ` (only ${ligandNames.join(', ')})` : ''}. Wire a holo protein–ligand complex (e.g. 1STP, 1CTT, 184L) or paste a ligand SDF/MOL2 in Advanced parameters.`,
               });
             } else if (
+              !ligEdge &&
               requestedCode &&
               !requestedCode.includes(':') &&
               !organic.some((c) => c.toUpperCase() === requestedCode)
@@ -4248,7 +4709,7 @@ function validateBioCapabilitiesCore(
                 severity: 'warning',
                 code: 'gnina-ligand-code-mismatch',
                 nodeId: node.id,
-                message: `${node.label ?? 'GNINA 1.3'} target ligand "${requestedCode}" was not found in "${src.label ?? src.id}" (detected organic ligands: ${organic.join(', ')}).`,
+                message: `${gninaLabel} target ligand "${requestedCode}" was not found in "${srcLabel}" (detected organic ligands: ${organic.join(', ')}).`,
               });
             }
           }
@@ -4256,25 +4717,123 @@ function validateBioCapabilitiesCore(
       }
     }
 
-    // AIMNet2: format-gate for ligands port (requires 3D coords) and apo-structure check for structure port
+    // AIMNet2: format-gate for ligands port (requires 3D coords), element/H checks (V05), and apo-structure check
     if (node.adapterId === 'aimnet2') {
+      const aimLabel = formatBioNodeLabel(node, 'AIMNet2');
       const ligEdge = graph.edges.find((e) => e.toNode === node.id && e.toPort === 'ligands');
       const structEdge = graph.edges.find((e) => e.toNode === node.id && e.toPort === 'structure');
+      const addHydrogensMode = String(node.params.addHydrogens ?? 'auto').trim().toLowerCase();
       if (ligEdge) {
         const src = graph.nodes.find((n) => n.id === ligEdge.fromNode);
-        if (src?.adapterId === 'molecule-input' && String(src.params.mode ?? 'ccd').trim().toLowerCase() === 'smiles') {
-          issues.push({
-            severity: 'error',
-            code: 'aimnet2-smiles-only-ligands',
-            nodeId: node.id,
-            affectedPorts: ['ligands'],
-            message: `${node.label ?? 'AIMNet2'} requires 3D atomic coordinates (SDF/XYZ or RCSB CCD), but "${src.label ?? src.id}" is in SMILES-only mode. Switch Molecule Input to RCSB CCD or 3D SDF/XYZ.`,
-          });
+        const srcLabel = formatBioNodeLabel(src, 'Molecule Input');
+        const liveLigands = src
+          ? (outputsByNode?.[src.id]?.[ligEdge.fromPort] as SmallMoleculeArtifact | undefined)
+          : undefined;
+        if (src?.adapterId === 'molecule-input') {
+          const molMode = String(src.params.mode ?? 'ccd').trim().toLowerCase();
+          if (molMode === 'smiles') {
+            issues.push({
+              severity: 'error',
+              code: 'aimnet2-smiles-only-ligands',
+              nodeId: node.id,
+              affectedPorts: ['ligands'],
+              message: `${aimLabel} requires 3D atomic coordinates (SDF/XYZ or RCSB CCD), but "${srcLabel}" is in SMILES-only mode. Switch Molecule Input to RCSB CCD or 3D SDF/XYZ.`,
+            });
+          } else if (molMode === 'ccd') {
+            const ccd = String(src.params.ccdCode ?? '').trim().toUpperCase();
+            if (
+              ccd &&
+              (AIMNET2_UNSUPPORTED_METAL_CCDS.has(ccd) ||
+                (MONOATOMIC_ION_RESNAMES.has(ccd) && !AIMNET2_SUPPORTED_ELEMENTS.has(ccd)))
+            ) {
+              issues.push({
+                severity: 'error',
+                code: 'aimnet2-unsupported-element',
+                nodeId: node.id,
+                affectedPorts: ['ligands'],
+                message: `${aimLabel} only supports 14 elements (H, B, C, N, O, F, Si, P, S, Cl, As, Se, Br, I) and cannot evaluate "${ccd}" from "${srcLabel}".`,
+              });
+            }
+          } else if (molMode === 'sdf-xyz') {
+            const molStats = inspectAimnet2MolText(String(src.params.molText ?? ''));
+            if (molStats.unsupportedElements.length > 0) {
+              issues.push({
+                severity: 'error',
+                code: 'aimnet2-unsupported-element',
+                nodeId: node.id,
+                affectedPorts: ['ligands'],
+                message: `${aimLabel} only supports 14 elements (H, B, C, N, O, F, Si, P, S, Cl, As, Se, Br, I), but "${srcLabel}" contains unsupported element(s): ${molStats.unsupportedElements.join(', ')}.`,
+              });
+            } else if (molStats.atomCount > 0 && !molStats.hasExplicitH) {
+              issues.push({
+                severity: addHydrogensMode === 'never' ? 'error' : 'warning',
+                code: 'aimnet2-missing-hydrogens',
+                nodeId: node.id,
+                affectedPorts: ['ligands'],
+                message: `${aimLabel} QM energy/relaxation requires explicit hydrogens, but "${srcLabel}" has 0 explicit H atoms.${addHydrogensMode === 'never' ? ' Enable Add Hydrogens (Auto) or provide a protonated SDF/XYZ.' : ' AIMNet2 will attempt automatic protonation if possible, or provide an explicit-H SDF/XYZ.'}`,
+              });
+            }
+          }
+        }
+        if (liveLigands && liveLigands.kind === 'SmallMoleculeArtifact') {
+          const allSdf = (liveLigands.items ?? [])
+            .map((it) => it.sdfText?.trim() ?? '')
+            .filter(Boolean)
+            .join('\n$$$$\n');
+          if (allSdf) {
+            const liveStats = inspectAimnet2MolText(allSdf);
+            if (
+              liveStats.unsupportedElements.length > 0 &&
+              !issues.some((i) => i.nodeId === node.id && i.code === 'aimnet2-unsupported-element')
+            ) {
+              issues.push({
+                severity: 'error',
+                code: 'aimnet2-unsupported-element',
+                nodeId: node.id,
+                affectedPorts: ['ligands'],
+                message: `${aimLabel} only supports 14 elements (H, B, C, N, O, F, Si, P, S, Cl, As, Se, Br, I), but "${srcLabel}" contains unsupported element(s): ${liveStats.unsupportedElements.join(', ')}.`,
+              });
+            } else if (
+              liveStats.atomCount > 0 &&
+              !liveStats.hasExplicitH &&
+              !issues.some((i) => i.nodeId === node.id && i.code === 'aimnet2-missing-hydrogens')
+            ) {
+              issues.push({
+                severity: addHydrogensMode === 'never' ? 'error' : 'warning',
+                code: 'aimnet2-missing-hydrogens',
+                nodeId: node.id,
+                affectedPorts: ['ligands'],
+                message: `${aimLabel} QM energy/relaxation requires explicit hydrogens, but "${srcLabel}" has 0 explicit H atoms.`,
+              });
+            }
+          }
+        }
+      }
+      if (!ligEdge && !structEdge) {
+        const inlineMol = String(node.params.molText ?? '').trim();
+        if (inlineMol) {
+          const molStats = inspectAimnet2MolText(inlineMol);
+          if (molStats.unsupportedElements.length > 0) {
+            issues.push({
+              severity: 'error',
+              code: 'aimnet2-unsupported-element',
+              nodeId: node.id,
+              message: `${aimLabel} only supports 14 elements (H, B, C, N, O, F, Si, P, S, Cl, As, Se, Br, I), but inline SDF/XYZ contains unsupported element(s): ${molStats.unsupportedElements.join(', ')}.`,
+            });
+          } else if (molStats.atomCount > 0 && !molStats.hasExplicitH) {
+            issues.push({
+              severity: 'warning',
+              code: 'aimnet2-missing-hydrogens',
+              nodeId: node.id,
+              message: `${aimLabel} requires explicit hydrogens for QM energy/optimization, but inline SDF/XYZ contains 0 explicit H atoms.`,
+            });
+          }
         }
       }
       if (structEdge && !ligEdge) {
         const src = graph.nodes.find((n) => n.id === structEdge.fromNode);
         if (src) {
+          const srcLabel = formatBioNodeLabel(src, 'upstream structure');
           const liveStruct = outputsByNode?.[src.id]?.[structEdge.fromPort] as StructureArtifact | undefined;
           let ligandNames: string[] | null = null;
           let knownApo = false;
@@ -4305,7 +4864,7 @@ function validateBioCapabilitiesCore(
                 code: 'aimnet2-apo-structure',
                 nodeId: node.id,
                 affectedPorts: ['structure'],
-                message: `${node.label ?? 'AIMNet2'} extracts a small-molecule HETATM ligand from the wired structure, but "${src.label ?? src.id}" has no organic ligand (apo protein). Wire a holo PDB/GNINA complex (e.g. 1IEP), or disconnect the edge and paste SDF/XYZ.`,
+                message: `${aimLabel} extracts a small-molecule HETATM ligand from the wired structure, but "${srcLabel}" has no organic ligand (apo protein). Wire a holo PDB/GNINA complex (e.g. 1IEP), or disconnect the edge and paste SDF/XYZ.`,
               });
             }
           }
@@ -4313,11 +4872,33 @@ function validateBioCapabilitiesCore(
       }
     }
 
-    // ADMET-AI: format-gate when wired to SmallMoleculeArtifact without SMILES metadata
+    // Molecule Input: static SMILES syntax validation (V05)
+    if (node.adapterId === 'molecule-input') {
+      const molMode = String(node.params.mode ?? 'ccd').trim().toLowerCase();
+      if (molMode === 'smiles') {
+        const rawSmiles = String(node.params.smiles ?? '').trim();
+        if (rawSmiles) {
+          try {
+            parseSmilesInput(rawSmiles);
+          } catch (err) {
+            issues.push({
+              severity: 'error',
+              code: 'invalid-smiles',
+              nodeId: node.id,
+              message: `${formatBioNodeLabel(node, 'Molecule Input')}: ${err instanceof Error ? err.message : String(err)}`,
+            });
+          }
+        }
+      }
+    }
+
+    // ADMET-AI: format-gate when wired to SmallMoleculeArtifact without SMILES metadata + static SMILES syntax check (V05, V09)
     if (node.adapterId === 'admet-ai') {
+      const admetLabel = formatBioNodeLabel(node, 'ADMET-AI');
       const ligEdge = graph.edges.find((e) => e.toNode === node.id && e.toPort === 'ligands');
       if (ligEdge) {
         const src = graph.nodes.find((n) => n.id === ligEdge.fromNode);
+        const srcLabel = formatBioNodeLabel(src, 'Molecule Input');
         if (src?.adapterId === 'molecule-input' && String(src.params.mode ?? 'ccd').trim().toLowerCase() === 'sdf-xyz') {
           const rawMol = String(src.params.molText ?? '');
           if (!/^>\s*<(?:SMILES|CANONICAL_SMILES|ISOMERIC_SMILES)>/im.test(rawMol)) {
@@ -4326,7 +4907,21 @@ function validateBioCapabilitiesCore(
               code: 'admet-missing-smiles',
               nodeId: node.id,
               affectedPorts: ['ligands'],
-              message: `${node.label ?? 'ADMET-AI'} requires SMILES strings, but "${src.label ?? src.id}" is in 3D SDF/XYZ mode without <SMILES> metadata. Switch Molecule Input to RCSB CCD or SMILES.`,
+              message: `${admetLabel} requires SMILES strings, but "${srcLabel}" is in 3D SDF/XYZ mode without <SMILES> metadata. Switch Molecule Input to RCSB CCD or SMILES.`,
+            });
+          }
+        }
+      } else {
+        const rawSmiles = String(node.params.smiles ?? '').trim();
+        if (rawSmiles) {
+          try {
+            parseSmilesInput(rawSmiles);
+          } catch (err) {
+            issues.push({
+              severity: 'error',
+              code: 'invalid-smiles',
+              nodeId: node.id,
+              message: `${admetLabel}: ${err instanceof Error ? err.message : String(err)}`,
             });
           }
         }
@@ -4336,7 +4931,7 @@ function validateBioCapabilitiesCore(
     if (node.adapterId === 'localfold-af2') {
       const modelId = String(node.params.model ?? 'monomer').trim();
       const meta = LOCALFOLD_MODEL_OPTIONS.find((m) => m.id === modelId) ?? LOCALFOLD_MODEL_OPTIONS[0];
-      const nodeName = node.label ?? 'LocalFold';
+      const nodeName = formatBioNodeLabel(node, 'LocalFold');
       const modelDisplay = nodeName.toLowerCase().includes(meta.shortLabel.toLowerCase())
         ? nodeName
         : `${nodeName} (${meta.shortLabel})`;
@@ -4348,20 +4943,99 @@ function validateBioCapabilitiesCore(
         ? resolveLocalFoldEffectiveConfig({ modelKey: modelId, params: node.params })
         : null;
       const hasExplicitAf3NonProt = Boolean(lfCfg?.hasHoloContext);
-      if (lfCfg) {
-        const invalidCcds = lfCfg.ligandCcdCodes.filter((c) => !/^[A-Z0-9]{1,5}$/.test(c));
-        if (invalidCcds.length > 0) {
+      if (supportsHoloParams) {
+        const ccdCheck = validateHoloLigandCcdCodes(node.params.ligandCcdCodes);
+        if (!ccdCheck.valid && ccdCheck.error) {
           issues.push({
             severity: 'error',
             code: 'localfold-invalid-ligand-ccd',
             nodeId: node.id,
-            message: `${modelDisplay} has invalid Ligand CCD code(s): ${invalidCcds.join(', ')} (expected 1–5 alphanumeric characters, e.g. ZN, DHZ, ATP).`,
+            message: `${modelDisplay}: ${ccdCheck.error}`,
+          });
+        }
+        const dnaCheck = validateHoloNucleicSequences(node.params.dnaSequences, 'dna');
+        if (!dnaCheck.valid && dnaCheck.error) {
+          issues.push({
+            severity: 'error',
+            code: 'localfold-invalid-dna-sequence',
+            nodeId: node.id,
+            message: `${modelDisplay}: ${dnaCheck.error}`,
+          });
+        }
+        const rnaCheck = validateHoloNucleicSequences(node.params.rnaSequences, 'rna');
+        if (!rnaCheck.valid && rnaCheck.error) {
+          issues.push({
+            severity: 'error',
+            code: 'localfold-invalid-rna-sequence',
+            nodeId: node.id,
+            message: `${modelDisplay}: ${rnaCheck.error}`,
           });
         }
       }
       const edge = graph.edges.find((e) => e.toNode === node.id && e.toPort === 'sequences');
       const src = edge ? graph.nodes.find((n) => n.id === edge.fromNode) : null;
       const up = src ? inferNodeOutputProfile(src, graph, cache, visiting, outputsByNode) : null;
+
+      // V03: Validate custom `.a3m` alignment pre-run with the real parser before downloading weights
+      const rawMsaMode = meta.family === 'esmfold2' ? 'single' : String(node.params.msaMode ?? 'single').trim();
+      if (rawMsaMode === 'a3m') {
+        const rawA3m = typeof node.params.msaA3mText === 'string' ? node.params.msaA3mText : '';
+        let expectedChains: string[] | undefined;
+        let preserveUracil = modelId === 'nucleo1';
+        if (src) {
+          const liveSeqs = outputsByNode?.[src.id]?.sequences as SequenceSet | undefined;
+          if (liveSeqs?.candidates?.length === 1) {
+            const c = liveSeqs.candidates[0];
+            const parsedCand = parseCandidatePolymerChains(
+              c.sequence,
+              c.chainLengths,
+              c.chainKinds,
+              c.polymerType ?? liveSeqs.polymerType,
+            );
+            if (parsedCand.chainSeqs.length > 0) {
+              expectedChains = parsedCand.chainSeqs;
+              if (parsedCand.chainKinds.includes('rna')) preserveUracil = true;
+            }
+          } else if (src.adapterId === 'sequence-input') {
+            const rawSeq = String(src.params.sequence ?? '').trim();
+            if (rawSeq) {
+              const seqStrings = rawSeq.includes('>')
+                ? rawSeq
+                    .split(/^>/m)
+                    .filter((b) => b.trim().length > 0)
+                    .map((b) => b.split(/\r?\n/).slice(1).join(''))
+                : [rawSeq];
+              if (seqStrings.length === 1 && seqStrings[0].trim()) {
+                const polyRaw = String(src.params.polymerType ?? 'auto').trim().toLowerCase();
+                const polyHint =
+                  polyRaw === 'rna' || polyRaw === 'dna' || polyRaw === 'protein'
+                    ? (polyRaw as 'protein' | 'rna' | 'dna')
+                    : undefined;
+                const parsedCand = parseCandidatePolymerChains(
+                  seqStrings[0],
+                  undefined,
+                  undefined,
+                  polyHint,
+                );
+                if (parsedCand.chainSeqs.length > 0) {
+                  expectedChains = parsedCand.chainSeqs;
+                  if (parsedCand.chainKinds.includes('rna')) preserveUracil = true;
+                }
+              }
+            }
+          }
+        }
+        try {
+          validateAndParseA3mText(rawA3m, expectedChains, { preserveUracil });
+        } catch (err) {
+          issues.push({
+            severity: 'error',
+            code: 'localfold-invalid-a3m',
+            nodeId: node.id,
+            message: `${modelDisplay} custom .a3m alignment error: ${err instanceof Error ? err.message : String(err)}`,
+          });
+        }
+      }
 
       const tplEdge = graph.edges.find((e) => e.toNode === node.id && e.toPort === 'template');
       const tplNode = tplEdge ? graph.nodes.find((n) => n.id === tplEdge.fromNode) : null;

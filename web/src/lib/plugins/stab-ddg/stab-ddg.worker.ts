@@ -21,6 +21,7 @@ import type {
   TargetedMutationScore,
 } from '$lib/engine/types';
 import {
+  aggregateStabDdgPerResidue,
   diffSequencesToStabMutations,
   parseStabDdgMutationsInput,
   resolveBindingChainsSpec,
@@ -228,13 +229,6 @@ async function ensureEngine(
   return engine;
 }
 
-function formatResidueId(chain: string, resNum: number, ins: string): string {
-  if (!chain) return `${resNum}${ins}`;
-  return chain.length > 1 || !/^[A-Za-z]$/.test(chain)
-    ? `${chain}:${resNum}${ins}`
-    : `${chain}${resNum}${ins}`;
-}
-
 createWorkerHarness({
   async run(ctx) {
     const structure = ctx.inputs.structure as StructureArtifact | undefined;
@@ -336,32 +330,12 @@ createWorkerHarness({
 
       const refStruct =
         variant === 'binding' ? result.structures.complex : result.structures.domain;
-      const residuesMeta: Array<{ chain: string; seq: number; icode: string; aa: string }> =
-        refStruct.residues ?? [];
-      const L = refStruct.length;
-      const residueIds: string[] = new Array(L);
-      const wtChars: string[] = new Array(L);
-
-      // Build map from (chain, 1-based position in chain) -> global index & residueId
-      const chainPosToIdx = new Map<string, number>();
-      const chainCounters = new Map<string, number>();
-      for (let i = 0; i < L; i++) {
-        const r = residuesMeta[i];
-        const chain = r?.chain ?? 'A';
-        const prev = chainCounters.get(chain) ?? 0;
-        const pos1 = prev + 1;
-        chainCounters.set(chain, pos1);
-        chainPosToIdx.set(`${chain}|${pos1}`, i);
-        residueIds[i] = formatResidueId(chain, r?.seq ?? pos1, (r?.icode ?? '').trim());
-        wtChars[i] = (r?.aa ?? refStruct.sequence?.[i] ?? 'X').toUpperCase();
-      }
-
-      const targetedMutations: TargetedMutationScore[] = [];
-      const posSum = new Float64Array(L);
-      const posCount = new Int32Array(L);
-
       const mutants: Array<{ label: string; mutations: Array<{ wt: string; chain: string; position: number; mut: string }> }> =
         result.mutants ?? [];
+      const { residueIds, wtChars, meanPerPosition, aggByKey, chainPosToIdx } =
+        aggregateStabDdgPerResidue(refStruct, mutants, result.ddg);
+
+      const targetedMutations: TargetedMutationScore[] = [];
       for (let n = 0; n < mutants.length; n++) {
         const m = mutants[n];
         const score = Number(result.ddg[n]);
@@ -379,28 +353,6 @@ createWorkerHarness({
           mutant: m.mutations.map((p) => p.mut).join(','),
           score,
         });
-        if (Number.isFinite(score)) {
-          for (const pt of m.mutations) {
-            const idx = chainPosToIdx.get(`${pt.chain}|${pt.position}`);
-            if (idx !== undefined) {
-              posSum[idx] += score;
-              posCount[idx] += 1;
-            }
-          }
-        }
-      }
-
-      const meanPerPosition = new Float32Array(L).fill(Number.NaN);
-      const aggByKey = new Map<string, number>();
-      for (let i = 0; i < L; i++) {
-        if (posCount[i] > 0) {
-          const avg = posSum[i] / posCount[i];
-          meanPerPosition[i] = avg;
-          const r = residuesMeta[i];
-          if (r) {
-            aggByKey.set(`${r.chain}:${r.seq}:${(r.icode ?? '').trim()}`, avg);
-          }
-        }
       }
 
       const runHash = fnv1a(
@@ -417,8 +369,11 @@ createWorkerHarness({
       const provenance = {
         quantization: precision,
         ...(activeBackend === 'cpu'
-          ? { degradedFallback: 'CPU JS fallback (WebGPU unavailable)' }
-          : {}),
+          ? {
+              executionBackend: 'cpu-fallback' as const,
+              degradedFallback: 'CPU JS fallback (WebGPU unavailable)',
+            }
+          : { executionBackend: 'webgpu' as const }),
       } as const;
 
       const mutationsArtifact: MutationMatrixArtifact = {

@@ -127,6 +127,7 @@ export interface ArtifactLineage {
 
 export interface ArtifactProvenance {
   quantization?: 'fp32' | 'fp16' | 'int8' | 'int5' | string;
+  executionBackend?: 'webgpu' | 'cuda' | 'cpu' | 'cpu-fallback';
   degradedFallback?: string;
   warnings?: string[];
   elapsedMs?: number;

@@ -573,6 +573,7 @@ export class ExecutionScheduler {
   private pendingWorkerSpawn: Promise<void> | null = null;
   private gpuIdleTimer: ReturnType<typeof setTimeout> | null = null;
   private gpuIdleReleaseMs: number;
+  private destroyPromise: Promise<void> | null = null;
   private memo = new Map<string, Record<string, CanonicalArtifact>>();
   private memoEntryBytes = new Map<string, number>();
   private memoKeysByNode = new Map<string, Set<string>>();
@@ -655,15 +656,50 @@ export class ExecutionScheduler {
     this.gpuIdleTimer = timer;
   }
 
-  /** Clean up idle timers, cancel any in-flight run, and terminate any active GPU worker (e.g. on page unmount). */
-  async destroy(): Promise<void> {
+  /**
+   * Clean up idle timers, cancel any in-flight run, and terminate any active GPU worker (e.g. on page unmount).
+   * Pass `{ immediate: true }` from synchronous lifecycle hooks like `pagehide` to dispatch `{ type: 'dispose' }`
+   * immediately without waiting on pending spawns or cooperative aborts first.
+   */
+  async destroy(opts?: { immediate?: boolean }): Promise<void> {
     this.clearGpuIdleTimer();
     this.cancelActiveRun('Scheduler destroyed');
-    await this.waitForPendingGpuDisposal();
-    while (this.pendingWorkerSpawn) {
-      await this.pendingWorkerSpawn.catch(() => {});
+
+    if (opts?.immediate) {
+      const releaseNow = this.releaseActiveGpuInternal('Scheduler destroyed', 250);
+      await releaseNow;
+      return;
     }
-    await this.releaseActiveGpuInternal('Scheduler destroyed');
+
+    if (this.destroyPromise) {
+      await this.destroyPromise;
+      return;
+    }
+
+    const runDestroy = (async () => {
+      await this.waitForPendingGpuDisposal();
+      while (this.pendingWorkerSpawn) {
+        await this.pendingWorkerSpawn.catch(() => {});
+      }
+      await this.releaseActiveGpuInternal('Scheduler destroyed');
+      // Guard against a worker that finished spawning right as disposal completed
+      let lateSpawn = this.pendingWorkerSpawn as Promise<void> | null;
+      while (lateSpawn) {
+        await lateSpawn.catch(() => {});
+        lateSpawn = this.pendingWorkerSpawn as Promise<void> | null;
+      }
+      if (this.activeGpu) {
+        await this.releaseActiveGpuInternal('Scheduler destroyed');
+      }
+    })();
+
+    const tracked = runDestroy.finally(() => {
+      if (this.destroyPromise === tracked) {
+        this.destroyPromise = null;
+      }
+    });
+    this.destroyPromise = tracked;
+    await tracked;
   }
 
   getActiveGpuAdapter(): string | null {
@@ -1579,6 +1615,7 @@ export class ExecutionScheduler {
     const abortGraceMs = Math.max(1500, plugin?.execution.abortGraceMs ?? 1500);
 
     try {
+      let maxReportedProgress = 0.02;
       return await new Promise((resolve, reject) => {
         let settled = false;
         const cleanup = () => {
@@ -1607,12 +1644,23 @@ export class ExecutionScheduler {
           const m = ev.data;
           if (m?.id !== id) return;
           if (m.type === 'progress') {
+            const rawProg = typeof m.progress === 'number' && Number.isFinite(m.progress) ? m.progress : 0;
+            const clamped = Math.max(0, Math.min(1, rawProg));
+            if (clamped > maxReportedProgress) maxReportedProgress = clamped;
+            const execBackend =
+              m.executionBackend === 'webgpu' ||
+              m.executionBackend === 'cuda' ||
+              m.executionBackend === 'cpu' ||
+              m.executionBackend === 'cpu-fallback'
+                ? m.executionBackend
+                : undefined;
             onProgress({
               nodeId: node.id,
               status: m.phase === 'weights' || m.phase === 'init' ? 'loading' : 'running',
               phase: m.phase,
-              progress: m.progress,
+              progress: maxReportedProgress,
               detail: m.detail,
+              ...(execBackend ? { executionBackend: execBackend } : {}),
             });
           } else if (m.type === 'result') {
             if (settled) return;

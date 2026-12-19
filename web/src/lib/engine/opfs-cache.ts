@@ -312,6 +312,163 @@ async function loadCachedBytes(
   return bytes;
 }
 
+async function withCacheLock<T>(url: string, fn: () => Promise<T>): Promise<T> {
+  const locks = typeof navigator !== 'undefined' ? navigator.locks : undefined;
+  if (!locks || typeof locks.request !== 'function') {
+    return await fn();
+  }
+  const lockName = `denovo-weight-cache:${fnv1a(url)}`;
+  let ran = false;
+  try {
+    return await locks.request(lockName, async () => {
+      ran = true;
+      return await fn();
+    });
+  } catch (err) {
+    if (ran) throw err;
+    return await fn();
+  }
+}
+
+function getUrlPathname(url: string): string {
+  try {
+    return new URL(url, 'http://localhost').pathname.toLowerCase();
+  } catch {
+    return url.split(/[?#]/)[0].toLowerCase();
+  }
+}
+
+export type SafetensorsValidationResult =
+  | { ok: true; expectedBytes: number }
+  | { ok: false; reason: string };
+
+const MAX_SAFETENSORS_HEADER_BYTES = 128 * 1024 * 1024;
+
+/**
+ * Self-describing integrity check for `.safetensors` buffers (`8 + headerLen + maxDataOffset`).
+ * Safe under cross-origin CDN `gzip`/`br` because it validates decoded bytes rather than HTTP `Content-Length`.
+ */
+export function validateSafetensorsBuffer(
+  input: ArrayBuffer | Uint8Array,
+): SafetensorsValidationResult {
+  const byteLength = input.byteLength;
+  if (byteLength < 8) {
+    return { ok: false, reason: `truncated header length (${byteLength} bytes < 8)` };
+  }
+  const dv =
+    input instanceof Uint8Array
+      ? new DataView(input.buffer, input.byteOffset, input.byteLength)
+      : new DataView(input);
+  const rawHeaderLen = dv.getBigUint64(0, true);
+  if (rawHeaderLen < 2n || rawHeaderLen > BigInt(MAX_SAFETENSORS_HEADER_BYTES)) {
+    return { ok: false, reason: `invalid safetensors header length (${rawHeaderLen.toString()} bytes)` };
+  }
+  const headerLen = Number(rawHeaderLen);
+  if (8 + headerLen > byteLength) {
+    return {
+      ok: false,
+      reason: `truncated safetensors header (have ${byteLength} bytes, need at least ${8 + headerLen})`,
+    };
+  }
+  const headerView =
+    input instanceof Uint8Array
+      ? input.subarray(8, 8 + headerLen)
+      : new Uint8Array(input, 8, headerLen);
+  let header: unknown;
+  try {
+    header = JSON.parse(new TextDecoder().decode(headerView));
+  } catch (err) {
+    return {
+      ok: false,
+      reason: `corrupt safetensors header JSON (${err instanceof Error ? err.message : String(err)})`,
+    };
+  }
+  if (!header || typeof header !== 'object' || Array.isArray(header)) {
+    return { ok: false, reason: 'safetensors header is not a JSON object' };
+  }
+  let maxEnd = 0;
+  for (const [name, info] of Object.entries(header as Record<string, unknown>)) {
+    if (name === '__metadata__') continue;
+    const offsets = (info as { data_offsets?: unknown } | null)?.data_offsets;
+    if (
+      !Array.isArray(offsets) ||
+      offsets.length !== 2 ||
+      typeof offsets[0] !== 'number' ||
+      typeof offsets[1] !== 'number' ||
+      !Number.isSafeInteger(offsets[0]) ||
+      !Number.isSafeInteger(offsets[1]) ||
+      offsets[0] < 0 ||
+      offsets[1] < offsets[0]
+    ) {
+      return { ok: false, reason: `invalid data_offsets for tensor "${name}"` };
+    }
+    if (offsets[1] > maxEnd) maxEnd = offsets[1];
+  }
+  const expectedBytes = 8 + headerLen + maxEnd;
+  if (byteLength < expectedBytes) {
+    return {
+      ok: false,
+      reason: `truncated safetensors payload (received ${byteLength} of ${expectedBytes} bytes)`,
+    };
+  }
+  return { ok: true, expectedBytes };
+}
+
+export interface CachedFetchOptions {
+  /** Optional integrity check (e.g. manifest byte size or SHA-256) run BEFORE `cache.put()` and on cache hits. */
+  validate?: (url: string, buf: ArrayBuffer) => void | Promise<void>;
+}
+
+/**
+ * True when `err` indicates a corrupt/truncated weight payload or manifest parse error
+ * (and NOT a transient HTTP status / abort error whose URL happens to mention "manifest" or "safetensors").
+ */
+export function isWeightIntegrityError(err: unknown): boolean {
+  if (err instanceof SyntaxError) return true;
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  if (/^\s*HTTP\s+\d{3}\b/i.test(msg) || /\bHTTP\s+[45]\d{2}\b/i.test(msg)) return false;
+  if (/\b(?:abort(?:ed)?|cancel(?:led)?)\b/i.test(msg)) return false;
+  return /integrity|sha-?256|checksum|digest|mismatch|truncated|incomplete|invalid safetensors|corrupt safetensors|invalid json manifest|unexpected token|unexpected end of json/i.test(
+    msg,
+  );
+}
+
+async function validateFetchedPayload(
+  url: string,
+  buf: ArrayBuffer,
+  pathname: string,
+  customValidate?: CachedFetchOptions['validate'],
+): Promise<void> {
+  if (pathname.endsWith('.safetensors')) {
+    const check = validateSafetensorsBuffer(buf);
+    if (!check.ok) {
+      throw new Error(`Incomplete or invalid safetensors file for ${url}: ${check.reason}`);
+    }
+  } else if (pathname.endsWith('.json')) {
+    try {
+      JSON.parse(new TextDecoder().decode(new Uint8Array(buf)));
+    } catch (err) {
+      throw new Error(
+        `Truncated or invalid JSON manifest for ${url}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+  if (customValidate) {
+    await customValidate(url, buf);
+  }
+}
+
+function buildDecodedResponse(buf: ArrayBuffer, source: Response): Response {
+  const headers = new Headers(source.headers);
+  headers.delete('content-encoding');
+  headers.delete('content-length');
+  return new Response(buf, {
+    status: source.status,
+    statusText: source.statusText,
+    headers,
+  });
+}
+
 async function cachePutSafe(cache: Cache, url: string, resp: Response): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -335,7 +492,13 @@ export async function evictCachedUrls(urls: Iterable<string>): Promise<void> {
   try {
     const cache = await caches.open(CACHE_NAME);
     const unique = new Set(urls);
-    await Promise.all([...unique].map((u) => cache.delete(u).catch(() => false)));
+    await Promise.all(
+      [...unique].map((u) =>
+        withCacheLock(u, async () => {
+          await cache.delete(u).catch(() => false);
+        }),
+      ),
+    );
   } catch {
     /* ignore cache errors */
   }
@@ -344,18 +507,42 @@ export async function evictCachedUrls(urls: Iterable<string>): Promise<void> {
 /**
  * Drop-in `fetch` wrapper backed by Cache API (for libraries like proteinmpnn-web
  * that fetch small ONNX files & JSON manifests directly).
+ *
+ * Self-describing `.safetensors` shards, `.json` manifests, and callers supplying `opts.validate`
+ * are verified BEFORE `cache.put()` (and on cache hits, auto-evicting corrupt entries) without
+ * relying on cross-origin HTTP `Content-Length` headers.
  */
 export function makeCachedFetch(
   onFile?: (url: string, fromCache: boolean) => void,
+  opts?: CachedFetchOptions,
 ): typeof globalThis.fetch {
   return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    const pathname = getUrlPathname(url);
+    const needsValidation =
+      pathname.endsWith('.safetensors') || pathname.endsWith('.json') || Boolean(opts?.validate);
+
     let cache: Cache | undefined;
     let hit: Response | undefined;
+    let evictedCorruptHit = false;
+
     if (typeof caches !== 'undefined') {
       try {
         cache = await caches.open(CACHE_NAME);
-        hit = await cache.match(url);
+        hit = await withCacheLock(url, async () => {
+          const matched = await cache!.match(url);
+          if (!matched || !needsValidation) return matched;
+          try {
+            const hitBuf = await matched.arrayBuffer();
+            await validateFetchedPayload(url, hitBuf, pathname, opts?.validate);
+            return buildDecodedResponse(hitBuf, matched);
+          } catch {
+            // Self-heal poisoned cache entries automatically on read.
+            await cache!.delete(url).catch(() => false);
+            evictedCorruptHit = true;
+            return undefined;
+          }
+        });
       } catch {
         /* storage unavailable; fetch normally */
       }
@@ -365,9 +552,31 @@ export function makeCachedFetch(
       return hit; // Cache.match already returns an independently consumable response.
     }
 
-    const resp = await fetch(input, init);
-    if (resp.ok && cache) {
-      await cachePutSafe(cache, url, resp.clone());
+    const fetchInit =
+      evictedCorruptHit && (!init || !init.cache) ? { ...init, cache: 'reload' as RequestCache } : init;
+    const resp = await fetch(input, fetchInit);
+    if (!resp.ok) {
+      onFile?.(url, false);
+      return resp;
+    }
+
+    if (needsValidation) {
+      const buf = await resp.arrayBuffer();
+      await validateFetchedPayload(url, buf, pathname, opts?.validate);
+      if (cache) {
+        await withCacheLock(url, async () => {
+          await cachePutSafe(cache!, url, buildDecodedResponse(buf, resp));
+        });
+      }
+      onFile?.(url, false);
+      return buildDecodedResponse(buf, resp);
+    }
+
+    if (cache) {
+      const toCache = resp.clone();
+      await withCacheLock(url, async () => {
+        await cachePutSafe(cache!, url, toCache);
+      });
     }
     onFile?.(url, false);
     return resp;

@@ -430,8 +430,10 @@ describe('M3 Lifecycle Hardening — scheduler pluginRegistry, destroy(), IDB li
     expect(lfSrc).toContain('signal: ctx.signal');
 
     const mainPageSrc = readSrc('src/routes/+page.svelte');
-    expect(mainPageSrc).toContain("window.addEventListener('pagehide', teardownSchedulerOnExit)");
-    expect(mainPageSrc).toContain("window.addEventListener('beforeunload', teardownSchedulerOnExit)");
+    expect(mainPageSrc).toContain("window.addEventListener('pagehide', handlePageHide)");
+    expect(mainPageSrc).toContain("window.addEventListener('pageshow', handlePageShow)");
+    expect(mainPageSrc).not.toContain("window.addEventListener('beforeunload'");
+    expect(mainPageSrc).toContain('scheduler.destroy({ immediate: true })');
     expect(mainPageSrc).toContain('scheduler.destroy()');
     expect(mainPageSrc).not.toContain('if (!activeRunState.leaseHeld)');
 

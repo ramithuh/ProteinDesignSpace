@@ -142,13 +142,26 @@
   }
 
   let placement = $state<'above' | 'below'>('above');
+  let mainMaxHeight = $state(440);
 
   function updatePlacement() {
     if (typeof window === 'undefined' || !triggerEl) return;
     const rect = triggerEl.getBoundingClientRect();
-    const spaceAbove = rect.top - 12;
-    const spaceBelow = window.innerHeight - rect.bottom - 12;
-    placement = spaceAbove >= 310 || spaceAbove >= spaceBelow ? 'above' : 'below';
+    const parentRect =
+      shellEl?.offsetParent instanceof Element
+        ? shellEl.offsetParent.getBoundingClientRect()
+        : null;
+    const preferredH = 404;
+    const aboveAnchorY = parentRect ? Math.min(rect.top, parentRect.bottom - 94) : rect.top;
+    const spaceAbove = Math.max(0, aboveAnchorY - 8);
+    const belowAnchorY = parentRect
+      ? Math.max(rect.bottom + 4, parentRect.bottom + 4)
+      : rect.bottom + 4;
+    const spaceBelow = Math.max(0, window.innerHeight - belowAnchorY - 8);
+    placement = spaceAbove >= preferredH || spaceAbove >= spaceBelow ? 'above' : 'below';
+    const availableSpace = placement === 'above' ? spaceAbove : spaceBelow;
+    const clamped = Math.max(200, Math.floor(availableSpace - 12));
+    mainMaxHeight = availableSpace >= 212 ? clamped : Math.max(160, Math.floor(availableSpace));
   }
 
   function updateFlyoutGeometry() {
@@ -250,6 +263,7 @@
   $effect(() => {
     void triggerEl;
     updatePlacement();
+    void tick().then(() => updatePlacement());
     function onResize() {
       updatePlacement();
       if (flyoutEntry) updateFlyoutGeometry();
@@ -434,7 +448,7 @@
   onmouseleave={handleShellMouseLeave}
   onmouseenter={clearCloseTimer}
 >
-  <div class="catalog-main" bind:this={mainEl}>
+  <div class="catalog-main" bind:this={mainEl} style="max-height: {mainMaxHeight}px;">
     <div class="search-row">
       <span class="search-icon" aria-hidden="true">⌕</span>
       <input
@@ -700,9 +714,14 @@
     box-shadow: 0 14px 36px rgba(0, 0, 0, 0.35), var(--node-shadow);
     display: flex;
     flex-direction: column;
-    overflow: hidden;
+    overflow-y: auto;
+    overflow-x: hidden;
   }
   .search-row {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    flex-shrink: 0;
     display: flex;
     align-items: center;
     gap: 8px;
@@ -740,6 +759,9 @@
     padding: 1px 4px;
   }
   .catalog-list {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
     padding: 6px;
     display: flex;
     flex-direction: column;
@@ -893,6 +915,7 @@
     color: var(--text-dim);
   }
   .catalog-foot {
+    flex-shrink: 0;
     padding: 5px 10px;
     border-top: 1px solid var(--border-subtle);
     background: var(--bg-surface-2);

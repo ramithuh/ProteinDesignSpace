@@ -172,10 +172,31 @@
       </div>
     {/if}
 
+    {#if dockingMetrics.offFrame || (dockingMetrics.warnings && dockingMetrics.warnings.length > 0)}
+      <div class="gnina-offframe-warn" role="alert">
+        <strong>
+          {dockingMetrics.offFrame
+            ? '⚠ Off-frame ligand (not in binding pocket):'
+            : '⚠ GNINA docking warning:'}
+        </strong>
+        {#if dockingMetrics.warnings && dockingMetrics.warnings.length > 0}
+          {#each dockingMetrics.warnings as warn, wi (`warn_${wi}`)}
+            <span>{warn}</span>
+          {/each}
+        {:else}
+          <span>Scored ligand had 0 receptor heavy-atom contacts within 6 Å. Use Dock Ligand to place it into a pocket.</span>
+        {/if}
+      </div>
+    {/if}
+
     <div class="gnina-kpi-grid">
       <div class="gnina-kpi" title="Ensemble pose probability (0–1; higher = more native-like)">
         <span class="gnina-kpi-lbl">CNNscore</span>
-        <span class="gnina-kpi-val" class:good-val={primaryDock.cnnScore >= 0.5}>
+        <span
+          class="gnina-kpi-val"
+          class:good-val={!primaryDock.offFrame && primaryDock.cnnScore >= 0.5}
+          class:warn-val={Boolean(primaryDock.offFrame)}
+        >
           {primaryDock.cnnScore.toFixed(3)}
         </span>
         {#if isFiniteNum(primaryDock.initialCnnScore)}
@@ -184,14 +205,20 @@
       </div>
       <div class="gnina-kpi" title="Predicted binding affinity in pK units (−log10 Kd; higher = tighter)">
         <span class="gnina-kpi-lbl">CNNaffinity</span>
-        <span class="gnina-kpi-val">{primaryDock.cnnAffinity.toFixed(2)}&nbsp;<small>pK</small></span>
+        <span class="gnina-kpi-val" class:warn-val={Boolean(primaryDock.offFrame)}>
+          {primaryDock.cnnAffinity.toFixed(2)}&nbsp;<small>pK</small>
+        </span>
         {#if isFiniteNum(primaryDock.initialCnnAffinity)}
           <span class="gnina-kpi-delta">from {primaryDock.initialCnnAffinity.toFixed(2)}</span>
         {/if}
       </div>
       <div class="gnina-kpi" title="Virtual screening score = CNNscore × CNNaffinity">
         <span class="gnina-kpi-lbl">CNN_VS</span>
-        <span class="gnina-kpi-val" class:good-val={primaryDock.cnnVS >= 3.0}>
+        <span
+          class="gnina-kpi-val"
+          class:good-val={!primaryDock.offFrame && primaryDock.cnnVS >= 3.0}
+          class:warn-val={Boolean(primaryDock.offFrame)}
+        >
           {primaryDock.cnnVS.toFixed(2)}
         </span>
         {#if isFiniteNum(primaryDock.initialCnnVS)}
@@ -200,7 +227,11 @@
       </div>
       <div class="gnina-kpi" title="Empirical AutoDock Vina interaction energy (kcal/mol; more negative = stronger)">
         <span class="gnina-kpi-lbl">Vina</span>
-        <span class="gnina-kpi-val" class:good-val={primaryDock.vinaScore < -5}>
+        <span
+          class="gnina-kpi-val"
+          class:good-val={!primaryDock.offFrame && primaryDock.vinaScore < -5}
+          class:warn-val={Boolean(primaryDock.offFrame)}
+        >
           {primaryDock.vinaScore.toFixed(2)}&nbsp;<small>kcal/mol</small>
         </span>
         {#if isFiniteNum(primaryDock.initialVinaScore)}
@@ -235,8 +266,15 @@
                 {#if dockingMetrics.taskMode === 'dock'}
                   <td>#{row.rank ?? idx + 1}</td>
                 {/if}
-                <td><code>{row.poseId}</code></td>
-                <td class:good-val={row.cnnScore >= 0.5}>{row.cnnScore.toFixed(3)}</td>
+                <td>
+                  <code>{row.poseId}</code>
+                  {#if row.offFrame}
+                    <span class="offframe-tag" title="0 receptor heavy-atom contacts within 6 Å">off-frame</span>
+                  {/if}
+                </td>
+                <td class:good-val={!row.offFrame && row.cnnScore >= 0.5} class:warn-val={Boolean(row.offFrame)}>
+                  {row.cnnScore.toFixed(3)}
+                </td>
                 <td>{row.cnnAffinity.toFixed(2)}</td>
                 <td>{row.cnnVS.toFixed(2)}</td>
                 <td>{row.vinaScore.toFixed(2)}</td>
@@ -423,6 +461,32 @@
   }
   .gnina-kpi-val.good-val {
     color: var(--ok-text);
+  }
+  .gnina-kpi-val.warn-val,
+  .gnina-scores td.warn-val {
+    color: var(--warn-text, #d97706);
+  }
+  .gnina-offframe-warn {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 8px 10px;
+    border-radius: 7px;
+    border: 1px solid rgba(217, 119, 6, 0.45);
+    background: rgba(217, 119, 6, 0.12);
+    color: var(--warn-text, #f59e0b);
+    font-size: 11px;
+    line-height: 1.4;
+  }
+  .offframe-tag {
+    display: inline-block;
+    margin-left: 4px;
+    padding: 0 4px;
+    border-radius: 4px;
+    font-size: 9px;
+    font-weight: 600;
+    background: rgba(217, 119, 6, 0.18);
+    color: var(--warn-text, #f59e0b);
   }
   .gnina-kpi-val small {
     font-size: 10px;

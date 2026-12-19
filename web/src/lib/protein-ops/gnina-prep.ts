@@ -2190,3 +2190,606 @@ export function buildMultiPoseDockedPdb(
   }
   return `${models.join('\n')}\nEND\n`;
 }
+
+// ============================================================================
+// D07 — Receptor–ligand heavy-atom contact guard for Score Pose / Minimize / Pocket Scan
+// ============================================================================
+
+export const GNINA_CONTACT_CUTOFF_A = 6.0;
+export const GNINA_OFF_FRAME_HARD_ERROR_A = 8.0;
+
+export interface ReceptorLigandContactStats {
+  /** Minimum heavy-atom distance (Å) between ligand and receptor (`Infinity` if either has 0 heavy atoms). */
+  minDistanceA: number;
+  /** Number of receptor–ligand heavy-atom pairs within `contactCutoffA` (default 6.0 Å). */
+  contactsWithin6A: number;
+  /** True when the ligand has zero heavy-atom contacts within `contactCutoffA` (6.0 Å). */
+  offFrame: boolean;
+}
+
+export interface ScorePoseContactEvaluation {
+  perPose: ReceptorLigandContactStats[];
+  anyOffFrame: boolean;
+  allFarOffFrame: boolean;
+  warnings: string[];
+  /** Actionable error message when every pose is far outside the receptor frame (`> 8 Å`, 0 contacts). */
+  errorMessage?: string;
+}
+
+function isHydrogenAtom(atom: { el?: string; element?: string }): boolean {
+  const e = String(atom.el ?? atom.element ?? '').trim().toUpperCase();
+  return e === 'H' || e === 'D' || e === 'T';
+}
+
+export function computeReceptorLigandContacts(
+  receptorAtoms: ReadonlyArray<{ x: number; y: number; z: number; el?: string; element?: string }>,
+  ligandAtoms: ReadonlyArray<{ x: number; y: number; z: number; el?: string; element?: string }>,
+  contactCutoffA = GNINA_CONTACT_CUTOFF_A,
+): ReceptorLigandContactStats {
+  const cutoffSq = contactCutoffA * contactCutoffA;
+  const recHeavy = receptorAtoms.filter(
+    (a) => !isHydrogenAtom(a) && Number.isFinite(a.x) && Number.isFinite(a.y) && Number.isFinite(a.z),
+  );
+  const ligHeavy = ligandAtoms.filter(
+    (a) => !isHydrogenAtom(a) && Number.isFinite(a.x) && Number.isFinite(a.y) && Number.isFinite(a.z),
+  );
+  if (recHeavy.length === 0 || ligHeavy.length === 0) {
+    return { minDistanceA: Infinity, contactsWithin6A: 0, offFrame: true };
+  }
+
+  let minDistSq = Infinity;
+  let contactsWithin6A = 0;
+  for (let i = 0; i < ligHeavy.length; i++) {
+    const la = ligHeavy[i];
+    for (let j = 0; j < recHeavy.length; j++) {
+      const ra = recHeavy[j];
+      const dx = la.x - ra.x;
+      const dy = la.y - ra.y;
+      const dz = la.z - ra.z;
+      const d2 = dx * dx + dy * dy + dz * dz;
+      if (d2 < minDistSq) minDistSq = d2;
+      if (d2 <= cutoffSq) contactsWithin6A++;
+    }
+  }
+  const minDistanceA = Number.isFinite(minDistSq) ? Math.sqrt(minDistSq) : Infinity;
+  return {
+    minDistanceA,
+    contactsWithin6A,
+    offFrame: contactsWithin6A === 0,
+  };
+}
+
+export function evaluateScorePoseContacts(
+  receptorAtoms: ReadonlyArray<{ x: number; y: number; z: number; el?: string; element?: string }>,
+  poses: ReadonlyArray<{ atoms: ReadonlyArray<{ x: number; y: number; z: number; el?: string; element?: string }> }>,
+  ligandName: string,
+  opts?: { contactCutoffA?: number; hardErrorDistanceA?: number },
+): ScorePoseContactEvaluation {
+  const cutoff = opts?.contactCutoffA ?? GNINA_CONTACT_CUTOFF_A;
+  const hardErrDist = opts?.hardErrorDistanceA ?? GNINA_OFF_FRAME_HARD_ERROR_A;
+  const perPose = poses.map((pose) =>
+    computeReceptorLigandContacts(receptorAtoms, pose.atoms, cutoff),
+  );
+  const anyOffFrame = perPose.some((s) => s.offFrame);
+  const allFarOffFrame =
+    perPose.length > 0 && perPose.every((s) => s.offFrame && s.minDistanceA > hardErrDist);
+  const warnings: string[] = [];
+
+  for (let i = 0; i < perPose.length; i++) {
+    const st = perPose[i];
+    if (!st.offFrame) continue;
+    const poseLabel = perPose.length > 1 ? `${ligandName} #${i + 1}` : ligandName;
+    const distTxt = Number.isFinite(st.minDistanceA) ? `${st.minDistanceA.toFixed(1)} Å` : '∞ Å';
+    warnings.push(
+      `Off-frame ligand warning: "${poseLabel}" has 0 receptor heavy-atom contacts within ${cutoff.toFixed(0)} Å (nearest heavy atom is ${distTxt} away). Scores do not represent a bound complex; use Dock Ligand to place it in a binding pocket.`,
+    );
+  }
+
+  let errorMessage: string | undefined;
+  if (allFarOffFrame) {
+    const closest = Math.min(...perPose.map((s) => s.minDistanceA));
+    const distTxt = Number.isFinite(closest) ? `${closest.toFixed(1)} Å` : '∞ Å';
+    errorMessage =
+      `GNINA 1.3 Score Pose rejected off-frame ligand "${ligandName}": nearest receptor heavy atom is ${distTxt} away (0 contacts within ${cutoff.toFixed(0)} Å). ` +
+      `This typically happens when an undocked CCD ideal conformer or origin-centered SDF is passed directly into Score Pose. ` +
+      `Switch GNINA 1.3 Mode to "Dock Ligand" (with Pocket Residues) to dock it first, or provide a ligand pose already in the receptor coordinate frame.`;
+  }
+
+  return { perPose, anyOffFrame, allFarOffFrame, warnings, errorMessage };
+}
+
+// ============================================================================
+// D09 — Topology-preserving SDF writer for GNINA poses (bonds, explicit H, M  CHG)
+// ============================================================================
+
+export interface SdfTopologyAtom {
+  el: string;
+  x: number;
+  y: number;
+  z: number;
+  charge: number;
+}
+
+export interface SdfTopologyRecord {
+  title: string;
+  atoms: SdfTopologyAtom[];
+  bonds: Array<[number, number, number]>;
+}
+
+function parseSingleSdfTopologyRecord(recordText: string): SdfTopologyRecord | null {
+  const lines = recordText
+    .replace(/^\r?\n(?=[^\n]*\n[^\n]*\n[^\n]*\n[^\n]*V[23]000)/, '')
+    .split(/\r?\n/);
+  const countsIdx = lines.findIndex((l) => /V[23]000\s*$/.test(l));
+  if (countsIdx < 0) return null;
+  const title = (lines[0] ?? '').trim();
+  const atoms: SdfTopologyAtom[] = [];
+  const bonds: Array<[number, number, number]> = [];
+
+  if (lines[countsIdx].includes('V3000')) {
+    const ids = new Map<string, number>();
+    let section = '';
+    for (const l of lines) {
+      if (!l.startsWith('M  V30 ')) continue;
+      const parts = l.slice(7).trim().split(/\s+/);
+      const [id, type, x, y, z, ...rest] = parts;
+      if (id === 'BEGIN' || id === 'END') {
+        section = id === 'BEGIN' ? type : '';
+        continue;
+      }
+      if (section === 'ATOM') {
+        const chgTok = rest.find((s) => s.startsWith('CHG='));
+        const charge = chgTok ? Number(chgTok.slice(4)) || 0 : 0;
+        ids.set(id, atoms.length);
+        atoms.push({
+          el: normalizeElement(type || 'C'),
+          x: Number(x),
+          y: Number(y),
+          z: Number(z),
+          charge,
+        });
+      } else if (section === 'BOND') {
+        const a = ids.get(x);
+        const b = ids.get(y);
+        const ord = Number(type);
+        if (a !== undefined && b !== undefined && Number.isFinite(ord)) {
+          bonds.push([a, b, ord]);
+        }
+      }
+    }
+  } else {
+    const nAtoms = Number(lines[countsIdx].slice(0, 3));
+    const nBonds = Number(lines[countsIdx].slice(3, 6));
+    if (!Number.isFinite(nAtoms) || nAtoms <= 0) return null;
+    for (const l of lines.slice(countsIdx + 1, countsIdx + 1 + nAtoms)) {
+      const code = Number(l.slice(36, 39).trim());
+      const atomBlockCharge = code && code !== 4 ? 4 - code : 0;
+      atoms.push({
+        el: normalizeElement(l.slice(31, 34)),
+        x: parseFloat(l.slice(0, 10)),
+        y: parseFloat(l.slice(10, 20)),
+        z: parseFloat(l.slice(20, 30)),
+        charge: atomBlockCharge,
+      });
+    }
+    for (const l of lines.slice(countsIdx + 1 + nAtoms, countsIdx + 1 + nAtoms + (nBonds || 0))) {
+      const a = Number(l.slice(0, 3)) - 1;
+      const b = Number(l.slice(3, 6)) - 1;
+      const order = Number(l.slice(6, 9)) || 1;
+      if (a >= 0 && b >= 0 && a < atoms.length && b < atoms.length) {
+        bonds.push([a, b, order]);
+      }
+    }
+    let hasMChg = false;
+    for (const l of lines) {
+      if (!l.startsWith('M  CHG')) continue;
+      if (!hasMChg) {
+        // Per CTfile V2000 spec, M  CHG supersedes atom-block charge codes.
+        for (const atom of atoms) atom.charge = 0;
+        hasMChg = true;
+      }
+      const nums = l.trim().split(/\s+/).slice(3).map(Number);
+      for (let j = 0; j + 1 < nums.length; j += 2) {
+        const idx = nums[j] - 1;
+        if (idx >= 0 && idx < atoms.length && Number.isFinite(nums[j + 1])) {
+          atoms[idx].charge = nums[j + 1];
+        }
+      }
+    }
+  }
+
+  return atoms.length > 0 ? { title, atoms, bonds } : null;
+}
+
+export function parseSdfTopologyRecords(sdfText: string): SdfTopologyRecord[] {
+  if (!sdfText || !sdfText.trim()) return [];
+  const rawRecords = sdfText.split(/^\$\$\$\$\s*$/m).filter((r) => r.trim().length > 0);
+  const out: SdfTopologyRecord[] = [];
+  for (const rec of rawRecords) {
+    const parsed = parseSingleSdfTopologyRecord(rec);
+    if (parsed) out.push(parsed);
+  }
+  return out;
+}
+
+type Vec3 = [number, number, number];
+
+function vecSub(a: Vec3, b: Vec3): Vec3 {
+  return [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+}
+function vecDot(a: Vec3, b: Vec3): number {
+  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+function vecCross(a: Vec3, b: Vec3): Vec3 {
+  return [
+    a[1] * b[2] - a[2] * b[1],
+    a[2] * b[0] - a[0] * b[2],
+    a[0] * b[1] - a[1] * b[0],
+  ];
+}
+function vecNorm(a: Vec3): number {
+  return Math.hypot(a[0], a[1], a[2]);
+}
+function vecUnit(a: Vec3): Vec3 | null {
+  const n = vecNorm(a);
+  return n > 1e-8 ? [a[0] / n, a[1] / n, a[2] / n] : null;
+}
+
+function buildOrthonormalFrame(v1: Vec3, v2: Vec3): [Vec3, Vec3, Vec3] | null {
+  const e1 = vecUnit(v1);
+  if (!e1) return null;
+  const w = vecUnit(vecCross(e1, v2));
+  if (!w) return null;
+  const e2 = vecCross(w, e1);
+  return [e1, e2, w];
+}
+
+function rotateVectorAligning(v: Vec3, fromDir: Vec3, toDir: Vec3): Vec3 {
+  const u0 = vecUnit(fromDir);
+  const u1 = vecUnit(toDir);
+  if (!u0 || !u1) return v;
+  const c = Math.max(-1, Math.min(1, vecDot(u0, u1)));
+  if (c > 0.999999) return v;
+  if (c < -0.999999) {
+    // 180° rotation around an orthogonal axis
+    const ortho: Vec3 = Math.abs(u0[0]) < 0.8 ? [1, 0, 0] : [0, 1, 0];
+    const axis = vecUnit(vecCross(u0, ortho))!;
+    const proj = 2 * vecDot(v, axis);
+    return [proj * axis[0] - v[0], proj * axis[1] - v[1], proj * axis[2] - v[2]];
+  }
+  const axis = vecUnit(vecCross(u0, u1))!;
+  const angle = Math.acos(c);
+  const cosA = Math.cos(angle);
+  const sinA = Math.sin(angle);
+  const kxv = vecCross(axis, v);
+  const kdv = vecDot(axis, v);
+  return [
+    v[0] * cosA + kxv[0] * sinA + axis[0] * kdv * (1 - cosA),
+    v[1] * cosA + kxv[1] * sinA + axis[1] * kdv * (1 - cosA),
+    v[2] * cosA + kxv[2] * sinA + axis[2] * kdv * (1 - cosA),
+  ];
+}
+
+export interface GninaPoseForSdf {
+  atoms: ReadonlyArray<{
+    x: number;
+    y: number;
+    z: number;
+    el?: string;
+    index?: number;
+    charge?: number;
+  }>;
+  bonds?: ReadonlyArray<readonly [number, number, number]>;
+  centerAtoms?: ReadonlyArray<{ x: number; y: number; z: number; el?: string }>;
+  centerParents?: ReadonlyArray<number | undefined>;
+}
+
+export interface FormattedPoseSdfResult {
+  sdfText: string;
+  hasExplicitH: boolean;
+  bondCount: number;
+  netCharge: number;
+  /** True when formal charge comes from an SDF template or explicit atom charges (false for MOL2/unknown). */
+  chargeKnown: boolean;
+}
+
+function serializeV2000Sdf(
+  title: string,
+  atoms: ReadonlyArray<SdfTopologyAtom>,
+  bonds: ReadonlyArray<readonly [number, number, number]>,
+  chargeKnown: boolean,
+): FormattedPoseSdfResult {
+  const nAtoms = atoms.length;
+  const nBonds = bonds.length;
+  const lines = [title.slice(0, 60) || 'LIG', '  gnina-webgpu            3D', ''];
+  lines.push(
+    `${String(nAtoms).padStart(3)}${String(nBonds).padStart(3)}  0  0  0  0  0  0  0  0999 V2000`,
+  );
+
+  let hasExplicitH = false;
+  let netCharge = 0;
+  const charged: Array<{ idx1: number; charge: number }> = [];
+
+  for (let i = 0; i < nAtoms; i++) {
+    const a = atoms[i];
+    const el = normalizeElement(a.el || 'C');
+    if (el === 'H') hasExplicitH = true;
+    const chg = Number.isFinite(a.charge) ? Math.round(a.charge) : 0;
+    if (chg !== 0) {
+      netCharge += chg;
+      charged.push({ idx1: i + 1, charge: chg });
+    }
+    const elField = el.slice(0, 3).padEnd(3, ' ');
+    lines.push(
+      `${a.x.toFixed(4).padStart(10)}${a.y.toFixed(4).padStart(10)}${a.z.toFixed(4).padStart(10)} ${elField} 0  0  0  0  0  0  0  0  0  0  0  0`,
+    );
+  }
+
+  for (let i = 0; i < nBonds; i++) {
+    const [a, b, rawOrd] = bonds[i];
+    const ord = rawOrd >= 1 && rawOrd <= 4 ? rawOrd : 1;
+    lines.push(
+      `${String(a + 1).padStart(3)}${String(b + 1).padStart(3)}${String(ord).padStart(3)}  0  0  0  0`,
+    );
+  }
+
+  // Per MDL V2000 CTfile spec: up to 8 (index, charge) pairs per M  CHG line.
+  for (let off = 0; off < charged.length; off += 8) {
+    const chunk = charged.slice(off, off + 8);
+    const pairs = chunk
+      .map((c) => `${String(c.idx1).padStart(4)}${String(c.charge).padStart(4)}`)
+      .join('');
+    lines.push(`M  CHG${String(chunk.length).padStart(3)}${pairs}`);
+  }
+
+  lines.push('M  END', '$$$$');
+  return {
+    sdfText: `${lines.join('\n')}\n`,
+    hasExplicitH,
+    bondCount: nBonds,
+    netCharge,
+    chargeKnown,
+  };
+}
+
+function elementsCompatibleForPose(poseEl: string | undefined, tmplEl: string): boolean {
+  if (!poseEl) return true;
+  const a = normalizeElement(poseEl);
+  const b = normalizeElement(tmplEl);
+  if (a === b) return true;
+  // GNINA maps Se -> S during atom typing
+  return (a === 'S' && b === 'Se') || (a === 'Se' && b === 'S');
+}
+
+/**
+ * Format a GNINA pose into a V2000 SDF while preserving bond tables, explicit hydrogens (transformed
+ * cleanly into each pose's local rigid frame), and `M  CHG` formal charge lines from the input SDF
+ * (or falling back to `pose.bonds` / `pose.atoms[i].charge` for MOL2 inputs).
+ */
+export function formatPoseToTopologySdf(
+  pose: GninaPoseForSdf,
+  template: SdfTopologyRecord | null | undefined,
+  title: string,
+): FormattedPoseSdfResult {
+  if (template && template.atoms.length > 0) {
+    const tmplAtoms = template.atoms;
+    const n = tmplAtoms.length;
+    const outAtoms: SdfTopologyAtom[] = tmplAtoms.map((a) => ({ ...a }));
+    const updatedHeavy = new Set<number>();
+
+    // Map pose heavy atoms back onto template indices via `a.index`, falling back to heavy-atom order.
+    const heavyIndicesInTemplate: number[] = [];
+    for (let i = 0; i < n; i++) {
+      if (tmplAtoms[i].el !== 'H') heavyIndicesInTemplate.push(i);
+    }
+    const allIndicesValid =
+      pose.atoms.length === heavyIndicesInTemplate.length &&
+      pose.atoms.length > 0 &&
+      pose.atoms.every(
+        (a) =>
+          typeof a.index === 'number' &&
+          Number.isInteger(a.index) &&
+          a.index >= 0 &&
+          a.index < n &&
+          tmplAtoms[a.index].el !== 'H' &&
+          elementsCompatibleForPose(a.el, tmplAtoms[a.index].el),
+      );
+
+    if (allIndicesValid) {
+      for (const a of pose.atoms) {
+        const idx = a.index!;
+        outAtoms[idx] = { ...outAtoms[idx], x: a.x, y: a.y, z: a.z };
+        updatedHeavy.add(idx);
+      }
+    } else if (
+      heavyIndicesInTemplate.length === pose.atoms.length &&
+      pose.atoms.every((a, i) => elementsCompatibleForPose(a.el, tmplAtoms[heavyIndicesInTemplate[i]].el))
+    ) {
+      for (let i = 0; i < pose.atoms.length; i++) {
+        const idx = heavyIndicesInTemplate[i];
+        const a = pose.atoms[i];
+        outAtoms[idx] = { ...outAtoms[idx], x: a.x, y: a.y, z: a.z };
+        updatedHeavy.add(idx);
+      }
+    }
+
+    // Only emit the template when EVERY template heavy atom was matched & updated (no mixed-frame output).
+    if (updatedHeavy.size === heavyIndicesInTemplate.length && updatedHeavy.size > 0) {
+      // Build heavy-atom adjacency and parent map for explicit hydrogens.
+      const heavyAdj: number[][] = Array.from({ length: n }, () => []);
+      const hParents = new Map<number, number[]>();
+      const hByParent = new Map<number, number[]>();
+      for (const [u, v] of template.bonds) {
+        const uIsH = tmplAtoms[u].el === 'H';
+        const vIsH = tmplAtoms[v].el === 'H';
+        if (!uIsH && !vIsH) {
+          heavyAdj[u].push(v);
+          heavyAdj[v].push(u);
+        } else if (uIsH && !vIsH) {
+          if (!hParents.has(u)) hParents.set(u, []);
+          hParents.get(u)!.push(v);
+          if (!hByParent.has(v)) hByParent.set(v, []);
+          hByParent.get(v)!.push(u);
+        } else if (!uIsH && vIsH) {
+          if (!hParents.has(v)) hParents.set(v, []);
+          hParents.get(v)!.push(u);
+          if (!hByParent.has(u)) hByParent.set(u, []);
+          hByParent.get(u)!.push(v);
+        }
+      }
+
+      // Guard against explicit H atoms with no bond entry: attach to nearest original heavy atom so no H stays in source frame.
+      for (let i = 0; i < n; i++) {
+        if (tmplAtoms[i].el !== 'H' || hParents.has(i)) continue;
+        let bestHeavy = -1;
+        let bestD2 = Infinity;
+        for (const hIdx of heavyIndicesInTemplate) {
+          const dx = tmplAtoms[i].x - tmplAtoms[hIdx].x;
+          const dy = tmplAtoms[i].y - tmplAtoms[hIdx].y;
+          const dz = tmplAtoms[i].z - tmplAtoms[hIdx].z;
+          const d2 = dx * dx + dy * dy + dz * dz;
+          if (d2 < bestD2) {
+            bestD2 = d2;
+            bestHeavy = hIdx;
+          }
+        }
+        if (bestHeavy >= 0) {
+          hParents.set(i, [bestHeavy]);
+          if (!hByParent.has(bestHeavy)) hByParent.set(bestHeavy, []);
+          hByParent.get(bestHeavy)!.push(i);
+        }
+      }
+
+      // Collect torsion-rotated polar H coordinates from GNINA's `centerAtoms` when present.
+      const gninaPolarHByParent = new Map<number, Vec3[]>();
+      if (pose.centerAtoms && pose.centerParents) {
+        const len = Math.min(pose.centerAtoms.length, pose.centerParents.length);
+        for (let k = 0; k < len; k++) {
+          const ca = pose.centerAtoms[k];
+          const pIdx = pose.centerParents[k];
+          if (
+            ca &&
+            normalizeElement(ca.el || '') === 'H' &&
+            typeof pIdx === 'number' &&
+            updatedHeavy.has(pIdx)
+          ) {
+            if (!gninaPolarHByParent.has(pIdx)) gninaPolarHByParent.set(pIdx, []);
+            gninaPolarHByParent.get(pIdx)!.push([ca.x, ca.y, ca.z]);
+          }
+        }
+      }
+
+      const oldPos = (idx: number): Vec3 => [tmplAtoms[idx].x, tmplAtoms[idx].y, tmplAtoms[idx].z];
+      const newPos = (idx: number): Vec3 => [outAtoms[idx].x, outAtoms[idx].y, outAtoms[idx].z];
+
+      // Transform every explicit H into its parent heavy atom's new local rigid frame.
+      for (const [parentIdx, hIndices] of hByParent.entries()) {
+        if (!updatedHeavy.has(parentIdx)) continue;
+        const polarCoords = gninaPolarHByParent.get(parentIdx);
+        if (polarCoords && polarCoords.length === hIndices.length) {
+          for (let k = 0; k < hIndices.length; k++) {
+            const hi = hIndices[k];
+            const [x, y, z] = polarCoords[k];
+            outAtoms[hi] = { ...outAtoms[hi], x, y, z };
+          }
+          continue;
+        }
+
+        const p0 = oldPos(parentIdx);
+        const p1 = newPos(parentIdx);
+        const nbrs = heavyAdj[parentIdx].filter((j) => updatedHeavy.has(j));
+
+        let frame0: [Vec3, Vec3, Vec3] | null = null;
+        let frame1: [Vec3, Vec3, Vec3] | null = null;
+
+        // 1. Prefer two non-collinear direct heavy neighbors of `parentIdx`.
+        for (let a = 0; a < nbrs.length && !frame0; a++) {
+          for (let b = a + 1; b < nbrs.length && !frame0; b++) {
+            const f0 = buildOrthonormalFrame(vecSub(oldPos(nbrs[a]), p0), vecSub(oldPos(nbrs[b]), p0));
+            const f1 = buildOrthonormalFrame(vecSub(newPos(nbrs[a]), p1), vecSub(newPos(nbrs[b]), p1));
+            if (f0 && f1) {
+              frame0 = f0;
+              frame1 = f1;
+            }
+          }
+        }
+
+        // 2. Fallback for terminal heavy atoms (1 heavy neighbor q): use a 2-hop heavy neighbor r of q.
+        if (!frame0 && nbrs.length === 1) {
+          const q = nbrs[0];
+          const qNbrs = heavyAdj[q].filter((r) => r !== parentIdx && updatedHeavy.has(r));
+          for (const r of qNbrs) {
+            const f0 = buildOrthonormalFrame(
+              vecSub(oldPos(q), p0),
+              vecSub(oldPos(r), oldPos(q)),
+            );
+            const f1 = buildOrthonormalFrame(
+              vecSub(newPos(q), p1),
+              vecSub(newPos(r), newPos(q)),
+            );
+            if (f0 && f1) {
+              frame0 = f0;
+              frame1 = f1;
+              break;
+            }
+          }
+        }
+
+        for (const hi of hIndices) {
+          const d0 = vecSub(oldPos(hi), p0);
+          let d1: Vec3;
+          if (frame0 && frame1) {
+            const c1 = vecDot(d0, frame0[0]);
+            const c2 = vecDot(d0, frame0[1]);
+            const c3 = vecDot(d0, frame0[2]);
+            d1 = [
+              c1 * frame1[0][0] + c2 * frame1[1][0] + c3 * frame1[2][0],
+              c1 * frame1[0][1] + c2 * frame1[1][1] + c3 * frame1[2][1],
+              c1 * frame1[0][2] + c2 * frame1[1][2] + c3 * frame1[2][2],
+            ];
+          } else if (nbrs.length >= 1) {
+            const q = nbrs[0];
+            d1 = rotateVectorAligning(d0, vecSub(oldPos(q), p0), vecSub(newPos(q), p1));
+          } else {
+            d1 = d0;
+          }
+          outAtoms[hi] = {
+            ...outAtoms[hi],
+            x: p1[0] + d1[0],
+            y: p1[1] + d1[1],
+            z: p1[2] + d1[2],
+          };
+        }
+      }
+
+      return serializeV2000Sdf(title, outAtoms, template.bonds, true);
+    }
+  }
+
+  // Fallback (e.g. MOL2 input without SDF template): emit pose heavy atoms + preserved bonds & formal charges.
+  const origToOut = new Map<number, number>();
+  let hasExplicitCharge = false;
+  const outAtoms: SdfTopologyAtom[] = pose.atoms.map((a, idx) => {
+    if (typeof a.index === 'number') origToOut.set(a.index, idx);
+    const chg = Number.isFinite(a.charge) ? Math.round(a.charge!) : 0;
+    if (chg !== 0) hasExplicitCharge = true;
+    return {
+      el: normalizeElement(a.el || 'C'),
+      x: a.x,
+      y: a.y,
+      z: a.z,
+      charge: chg,
+    };
+  });
+  const outBonds: Array<[number, number, number]> = [];
+  if (pose.bonds) {
+    for (const [u, v, order] of pose.bonds) {
+      const a = origToOut.get(u);
+      const b = origToOut.get(v);
+      if (a !== undefined && b !== undefined && a !== b) {
+        outBonds.push([a, b, order]);
+      }
+    }
+  }
+  return serializeV2000Sdf(title, outAtoms, outBonds, hasExplicitCharge);
+}

@@ -452,7 +452,13 @@ export async function encodeGraphToHash(graph: WorkflowGraph): Promise<EncodedHa
       const n = graph.nodes[i];
       const baseN = preset.graph.nodes[i];
       const laidN = presetBaseline.nodes[i];
-      const { diff, strippedPdb: s } = diffParams(n.adapterId, n.params, baseN.params, true);
+      const mergedBaseParams: Record<string, unknown> = {
+        ...defaultParamsForAdapter(n.adapterId),
+      };
+      for (const [k, v] of Object.entries(baseN.params ?? {})) {
+        if (v !== undefined) mergedBaseParams[k] = v;
+      }
+      const { diff, strippedPdb: s } = diffParams(n.adapterId, n.params, mergedBaseParams, true);
       if (s) presetStripped = true;
       for (const [k, v] of Object.entries(diff)) {
         qs.set(`${n.id}.${k}`, typeof v === 'string' ? v : JSON.stringify(v));
@@ -908,7 +914,10 @@ export async function decodeHashToGraph(hash: string): Promise<WorkflowGraph | n
 
   const qs = new URLSearchParams(clean);
   if (qs.has('flow')) {
-    const res = decodeFlowQuery(clean, { catalog: buildActiveCatalogHooks() });
+    const res = decodeFlowQuery(clean, {
+      catalog: buildActiveCatalogHooks(),
+      requireRunnable: false,
+    });
     if (!res.ok || !res.graph) return null;
     try {
       return normalizeWorkflowGraph(res.graph, res.graph.id, res.graph.name, false);

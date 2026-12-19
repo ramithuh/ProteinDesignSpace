@@ -6,9 +6,13 @@
     validateResidueMappingSyntax,
   } from '$lib/engine/param-schema';
   import {
+    validateContigSyntax,
+    validateRfd3HotspotsSyntax,
     validateTiedPositions,
     type NumericFieldSpec,
   } from '$lib/engine/param-validation';
+  import { ADAPTER_REGISTRY } from '$lib/engine/registry';
+  import { parseSmilesInput } from '$lib/plugins/admet-ai/helpers';
   import { resolveStepRule } from '$lib/engine/step-policy';
   import type {
     AdapterParamField,
@@ -221,6 +225,64 @@
     }
     return field.label;
   }
+
+  let crossValidateErrors = $derived.by((): string[] => {
+    if (!adapterId || !Object.hasOwn(ADAPTER_REGISTRY, adapterId)) return [];
+    const manifest = ADAPTER_REGISTRY[adapterId];
+    if (!manifest?.crossValidate) return [];
+    const connectedInputs = new Set(Object.keys(connectedInputSources ?? {}));
+    try {
+      return manifest.crossValidate(params, { connectedInputs }) ?? [];
+    } catch (err) {
+      return [err instanceof Error ? err.message : 'Parameter cross-validation failed.'];
+    }
+  });
+
+  function resolveFieldInlineError(field: AdapterParamField, rawVal: string): string | null {
+    if (field.key === 'tiedPositions') return validateTiedPositions(rawVal);
+    if (field.key === 'residueMapping') return validateResidueMappingSyntax(rawVal);
+    if (field.key === 'ccdCode' && adapterId === 'molecule-input') {
+      const trimmed = rawVal.trim().toUpperCase();
+      if (!/^[A-Z0-9]{1,5}$/.test(trimmed)) {
+        return (
+          crossValidateErrors.find((m) => /ccd/i.test(m)) ??
+          'Enter a 1–5 character alphanumeric RCSB CCD code (e.g. STI, ATP, BTN).'
+        );
+      }
+      return null;
+    }
+    if (field.key === 'dockLigandCcd' && adapterId === 'gnina') {
+      const trimmed = rawVal.trim().toUpperCase();
+      if (trimmed && !/^[A-Z0-9]{1,5}$/.test(trimmed)) {
+        return `Invalid Ligand CCD code "${trimmed}" (expected 1–5 alphanumeric characters, e.g. BTN, ATP, I4B).`;
+      }
+      return null;
+    }
+    if (field.key === 'contig' && (adapterId === 'rfdiffusion' || adapterId === 'rfd3')) {
+      return validateContigSyntax(rawVal, adapterId).error;
+    }
+    if (field.key === 'smiles' && (adapterId === 'admet-ai' || adapterId === 'molecule-input')) {
+      if (rawVal.trim()) {
+        try {
+          parseSmilesInput(rawVal);
+          return null;
+        } catch (err) {
+          return err instanceof Error ? err.message : String(err);
+        }
+      }
+      return crossValidateErrors.find((m) => /smiles/i.test(m)) ?? null;
+    }
+    if (field.key === 'molText' && (adapterId === 'aimnet2' || adapterId === 'molecule-input')) {
+      if (!rawVal.trim()) {
+        return crossValidateErrors.find((m) => /molText|SDF\s*\/\s*XYZ/i.test(m)) ?? null;
+      }
+      return null;
+    }
+    if (field.key === 'charge' && adapterId === 'aimnet2') {
+      return crossValidateErrors.find((m) => /charge/i.test(m)) ?? null;
+    }
+    return null;
+  }
 </script>
 
 {#each fields.filter(shouldRenderField) as field (field.key)}
@@ -360,6 +422,7 @@
     {@const hasText = rawVal.trim().length > 0}
     {@const sampleVal = field.samplePreset !== undefined ? String(field.samplePreset.value ?? '') : null}
     {@const isSampleActive = sampleVal !== null && hasText && rawVal.trim() === sampleVal.trim()}
+    {@const textareaErr = resolveFieldInlineError(field, rawVal)}
     <div class="schema-field full">
       <div class="label-row label-row-between">
         <label class="label-row" for={`param-${field.key}`}>
@@ -401,17 +464,38 @@
         name={field.key}
         rows="3"
         spellcheck="false"
+        class:input-error={Boolean(textareaErr)}
+        aria-invalid={textareaErr ? 'true' : undefined}
         disabled={fieldDisabled}
         placeholder={field.placeholder ?? ''}
         value={rawVal}
         oninput={(e) => onChange(field.key, e.currentTarget.value)}
       ></textarea>
-      {#if field.description}
+      {#if textareaErr}
+        <span class="field-hint err" role="alert">{textareaErr}</span>
+      {:else if field.description}
         <span class="field-hint">{field.description}</span>
       {/if}
     </div>
   {:else if field.kind === 'residue-list'}
+    {@const rawListVal = String(params[field.key] ?? field.defaultValue ?? '')}
     {@const tokens = parseResidueTokens(params[field.key])}
+    {@const rfd3HotspotErr =
+      field.key === 'hotspots' && adapterId === 'rfd3'
+        ? validateRfd3HotspotsSyntax(rawListVal).error
+        : null}
+    {@const invalidListTokens = tokens.filter(
+      (tok) =>
+        !isValidResidueSelectorToken(tok, {
+          allowBareChain: Boolean(field.allowBareChain),
+          allowLigandRef: field.studioRole === 'crop',
+        }),
+    )}
+    {@const listErr =
+      rfd3HotspotErr ??
+      (invalidListTokens.length > 0
+        ? `Invalid token${invalidListTokens.length > 1 ? 's' : ''}: ${invalidListTokens.join(', ')} (expected e.g. ${field.allowBareChain ? 'A, A10, or A12-15' : 'A10 or A12-15'}).`
+        : null)}
     <div class="chip-field full">
       <label class="schema-field">
         <span class="label-row">
@@ -424,19 +508,25 @@
           type="text"
           id={`param-${field.key}`}
           name={field.key}
+          class:input-error={Boolean(listErr)}
+          aria-invalid={listErr ? 'true' : undefined}
           disabled={fieldDisabled}
           placeholder={field.placeholder ?? 'e.g. A10, A12-15'}
-          value={String(params[field.key] ?? field.defaultValue ?? '')}
+          value={rawListVal}
           oninput={(e) => onChange(field.key, e.currentTarget.value)}
         />
       </label>
       {#if tokens.length > 0}
         <div class="res-chips">
           {#each tokens as tok, i (`res_${field.key}_${tok}_${i}`)}
-            {@const badTok = !isValidResidueSelectorToken(tok, {
-              allowBareChain: Boolean(field.allowBareChain),
-              allowLigandRef: field.studioRole === 'crop',
-            })}
+            {@const badTok =
+              (field.key === 'hotspots' && adapterId === 'rfd3'
+                ? !validateRfd3HotspotsSyntax(tok).valid
+                : false) ||
+              !isValidResidueSelectorToken(tok, {
+                allowBareChain: Boolean(field.allowBareChain),
+                allowLigandRef: field.studioRole === 'crop',
+              })}
             <span
               class="res-chip"
               class:invalid-chip={badTok}
@@ -458,7 +548,9 @@
           {/each}
         </div>
       {/if}
-      {#if field.description}
+      {#if listErr}
+        <span class="field-hint err" role="alert">{listErr}</span>
+      {:else if field.description}
         <span class="field-hint">{field.description}</span>
       {/if}
     </div>
@@ -512,12 +604,7 @@
     </div>
   {:else}
     {@const rawVal = String(params[field.key] ?? field.defaultValue ?? '')}
-    {@const fieldErr =
-      field.key === 'tiedPositions'
-        ? validateTiedPositions(rawVal)
-        : field.key === 'residueMapping'
-          ? validateResidueMappingSyntax(rawVal)
-          : null}
+    {@const fieldErr = resolveFieldInlineError(field, rawVal)}
     <label class="schema-field wide">
       <span class="label-row">
         <span>{field.label}</span>

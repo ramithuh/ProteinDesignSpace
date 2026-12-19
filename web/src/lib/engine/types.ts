@@ -39,6 +39,7 @@ export type BfactorSemantics =
   | 'plddt-0-100'
   | 'plddt-0-1'
   | 'dynamics-prob'
+  | 'amyloid-prob'
   | 'ddg-stability'
   | 'llr-fitness'
   | 'gnina-contrib'
@@ -46,10 +47,14 @@ export type BfactorSemantics =
 
 export type AtomGranularity = 'ca-only' | 'backbone4' | 'all-atom';
 
+export type ExecutionBackendKind = 'webgpu' | 'cuda' | 'cpu' | 'cpu-fallback';
+
 export interface ArtifactProvenance {
   quantization?: 'fp32' | 'fp16' | 'int8' | 'int5';
   /** Execution backend tier that produced this artifact (absent/webgpu in browser builds). */
   executionTier?: 'webgpu' | 'cuda';
+  /** Concrete execution backend (set to `'cpu-fallback'` when a GPU adapter fell back to CPU). */
+  executionBackend?: ExecutionBackendKind;
   /** Precision weights are stored in on the GPU when it differs from at-rest `quantization`. */
   gpuWeightPrecision?: 'fp16' | 'fp32';
   languageModelQuantization?: 'int3';
@@ -350,6 +355,12 @@ export interface GninaPoseScoreRow {
   initialVinaScore?: number;
   /** Heavy-atom RMSD (Å) moved during rigid-body minimization. */
   poseRmsd?: number;
+  /** Minimum receptor–ligand heavy-atom distance (Å) evaluated in score/minimize/pocket-scan. */
+  minReceptorDistanceA?: number;
+  /** Count of receptor–ligand heavy-atom contact pairs within 6.0 Å. */
+  contactsWithin6A?: number;
+  /** True when the ligand had zero heavy-atom contacts within 6.0 Å of the receptor (not in pocket). */
+  offFrame?: boolean;
   /** Per-model ensemble breakdown (`dense_1.3`, `dense_1.3_PT_KD_3`, `crossdock_default2018_KD_4`). */
   models: Record<string, { cnnScore: number; cnnAffinity: number }>;
   /** Optional Vina empirical energy decomposition. */
@@ -382,6 +393,10 @@ export interface DockingScoreSummary {
     evaluatedCandidates: number;
     rotors: number;
   };
+  /** True when one or more scored poses had zero receptor heavy-atom contacts within 6.0 Å. */
+  offFrame?: boolean;
+  /** Prominent scientific warnings (e.g. ligand floating outside the receptor binding pocket). */
+  warnings?: string[];
   rows: GninaPoseScoreRow[];
 }
 
@@ -978,6 +993,8 @@ export interface NodeProgressEvent {
   phase?: string;
   progress?: number; // 0..1
   detail?: string;
+  /** Present when a worker explicitly reports its execution backend (e.g. `'cpu-fallback'`). */
+  executionBackend?: ExecutionBackendKind;
   elapsedMs?: number;
   error?: string;
 }

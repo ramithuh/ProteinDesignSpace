@@ -78,10 +78,31 @@
     }
   }
 
+  function isBooleanMetricColumn(col: PropertyTableColumn): boolean {
+    const key = col.key.toLowerCase();
+    return (
+      key === 'converged' ||
+      key === 'pass' ||
+      key === 'passed' ||
+      key === 'designable' ||
+      key.startsWith('is_') ||
+      key.startsWith('has_') ||
+      key.startsWith('pass_') ||
+      key.startsWith('gate_') ||
+      col.units?.toLowerCase() === 'bool'
+    );
+  }
+
   function formatValue(val: number | null | undefined, col: PropertyTableColumn): string {
     if (val === null || val === undefined || !Number.isFinite(val)) return '—';
+    if (isBooleanMetricColumn(col) && (val === 0 || val === 1)) {
+      return val >= 0.5 ? 'Yes' : 'No';
+    }
     if (col.type === 'classification') {
       return `${(val * 100).toFixed(1)}%`;
+    }
+    if (col.type === 'metric' && Number.isInteger(val)) {
+      return String(val);
     }
     if (Math.abs(val) >= 100) return val.toFixed(1);
     if (Math.abs(val) >= 10) return val.toFixed(2);
@@ -161,9 +182,21 @@
 
 <div class="stat-chips">
   <span class="stat-chip cond-key">
-    {artifact.rows.length} {artifact.entityKind === 'mutation' ? 'mutations' : artifact.entityKind === 'candidate' ? 'candidates' : 'molecules'}
+    {artifact.rows.length} {artifact.entityKind === 'mutation'
+      ? artifact.rows.length === 1
+        ? 'mutation'
+        : 'mutations'
+      : artifact.entityKind === 'candidate'
+        ? artifact.rows.length === 1
+          ? 'candidate'
+          : 'candidates'
+        : artifact.rows.length === 1
+          ? 'molecule'
+          : 'molecules'}
   </span>
-  <span class="stat-chip">{artifact.columns.length} endpoints</span>
+  <span class="stat-chip">
+    {artifact.columns.length} {artifact.columns.length === 1 ? 'endpoint' : 'endpoints'}
+  </span>
   {#if artifact.provenance?.quantization}
     <span class="stat-chip">{artifact.provenance.quantization.toUpperCase()}</span>
   {/if}
@@ -266,7 +299,9 @@
       <tbody>
         {#each sortedRows as row (row.id)}
           <tr>
-            <td class="ep-name" title={row.input}><code>{row.label}</code></td>
+            <td class="ep-name" title={row.input ? `${row.label} (${row.input})` : row.label}>
+              <code class="row-lbl">{row.label}</code>
+            </td>
             {#each filteredColumns as col (col.key)}
               <td class="num val">{formatValue(row.values[col.key], col)}</td>
             {/each}
@@ -409,8 +444,16 @@
     color: var(--text-muted);
     font-weight: 600;
     font-size: 10px;
-    text-transform: uppercase;
-    letter-spacing: 0.03em;
+    text-transform: none;
+    letter-spacing: 0.02em;
+  }
+  .row-lbl {
+    display: inline-block;
+    max-width: 220px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    vertical-align: bottom;
   }
   .prop-table th.sortable {
     cursor: pointer;

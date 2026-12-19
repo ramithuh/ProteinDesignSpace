@@ -107,7 +107,7 @@ function makeArrayBufferReader(
           if (p.total > 256 * 1024) {
             ctx.progress(
               'weights',
-              Math.min(0.65, 0.06 + (p.loaded / p.total) * 0.56),
+              Math.min(0.4, 0.06 + (p.loaded / p.total) * 0.34),
               `AbLang2 weights (${tag}): ${(p.loaded / 2 ** 20).toFixed(1)} / ${(p.total / 2 ** 20).toFixed(1)} MiB`,
             );
           }
@@ -162,7 +162,7 @@ async function ensureEngine(
     const onProgress = (ev: any) => {
       if (ev?.phase === 'weights' && ev.totalBytes > 0) {
         const frac = ev.loadedBytes / ev.totalBytes;
-        ctx.progress('weights', 0.06 + frac * 0.56, `AbLang2 weights (${tag}): ${Math.round(frac * 100)}%`);
+        ctx.progress('weights', Math.min(0.4, 0.06 + frac * 0.34), `AbLang2 weights (${tag}): ${Math.round(frac * 100)}%`);
       }
     };
     try {
@@ -315,7 +315,7 @@ createWorkerHarness({
             const frac = ev.loaded / ev.total;
             ctx.progress(
               'infer',
-              0.68 + frac * 0.28,
+              0.42 + frac * 0.54,
               `AbLang2 ${mode} (${ev.loaded}/${ev.total})...`,
             );
           }
@@ -327,15 +327,18 @@ createWorkerHarness({
         if (lightCdr) taskOptions.lightCdr = lightCdr;
       }
 
-      ctx.progress('infer', 0.68, `Running ${variant} (${mode}, ${precision.toUpperCase()})...`);
+      ctx.progress('infer', 0.42, `Running ${variant} (${mode}, ${precision.toUpperCase()})...`);
       const res = await model.run(pair, taskOptions);
       ctx.signal.throwIfAborted();
 
       const provenance = {
         quantization: precision,
         ...(activeBackend === 'cpu'
-          ? { degradedFallback: 'CPU JS fallback (WebGPU unavailable)' }
-          : {}),
+          ? {
+              executionBackend: 'cpu-fallback' as const,
+              degradedFallback: 'CPU JS fallback (WebGPU unavailable)',
+            }
+          : { executionBackend: 'webgpu' as const }),
       } as const;
 
       const runHash = fnv1a(

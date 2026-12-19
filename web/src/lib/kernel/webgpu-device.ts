@@ -229,57 +229,100 @@ export async function requestResilientWebGpuAdapter(opts?: {
   };
 }
 
+const DEFAULT_DEVICE_RETRY_DELAYS_MS = [150, 400] as const;
+
 export async function requestResilientWebGpuDevice(opts?: {
   useF16?: boolean;
   retries?: number;
   retryDelayMs?: number;
+  /** Backoff delays (ms) between retries of `adapter.requestDevice()` on transient Vulkan/Dawn init failures. */
+  deviceRetryDelaysMs?: readonly number[];
   allowSoftwareFallback?: boolean;
   optionalFeatures?: readonly string[];
   /** Extra adapter limits to raise to the adapter's maximum (e.g. the set ONNX Runtime requests for its own device). */
   adapterLimits?: readonly string[];
 }): Promise<ResilientDeviceResult> {
-  const res = await requestResilientWebGpuAdapter(opts);
-  const wantF16 = (opts?.useF16 ?? true) && res.hasF16;
-  const requestedFeatures: GPUFeatureName[] = [];
-  if (wantF16) requestedFeatures.push('shader-f16');
-  for (const feat of opts?.optionalFeatures ?? []) {
-    if (res.adapter.features.has(feat) && !requestedFeatures.includes(feat as GPUFeatureName)) {
-      requestedFeatures.push(feat as GPUFeatureName);
+  const buildDescriptor = (adapterRes: ResilientAdapterResult, allowExperimentalSubgroups: boolean) => {
+    const wantF16 = (opts?.useF16 ?? true) && adapterRes.hasF16;
+    const requestedFeatures: GPUFeatureName[] = [];
+    if (wantF16) requestedFeatures.push('shader-f16');
+    for (const feat of opts?.optionalFeatures ?? []) {
+      if (!allowExperimentalSubgroups && EXPERIMENTAL_SUBGROUP_FEATURES.has(feat)) continue;
+      if (
+        adapterRes.adapter.features.has(feat) &&
+        !requestedFeatures.includes(feat as GPUFeatureName)
+      ) {
+        requestedFeatures.push(feat as GPUFeatureName);
+      }
     }
-  }
-
-  const requiredLimits: Record<string, number> = {
-    maxBufferSize: res.adapter.limits.maxBufferSize,
-    maxStorageBufferBindingSize: res.adapter.limits.maxStorageBufferBindingSize,
+    const requiredLimits: Record<string, number> = {
+      maxBufferSize: adapterRes.adapter.limits.maxBufferSize,
+      maxStorageBufferBindingSize: adapterRes.adapter.limits.maxStorageBufferBindingSize,
+    };
+    const adapterLimitTable = adapterRes.adapter.limits as unknown as Record<string, unknown>;
+    for (const key of opts?.adapterLimits ?? []) {
+      const value = adapterLimitTable[key];
+      if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+        requiredLimits[key] = value;
+      }
+    }
+    return { requestedFeatures, requiredLimits };
   };
-  const adapterLimitTable = res.adapter.limits as unknown as Record<string, unknown>;
-  for (const key of opts?.adapterLimits ?? []) {
-    const value = adapterLimitTable[key];
-    if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
-      requiredLimits[key] = value;
+
+  let res = await requestResilientWebGpuAdapter(opts);
+  const retryDelays = opts?.deviceRetryDelaysMs ?? DEFAULT_DEVICE_RETRY_DELAYS_MS;
+  let allowExperimentalSubgroups = true;
+  let lastErr: unknown;
+
+  for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
+    if (attempt > 0) {
+      const delayMs = retryDelays[attempt - 1];
+      if (delayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+      // Per WebGPU spec a failed/consumed GPUAdapter may reject a second requestDevice(); acquire a fresh adapter if possible.
+      try {
+        res = await requestResilientWebGpuAdapter({
+          retries: 1,
+          retryDelayMs: 0,
+          allowSoftwareFallback: opts?.allowSoftwareFallback,
+        });
+      } catch {
+        /* keep previous adapter if re-acquisition fails */
+      }
+    }
+
+    const { requestedFeatures, requiredLimits } = buildDescriptor(res, allowExperimentalSubgroups);
+    try {
+      const device = await res.adapter.requestDevice({
+        requiredFeatures: requestedFeatures,
+        requiredLimits,
+      });
+      return { ...res, device };
+    } catch (firstErr) {
+      lastErr = firstErr;
+      // Linux Dawn/Vulkan fallback: retry immediately excluding experimental subgroup features if requested
+      if (allowExperimentalSubgroups) {
+        const safeFeatures = requestedFeatures.filter(
+          (f) => !EXPERIMENTAL_SUBGROUP_FEATURES.has(f),
+        );
+        if (safeFeatures.length < requestedFeatures.length) {
+          allowExperimentalSubgroups = false;
+          try {
+            const device = await res.adapter.requestDevice({
+              requiredFeatures: safeFeatures,
+              requiredLimits,
+            });
+            return { ...res, device };
+          } catch (safeErr) {
+            lastErr = safeErr;
+          }
+        }
+      }
     }
   }
 
-  let device: GPUDevice;
-  try {
-    device = await res.adapter.requestDevice({
-      requiredFeatures: requestedFeatures,
-      requiredLimits,
-    });
-  } catch (firstErr) {
-    // Linux Dawn/Vulkan fallback: retry excluding experimental subgroup features if requested
-    const safeFeatures = requestedFeatures.filter(
-      (f) => !EXPERIMENTAL_SUBGROUP_FEATURES.has(f),
-    );
-    if (safeFeatures.length === requestedFeatures.length) {
-      throw firstErr;
-    }
-    device = await res.adapter.requestDevice({
-      requiredFeatures: safeFeatures,
-      requiredLimits,
-    });
-  }
-  return { ...res, device };
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr ?? 'Failed to acquire WebGPU device'));
 }
 
 /** A `createBuffer` the device refused for lack of memory (see `tryCreateBuffer`). */

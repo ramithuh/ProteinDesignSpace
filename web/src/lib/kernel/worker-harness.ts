@@ -16,10 +16,13 @@ import {
   type ResilientDeviceResult,
 } from './webgpu-device';
 
+export type WorkerExecutionBackend = 'webgpu' | 'cuda' | 'cpu' | 'cpu-fallback';
+
 export interface WorkerProgressPayload {
   phase: 'init' | 'weights' | 'infer' | (string & {});
   progress: number;
   detail: string;
+  executionBackend?: WorkerExecutionBackend;
 }
 
 export interface WorkerCacheContext {
@@ -63,7 +66,12 @@ export interface WorkerRunContext<
   hostKernel?: HostKernelDescriptor;
   signal: AbortSignal;
   runtime: WorkerRuntimeContext;
-  progress: (phase: WorkerProgressPayload['phase'], progress: number, detail: string) => void;
+  progress: (
+    phase: WorkerProgressPayload['phase'],
+    progress: number,
+    detail: string,
+    extra?: { executionBackend?: WorkerExecutionBackend },
+  ) => void;
 }
 
 export interface ModelRunner<
@@ -203,6 +211,7 @@ export function createWorkerHarness<
         phase: payload.phase,
         progress: clampProgress(payload.progress),
         detail: payload.detail,
+        ...(payload.executionBackend ? { executionBackend: payload.executionBackend } : {}),
       });
     },
   };
@@ -287,6 +296,7 @@ export function createWorkerHarness<
           if (ctrl.signal.aborted) {
             throw new Error('Workflow run cancelled');
           }
+          let maxProgress = 0;
           const res = await runner.run({
             id: msgId,
             params: (msg.params ?? {}) as TParams,
@@ -299,8 +309,15 @@ export function createWorkerHarness<
               : {}),
             signal: ctrl.signal,
             runtime: runtimeCtx,
-            progress: (phase, progress, detail) => {
-              runtimeCtx.postProgress(msgId, { phase, progress, detail });
+            progress: (phase, progress, detail, extra) => {
+              const clamped = clampProgress(progress);
+              if (clamped > maxProgress) maxProgress = clamped;
+              runtimeCtx.postProgress(msgId, {
+                phase,
+                progress: maxProgress,
+                detail,
+                ...(extra?.executionBackend ? { executionBackend: extra.executionBackend } : {}),
+              });
             },
           });
           if (ctrl.signal.aborted || activeControlOps > 0) {

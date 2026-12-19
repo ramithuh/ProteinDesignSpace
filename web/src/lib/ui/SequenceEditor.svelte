@@ -18,7 +18,11 @@
     type CursorResidueInfo,
     type ParsedResidueCell,
   } from '$lib/engine/sequence-editor';
-  import type { SequencePolymerMode, SequenceValidationResult } from '$lib/engine/param-validation';
+  import {
+    resolveEntryChainPolymerKinds,
+    type SequencePolymerMode,
+    type SequenceValidationResult,
+  } from '$lib/engine/param-validation';
 
   interface Props {
     nodeId: string;
@@ -41,42 +45,6 @@
     onBlur = undefined,
     onNotify = undefined,
   }: Props = $props();
-
-  let activePolymerKind = $derived<'protein' | 'rna' | 'dna'>(
-    polymerType === 'rna' || (polymerType === 'auto' && validation.detectedPolymer === 'rna')
-      ? 'rna'
-      : polymerType === 'dna' || (polymerType === 'auto' && validation.detectedPolymer === 'dna')
-        ? 'dna'
-        : 'protein',
-  );
-  let activeMetaByCode = $derived(
-    activePolymerKind === 'rna'
-      ? RNA_BASE_BY_CODE
-      : activePolymerKind === 'dna'
-        ? DNA_BASE_BY_CODE
-        : AA_BY_CODE,
-  );
-  let activePalette = $derived(
-    activePolymerKind === 'rna'
-      ? STANDARD_RNA_BASES
-      : activePolymerKind === 'dna'
-        ? STANDARD_DNA_BASES
-        : STANDARD_AAS,
-  );
-  let activeValidSet = $derived(
-    activePolymerKind === 'rna'
-      ? STANDARD_RNA_SET
-      : activePolymerKind === 'dna'
-        ? STANDARD_DNA_SET
-        : STANDARD_AA_SET,
-  );
-  let unitLbl = $derived(
-    validation.allNucleic || activePolymerKind === 'rna' || activePolymerKind === 'dna'
-      ? 'nt'
-      : validation.detectedPolymer === 'mixed'
-        ? 'res'
-        : 'aa',
-  );
 
   const MAX_INTERACTIVE_RESIDUES = 2000;
   const BLOCK_SIZE = 10;
@@ -127,6 +95,70 @@
   );
   let curEntry = $derived(entries[clampedEntryIdx] ?? null);
 
+  let fallbackPolymerKind = $derived<'protein' | 'rna' | 'dna'>(
+    polymerType === 'rna' || (polymerType === 'auto' && validation.detectedPolymer === 'rna')
+      ? 'rna'
+      : polymerType === 'dna' || (polymerType === 'auto' && validation.detectedPolymer === 'dna')
+        ? 'dna'
+        : 'protein',
+  );
+  let entryChainKinds = $derived<Array<'protein' | 'rna' | 'dna'>>(
+    curEntry ? resolveEntryChainPolymerKinds(curEntry.residues, polymerType) : [],
+  );
+
+  function metaByKind(kind: 'protein' | 'rna' | 'dna') {
+    return kind === 'rna' ? RNA_BASE_BY_CODE : kind === 'dna' ? DNA_BASE_BY_CODE : AA_BY_CODE;
+  }
+
+  function validSetByKind(kind: 'protein' | 'rna' | 'dna') {
+    return kind === 'rna' ? STANDARD_RNA_SET : kind === 'dna' ? STANDARD_DNA_SET : STANDARD_AA_SET;
+  }
+
+  function polymerKindForCell(cell: ParsedResidueCell | null | undefined): 'protein' | 'rna' | 'dna' {
+    if (!cell) return entryChainKinds[0] ?? fallbackPolymerKind;
+    return entryChainKinds[cell.chainIdx] ?? fallbackPolymerKind;
+  }
+
+  let selectedCell = $derived(
+    curEntry && selectedPos !== null ? (curEntry.residues[selectedPos - 1] ?? null) : null,
+  );
+  let readoutCell = $derived.by((): ParsedResidueCell | null => {
+    if (!curEntry) return null;
+    if (hoveredPos !== null) return curEntry.residues[hoveredPos - 1] ?? null;
+    if (selectedPos !== null) return curEntry.residues[selectedPos - 1] ?? null;
+    return null;
+  });
+
+  // V02: Resolve active polymer kind per-chain from selected residue's chain, falling back to chain 0
+  let activePolymerKind = $derived<'protein' | 'rna' | 'dna'>(
+    selectedCell
+      ? (entryChainKinds[selectedCell.chainIdx] ?? fallbackPolymerKind)
+      : (entryChainKinds[0] ?? fallbackPolymerKind),
+  );
+  let activeMetaByCode = $derived(metaByKind(activePolymerKind));
+  let activePalette = $derived(
+    activePolymerKind === 'rna'
+      ? STANDARD_RNA_BASES
+      : activePolymerKind === 'dna'
+        ? STANDARD_DNA_BASES
+        : STANDARD_AAS,
+  );
+  let cmdPlaceholder = $derived(
+    activePolymerKind === 'rna'
+      ? 'Mutate or jump (e.g. U5C)'
+      : activePolymerKind === 'dna'
+        ? 'Mutate or jump (e.g. T5C)'
+        : 'Mutate or jump (e.g. Y45L)',
+  );
+  let unitLbl = $derived(
+    validation.allNucleic ||
+      (validation.detectedPolymer !== 'mixed' && (activePolymerKind === 'rna' || activePolymerKind === 'dna'))
+      ? 'nt'
+      : validation.detectedPolymer === 'mixed'
+        ? 'res'
+        : 'aa',
+  );
+
   let diffs = $derived(diffEntryResidues(baselineValue, value, clampedEntryIdx));
   let mutatedPosSet = $derived(new Set(diffs.map((d) => d.pos)));
 
@@ -153,19 +185,11 @@
     return out;
   });
 
-  let selectedCell = $derived(
-    curEntry && selectedPos !== null ? (curEntry.residues[selectedPos - 1] ?? null) : null,
-  );
-  let readoutCell = $derived.by((): ParsedResidueCell | null => {
-    if (!curEntry) return null;
-    if (hoveredPos !== null) return curEntry.residues[hoveredPos - 1] ?? null;
-    if (selectedPos !== null) return curEntry.residues[selectedPos - 1] ?? null;
-    return null;
-  });
-
-  function applyMutation(pos1: number, nextAa: string) {
+  function applyMutation(pos1: number, nextAa: string, kindOverride?: 'protein' | 'rna' | 'dna') {
     if (disabled) return;
-    const updated = mutateResidueInRaw(value, clampedEntryIdx, pos1, nextAa, activePolymerKind);
+    const cell = curEntry?.residues[pos1 - 1] ?? null;
+    const targetKind = kindOverride ?? polymerKindForCell(cell);
+    const updated = mutateResidueInRaw(value, clampedEntryIdx, pos1, nextAa, targetKind);
     if (updated === null || updated === value) return;
     onChange(updated);
     cmdError = null;
@@ -174,7 +198,16 @@
   function submitCommand(ev: Event) {
     ev.preventDefault();
     if (!curEntry) return;
-    const parsed = parseMutationCommand(cmdInput, activePolymerKind);
+    // Resolve the target position's chain polymer kind BEFORE parsing the mutation command
+    // so e.g. `1W` targeting an RNA/DNA chain in a mixed complex is rejected against that chain's alphabet.
+    const compactCmd = cmdInput.trim().replace(/\s+/g, '');
+    const posPeek = /^(?:[A-Za-z])?(\d+)/.exec(compactCmd);
+    const peekedPos = posPeek ? Number(posPeek[1]) : null;
+    const targetCell =
+      peekedPos !== null && peekedPos >= 1 ? (curEntry.residues[peekedPos - 1] ?? null) : selectedCell;
+    const targetKind = polymerKindForCell(targetCell);
+
+    const parsed = parseMutationCommand(cmdInput, targetKind);
     if (parsed.kind === 'error') {
       cmdError = parsed.message;
       return;
@@ -196,7 +229,7 @@
       return;
     }
     selectedPos = parsed.pos;
-    applyMutation(parsed.pos, parsed.targetAa);
+    applyMutation(parsed.pos, parsed.targetAa, polymerKindForCell(existing));
     cmdInput = '';
     cmdError = null;
   }
@@ -221,17 +254,18 @@
       selectedPos = null;
       return;
     }
+    const cellKind = polymerKindForCell(curEntry.residues[pos1 - 1] ?? null);
     if (
       !disabled &&
       !ev.metaKey &&
       !ev.ctrlKey &&
       !ev.altKey &&
       ev.key.length === 1 &&
-      activeValidSet.has(ev.key.toUpperCase())
+      validSetByKind(cellKind).has(ev.key.toUpperCase())
     ) {
       ev.preventDefault();
       ev.stopPropagation();
-      applyMutation(pos1, ev.key.toUpperCase());
+      applyMutation(pos1, ev.key.toUpperCase(), cellKind);
     }
   }
 
@@ -348,7 +382,7 @@
           {disabled}
           spellcheck="false"
           autocomplete="off"
-          placeholder="Mutate or jump (e.g. Y45L)"
+          placeholder={cmdPlaceholder}
           aria-label="Jump to residue or apply point mutation"
           bind:value={cmdInput}
           oninput={() => (cmdError = null)}
@@ -359,7 +393,7 @@
       </form>
       <div class="seq-readout" aria-live="polite">
         {#if readoutCell}
-          {@const meta = activeMetaByCode[readoutCell.aa]}
+          {@const meta = metaByKind(polymerKindForCell(readoutCell))[readoutCell.aa]}
           <span class="ro-pos">Pos {readoutCell.pos}</span>
           <span class="ro-aa">{readoutCell.aa}</span>
           {#if meta}
@@ -379,7 +413,7 @@
       class="seq-grid-box"
       class:input-warn={validation.status === 'warn'}
       role="group"
-      aria-label="Interactive numbered amino acid sequence"
+      aria-label="Interactive numbered sequence"
     >
       {#if curEntry.header}
         <div class="seq-entry-hdr">&gt;{curEntry.header}</div>
@@ -395,7 +429,8 @@
             </div>
             <div class="seq-cells">
               {#each blk.cells as cell (cell.pos)}
-                {@const meta = activeMetaByCode[cell.aa]}
+                {@const cellKind = polymerKindForCell(cell)}
+                {@const meta = metaByKind(cellKind)[cell.aa]}
                 {@const isSelected = selectedPos === cell.pos}
                 {@const isMutated = mutatedPosSet.has(cell.pos)}
                 {#if cell.startsNewChain}
@@ -464,7 +499,11 @@
 
     <div class="seq-foot-right">
       {#if effectiveMode === 'raw' && rawCursor}
-        {@const cMeta = activeMetaByCode[rawCursor.aa]}
+        {@const rawEntry = entries[rawCursor.entryIdx] ?? null}
+        {@const rawEntryKinds = rawEntry ? resolveEntryChainPolymerKinds(rawEntry.residues, polymerType) : []}
+        {@const rawCell = rawEntry ? (rawEntry.residues[rawCursor.pos - 1] ?? null) : null}
+        {@const rawKind = rawCell ? (rawEntryKinds[rawCell.chainIdx] ?? fallbackPolymerKind) : activePolymerKind}
+        {@const cMeta = metaByKind(rawKind)[rawCursor.aa]}
         <span class="raw-cursor-chip">
           Pos {rawCursor.pos}/{rawCursor.total} · {rawCursor.aa}{cMeta ? ` (${cMeta.three})` : ''}
         </span>

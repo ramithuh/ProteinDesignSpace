@@ -106,11 +106,11 @@
 </script>
 
 <div class="pae-box" style="width: {size}px">
-  <div class="pae-head" class:compact>
-    <span class="pae-title">{compact && hoverInfo ? 'PAE' : `PAE (${L}×${L})`}</span>
-    <span class="hover">{hoverInfo ?? (compact ? '0–31.75 Å' : '0 Å — 31.75 Å')}</span>
-  </div>
   {#if pae && L > 0}
+    <div class="pae-head" class:compact>
+      <span class="pae-title">{compact && hoverInfo ? 'PAE' : `PAE (${L}×${L})`}</span>
+      <span class="hover">{hoverInfo ?? (compact ? '0–31.75 Å' : '0 Å — 31.75 Å')}</span>
+    </div>
     <div class="pae-canvas-wrap" style="width: {size}px; height: {size}px">
       <canvas
         bind:this={canvas}

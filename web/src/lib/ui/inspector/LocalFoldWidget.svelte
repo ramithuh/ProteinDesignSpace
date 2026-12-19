@@ -18,7 +18,11 @@
   } from '$lib/engine/bioemu2-constants';
   import { sanitizeParamsOnModeSwitch, switchBioemu2Mode } from '$lib/engine/graph-utils';
   import { resolveSequenceCapMode, type NodeFlowInfo } from '$lib/engine/batch-flow';
-  import { parseCandidatePolymerChains, parseCandidateProteinChains } from '$lib/engine/localfold-msa';
+  import {
+    parseCandidatePolymerChains,
+    parseCandidateProteinChains,
+    validateAndParseA3mText,
+  } from '$lib/engine/localfold-msa';
   import {
     alignQueryToTemplate,
     estimateRnaTemplateCoverage,
@@ -31,7 +35,12 @@
     suggestTemplateCapableModel,
     validateDotBracketSecondaryStructure,
   } from '$lib/engine/localfold-template';
-  import { NUMERIC_SPECS, type NumericFieldSpec } from '$lib/engine/param-validation';
+  import {
+    NUMERIC_SPECS,
+    validateHoloLigandCcdCodes,
+    validateHoloNucleicSequences,
+    type NumericFieldSpec,
+  } from '$lib/engine/param-validation';
   import {
     resolveAutoModelLabelOnChange,
     resolveSequenceSetUnit,
@@ -117,41 +126,10 @@
     return 'Single-sequence (no MSA)';
   }
 
-  function parseA3mSequenceSummary(raw: string): { seqCount: number; queryLength: number } {
-    const trimmed = raw.trim();
-    if (!trimmed) return { seqCount: 0, queryLength: 0 };
-    const lines = trimmed.split(/\r?\n/);
-    let seqCount = 0;
-    let firstSeq = '';
-    let curSeq = '';
-    let seenHeader = false;
-    for (const rawLine of lines) {
-      const line = rawLine.trim();
-      if (!line || line.startsWith('#')) continue;
-      if (line.startsWith('>')) {
-        if (seenHeader && curSeq.length > 0) {
-          seqCount++;
-          if (!firstSeq) firstSeq = curSeq;
-        }
-        seenHeader = true;
-        curSeq = '';
-      } else {
-        const clean = line.replace(/\s+/g, '');
-        if (seenHeader) {
-          curSeq += clean;
-        } else {
-          seqCount++;
-          if (!firstSeq) firstSeq = clean;
-        }
-      }
-    }
-    if (seenHeader && curSeq.length > 0) {
-      seqCount++;
-      if (!firstSeq) firstSeq = curSeq;
-    }
-    const queryLength = firstSeq.replace(/[a-z.-]/g, '').length;
-    return { seqCount, queryLength };
-  }
+  type A3mLiveCheck =
+    | { status: 'empty' }
+    | { status: 'ok'; seqCount: number; distinctDepth: number; queryLength: number }
+    | { status: 'error'; message: string };
 
   let lfModelId = $derived(String(node.params.model ?? 'monomer').trim());
   let lfCapMode = $derived(resolveSequenceCapMode('localfold-af2', node.params));
@@ -171,13 +149,66 @@
     defaultValue: lfDefaultTol,
     unit: 'Å',
   });
-  let lfA3mSummary = $derived(lfMsaMode === 'a3m' ? parseA3mSequenceSummary(msaA3mDraft) : null);
+  let lfA3mCheck = $derived.by((): A3mLiveCheck | null => {
+    if (lfMsaMode !== 'a3m') return null;
+    if (!msaA3mDraft.trim()) return { status: 'empty' };
+    let expectedChains: string[] | undefined;
+    let preserveUracil = lfModelId === 'nucleo1';
+    if (upstreamSequences?.candidates?.length === 1) {
+      const c = upstreamSequences.candidates[0];
+      const parsedCand = parseCandidatePolymerChains(
+        c.sequence,
+        c.chainLengths,
+        c.chainKinds,
+        c.polymerType ?? upstreamSequences.polymerType,
+      );
+      if (parsedCand.chainSeqs.length > 0) {
+        expectedChains = parsedCand.chainSeqs;
+        if (parsedCand.chainKinds.includes('rna')) preserveUracil = true;
+      }
+    }
+    try {
+      const parsed = validateAndParseA3mText(msaA3mDraft, expectedChains, { preserveUracil });
+      return {
+        status: 'ok',
+        seqCount: parsed.depth,
+        distinctDepth: parsed.distinctDepth,
+        queryLength: parsed.length,
+      };
+    } catch (err) {
+      return {
+        status: 'error',
+        message: err instanceof Error ? err.message : String(err),
+      };
+    }
+  });
   let lfHasHoloContext = $derived(
     Boolean(String(node.params.ligandCcdCodes ?? '').trim()) ||
       Boolean(String(node.params.dnaSequences ?? '').trim()) ||
       Boolean(String(node.params.rnaSequences ?? '').trim()) ||
       (lfMeta.family === 'bioemu2' && Boolean(String(node.params.ligandSmiles ?? '').trim())),
   );
+  let lfHoloCcdCheck = $derived(validateHoloLigandCcdCodes(node.params.ligandCcdCodes));
+  let lfHoloDnaCheck = $derived(validateHoloNucleicSequences(node.params.dnaSequences, 'dna'));
+  let lfHoloRnaCheck = $derived(validateHoloNucleicSequences(node.params.rnaSequences, 'rna'));
+
+  // U16: Keep Holo accordion open while the user edits or clears fields (never force-collapse mid-edit)
+  let holoDetailsOpen = $state(false);
+  let lastHoloNodeId = $state('');
+  let prevHasHoloContext = $state(false);
+
+  $effect(() => {
+    if (node.id !== lastHoloNodeId) {
+      lastHoloNodeId = node.id;
+      holoDetailsOpen = lfHasHoloContext;
+      prevHasHoloContext = lfHasHoloContext;
+    } else if (lfHasHoloContext && !prevHasHoloContext) {
+      holoDetailsOpen = true;
+      prevHasHoloContext = true;
+    } else if (!lfHasHoloContext && prevHasHoloContext) {
+      prevHasHoloContext = false;
+    }
+  });
   let lfIsBioemu2 = $derived(lfMeta.family === 'bioemu2');
   let lfBioemu2Steps = $derived(Number(node.params.diffusionSteps ?? BIOEMU2_DEFAULT_STEPS));
   // Keep a hand-edited / imported step count selectable alongside the preset dial.
@@ -646,11 +677,13 @@
             onchange={onA3mFileUpload}
           />
         </label>
-        {#if lfA3mSummary && lfA3mSummary.seqCount > 0}
+        {#if lfA3mCheck && lfA3mCheck.status === 'ok'}
           {@const a3mUnit = resolveSequenceSetUnit(upstreamSequences, upstreamSequences?.candidates?.[0])}
           <span class="field-hint ok">
-            ✓ {lfA3mSummary.seqCount} sequence{lfA3mSummary.seqCount === 1 ? '' : 's'} parsed{lfA3mSummary.queryLength > 0 ? ` · ${lfA3mSummary.queryLength} ${a3mUnit} query` : ''}
+            ✓ {lfA3mCheck.seqCount} sequence{lfA3mCheck.seqCount === 1 ? '' : 's'} parsed{lfA3mCheck.queryLength > 0 ? ` · ${lfA3mCheck.queryLength} ${a3mUnit} query` : ''}
           </span>
+        {:else if lfA3mCheck && lfA3mCheck.status === 'error'}
+          <span class="field-hint err">Invalid .a3m alignment</span>
         {:else}
           <span class="field-hint warn">Paste or upload a .a3m alignment</span>
         {/if}
@@ -658,13 +691,17 @@
       <textarea
         rows="4"
         spellcheck="false"
-        class:input-error={!lfA3mSummary || lfA3mSummary.seqCount === 0}
+        class:input-error={!lfA3mCheck || lfA3mCheck.status !== 'ok'}
+        aria-invalid={lfA3mCheck?.status === 'error' ? 'true' : undefined}
         {disabled}
         placeholder=">query&#10;MKTAYIAKQRQISFVK...&#10;>hit1&#10;MKTAYIAKQRQISFVK..."
         value={msaA3mDraft}
         oninput={(e) => onScheduleTextParam('msaA3mText', e.currentTarget.value)}
         onblur={onFlushPendingTextCommit}
       ></textarea>
+      {#if lfA3mCheck && lfA3mCheck.status === 'error'}
+        <span class="field-hint err" role="alert">{lfA3mCheck.message}</span>
+      {/if}
     </div>
   {/if}
 
@@ -1057,7 +1094,7 @@
 {/if}
 
 {#if lfMeta.family === 'af3' || lfMeta.family === 'esmfold2' || lfIsBioemu2}
-  <details class="adv-details full" open={lfHasHoloContext}>
+  <details class="adv-details full" bind:open={holoDetailsOpen}>
     <summary>
       {lfIsBioemu2 ? 'Ligands (CCD / SMILES) & nucleic acids' : 'Holo co-folding (ligands / DNA / RNA)'}
       {#if lfHasHoloContext}
@@ -1069,12 +1106,18 @@
         Ligand CCD codes
         <input
           type="text"
+          class:input-error={!lfHoloCcdCheck.valid}
+          aria-invalid={!lfHoloCcdCheck.valid ? 'true' : undefined}
           {disabled}
           placeholder="e.g. SAM, ZN, ATP"
           value={String(node.params.ligandCcdCodes ?? '')}
           oninput={(e) => onSetParam('ligandCcdCodes', e.currentTarget.value)}
         />
-        <span class="field-hint">Comma-separated PDB Chemical Component Dictionary (CCD) IDs.</span>
+        {#if !lfHoloCcdCheck.valid && lfHoloCcdCheck.error}
+          <span class="field-hint err" role="alert">{lfHoloCcdCheck.error}</span>
+        {:else}
+          <span class="field-hint">Comma-separated PDB Chemical Component Dictionary (CCD) IDs.</span>
+        {/if}
       </label>
       {#if lfIsBioemu2}
         <label class="full">
@@ -1094,21 +1137,31 @@
         DNA sequences
         <input
           type="text"
+          class:input-error={!lfHoloDnaCheck.valid}
+          aria-invalid={!lfHoloDnaCheck.valid ? 'true' : undefined}
           {disabled}
           placeholder="e.g. ACGTACGT (separate multiple chains with : or ,)"
           value={String(node.params.dnaSequences ?? '')}
           oninput={(e) => onSetParam('dnaSequences', e.currentTarget.value)}
         />
+        {#if !lfHoloDnaCheck.valid && lfHoloDnaCheck.error}
+          <span class="field-hint err" role="alert">{lfHoloDnaCheck.error}</span>
+        {/if}
       </label>
       <label class="full">
         RNA sequences
         <input
           type="text"
+          class:input-error={!lfHoloRnaCheck.valid}
+          aria-invalid={!lfHoloRnaCheck.valid ? 'true' : undefined}
           {disabled}
           placeholder="e.g. AUGCAUGC (separate multiple chains with : or ,)"
           value={String(node.params.rnaSequences ?? '')}
           oninput={(e) => onSetParam('rnaSequences', e.currentTarget.value)}
         />
+        {#if !lfHoloRnaCheck.valid && lfHoloRnaCheck.error}
+          <span class="field-hint err" role="alert">{lfHoloRnaCheck.error}</span>
+        {/if}
       </label>
     </div>
   </details>

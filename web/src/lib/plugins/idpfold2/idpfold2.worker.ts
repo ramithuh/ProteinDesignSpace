@@ -245,8 +245,9 @@ createWorkerHarness({
         const mb = (loaded / 1048576).toFixed(1);
         const totMb = total > 0 ? (total / 1048576).toFixed(1) : '?';
         const tag = model === 'esm2' ? 'ESM-2 650M (shared INT8)' : 'IDPFold2 trunk (INT8)';
-        const baseFrac = model === 'esm2' ? 0.05 : 0.25;
-        ctx.progress('weights', baseFrac + frac * 0.2, `Loading ${tag}: ${mb} / ${totMb} MB`);
+        const baseFrac = model === 'esm2' ? 0.04 : 0.26;
+        const spanFrac = model === 'esm2' ? 0.18 : 0.16;
+        ctx.progress('weights', baseFrac + frac * spanFrac, `Loading ${tag}: ${mb} / ${totMb} MB`);
       } else if (stage === 'esm2') {
         ctx.progress('esm2', 0.24, `IDPFold2 · Running ESM-2 650M encoder on ${activeTargetLabel}...`);
       } else if (stage === 'sampling') {
