@@ -47,6 +47,24 @@ for (const req of [
   }
 }
 
+const buildHeadersText = readFileSync(resolve(buildDir, '_headers'), 'utf8');
+if (buildHeadersText.includes('__INLINE_SCRIPT_HASHES__')) {
+  console.error('[check:deploy] FAIL: web/build/_headers still contains unreplaced __INLINE_SCRIPT_HASHES__ placeholder.');
+  process.exit(1);
+}
+const topCspLine = buildHeadersText
+  .split('\n')
+  .find((l) => /^\s+Content-Security-Policy:\s*default-src 'self';/.test(l));
+if (!topCspLine) {
+  console.error('[check:deploy] FAIL: web/build/_headers is missing top-level Content-Security-Policy header.');
+  process.exit(1);
+}
+const scriptSrcMatch = topCspLine.match(/script-src\s+([^;]+)/);
+if (!scriptSrcMatch || !scriptSrcMatch[1].includes("'sha256-") || scriptSrcMatch[1].includes("'unsafe-inline'")) {
+  console.error(`[check:deploy] FAIL: unexpected script-src in web/build/_headers: ${topCspLine.trim()}`);
+  process.exit(1);
+}
+
 const llmsTxtSize = statSync(resolve(buildDir, 'llms.txt')).size;
 if (llmsTxtSize <= 500) {
   console.error(`[check:deploy] FAIL: web/build/llms.txt is too small (${llmsTxtSize} bytes <= 500).`);

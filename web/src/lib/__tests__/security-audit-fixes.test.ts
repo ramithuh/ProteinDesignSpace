@@ -140,6 +140,12 @@ describe('Security audit hardening regressions', () => {
     const headers = readFileSync(resolve(WEB_ROOT, 'static/_headers'), 'utf8');
     expect(headers).toContain('X-Frame-Options: DENY');
     expect(headers).toContain('Strict-Transport-Security');
+    expect(headers).toContain("Content-Security-Policy: default-src 'self';");
+    expect(headers).toContain("frame-src 'none'");
+    expect(headers).toContain("object-src 'none'");
+    expect(headers).toContain("base-uri 'none'");
+    expect(headers).toContain("frame-ancestors 'none'");
+    expect(headers).not.toMatch(/script-src[^;\n]*'unsafe-inline'/);
     const ciYml = readFileSync(resolve(WEB_ROOT, '../.github/workflows/ci.yml'), 'utf8');
     expect(ciYml).toContain('contents: read');
     expect(ciYml).toContain('persist-credentials: false');

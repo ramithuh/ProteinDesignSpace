@@ -7,7 +7,8 @@
  * Cloudflare Pages has Root Directory set to `/` or `web/`, and works with `wrangler pages deploy web/build`.
  */
 
-import { existsSync, mkdirSync, writeFileSync, statSync, copyFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, writeFileSync, statSync, copyFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -102,6 +103,34 @@ writeFileSync(
   JSON.stringify({ gitSha: buildGitSha, builtAt: new Date().toISOString() }, null, 2) + '\n',
   'utf8',
 );
+
+const buildHeadersPath = resolve(buildDir, '_headers');
+if (existsSync(buildHeadersPath)) {
+  const inlineHashes = new Set();
+  for (const htmlFile of ['index.html', '404.html', 'runner.html']) {
+    const htmlPath = resolve(buildDir, htmlFile);
+    if (!existsSync(htmlPath)) continue;
+    const html = readFileSync(htmlPath, 'utf8');
+    for (const m of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)) {
+      if (/\bsrc\s*=/i.test(m[1])) continue;
+      const body = m[2];
+      if (!body.length) continue;
+      const digest = createHash('sha256').update(body, 'utf8').digest('base64');
+      inlineHashes.add(`'sha256-${digest}'`);
+    }
+  }
+  const rawHeaders = readFileSync(buildHeadersPath, 'utf8');
+  if (rawHeaders.includes('__INLINE_SCRIPT_HASHES__')) {
+    if (inlineHashes.size === 0) {
+      throw new Error('[build-cf-worker] Expected inline <script> hashes in built HTML files, found 0.');
+    }
+    const updatedHeaders = rawHeaders.replaceAll(
+      '__INLINE_SCRIPT_HASHES__',
+      [...inlineHashes].sort().join(' '),
+    );
+    writeFileSync(buildHeadersPath, updatedHeaders, 'utf8');
+  }
+}
 
 const workerKb = (statSync(outWorkerPath).size / 1024).toFixed(1);
 console.log(
