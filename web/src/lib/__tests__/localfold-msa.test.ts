@@ -417,14 +417,14 @@ describe('localfold-msa: mock MMseqs2 fetch + target-only cache reuse across 4 b
 });
 
 describe('localfold-msa: AF3 / OpenBind duplicateQueryRow, af3BatchFromA3m & conformerSeed parity', () => {
-  it('af3BatchFromA3m gives AF3 and OpenBind-0 exact upstream single-sequence MSA depth 2 (duplicateQueryRow) and depth 1 for Boltz-2 / RF3 / Protenix-2', async () => {
+  it('af3BatchFromA3m gives AF3 / OpenBind-0 / Protenix-2 / Nucleo exact upstream single-sequence MSA depth 2 (duplicateQueryRow) and depth 1 for Boltz-2 / RF3 / OpenDDE', async () => {
     const [dialectMod, batchMod] = await Promise.all([
       importLocalFold('shared/af3/dialect.js'),
       importLocalFold('shared/af3/featurise/batch.js'),
     ]);
     const seq = 'MKTAYIAKQRQISFVKSHFS';
 
-    for (const model of ['af3', 'openbind0']) {
+    for (const model of ['af3', 'openbind0', 'protenix2', 'nucleo1']) {
       const featOpts = dialectMod.featuriserDialect(dialectMod.dialectFor(model));
       expect(featOpts.dedupeSelfMsa).toBe(false);
       const { batch } = batchMod.af3BatchFromA3m(seq, null, { ...featOpts, seed: 42 });
@@ -432,7 +432,7 @@ describe('localfold-msa: AF3 / OpenBind duplicateQueryRow, af3BatchFromA3m & con
       expect(msaRows, `${model} single-sequence MSA depth`).toBe(2);
     }
 
-    for (const model of ['boltz2', 'rosettafold3', 'protenix2', 'opendde']) {
+    for (const model of ['boltz2', 'rosettafold3', 'opendde']) {
       const featOpts = dialectMod.featuriserDialect(dialectMod.dialectFor(model));
       expect(featOpts.dedupeSelfMsa).toBe(true);
       const { batch } = batchMod.af3BatchFromA3m(seq, null, { ...featOpts, seed: 42 });

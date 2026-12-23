@@ -22,6 +22,7 @@ import {
   LocalFoldTemplateError,
   parseRnaTemplateStructure,
   parseTemplateStructure,
+  resolveAf3PolymerChainIds,
   validateDotBracketSecondaryStructure,
   type ParsedRnaTemplateStructure,
   type ParsedTemplateStructure,
@@ -1663,6 +1664,8 @@ createWorkerHarness({
           chainSeqs: candChainSeqs,
           chainIds: msaChainInfo.chainIds,
           chainKinds: candChainKinds,
+          extraDnaSeqs: dnaSeqs,
+          extraRnaSeqs: rnaSeqs,
           lockedChains: msaChainInfo.ambiguous ? undefined : lockedChains,
           chainRoles: msaChainInfo.ambiguous ? undefined : chainRoles,
           msaA3mText,
@@ -1715,11 +1718,18 @@ createWorkerHarness({
           candChainKinds,
           extraDnaSeqs: dnaSeqs,
           extraRnaSeqs: rnaSeqs,
+          includesExtraChains: msa.includesExtraChains,
         });
+        const af3ChainIds = resolveAf3PolymerChainIds(
+          cand.chainIds,
+          candChainSeqs.length,
+          dnaSeqs.length + rnaSeqs.length,
+        );
         const { batch } = lfAf3.af3BatchFromA3m(colonSeq, preparedMsa.alignment, {
           ...featOpts,
           seed: itemSeed,
           conformerSeed: itemSeed,
+          ...(af3ChainIds ? { chainIds: af3ChainIds } : {}),
           ...(hasExtraContext
             ? {
                 chainKinds,
@@ -1750,16 +1760,25 @@ createWorkerHarness({
               'This Nucleo weight bundle has no RnaTemplateEmbedder weights and cannot accept RNA templates.',
             );
           }
-          const rnaSlot = lfAf3.rnaTemplateSlotFromStructure(templateSource.text, batch);
+          const rnaSlot = lfAf3.rnaTemplateSlotFromStructure(
+            templateSource.text,
+            batch,
+            af3ChainIds ? { chainIds: af3ChainIds } : undefined,
+          );
           templateSlots = lfAf3.normalizeRnaTemplateSlots([rnaSlot], batch.tokens);
+          const totalRnaResidues = allPolymerSeqs.reduce(
+            (sum, s, idx) => sum + (chainKinds[idx] === 'rna' ? s.length : 0),
+            0,
+          );
           rnaTemplateProvenance = {
             templateUsed: true,
             templateFormat: templateSource.format,
             templateDigest: templateSource.digest,
             templateMatchedResidues: Number(rnaSlot.covered ?? 0),
-            templateTotalResidues: Number(
-              batch.tokens ?? allPolymerSeqs.reduce((sum, s) => sum + s.length, 0),
-            ),
+            templateTotalResidues:
+              totalRnaResidues > 0
+                ? totalRnaResidues
+                : Number(batch.tokens ?? allPolymerSeqs.reduce((sum, s) => sum + s.length, 0)),
             ...(templateSource.warnings.length > 0 ? { warnings: templateSource.warnings } : {}),
           };
         } else if (alignment) {

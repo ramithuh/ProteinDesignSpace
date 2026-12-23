@@ -31,6 +31,7 @@
     localFoldTemplateFamily,
     parseRnaTemplateStructure,
     parseTemplateStructure,
+    resolveAf3PolymerChainIds,
     resolveLocalFoldTemplateSource,
     suggestTemplateCapableModel,
     validateDotBracketSecondaryStructure,
@@ -153,6 +154,7 @@
     if (lfMsaMode !== 'a3m') return null;
     if (!msaA3mDraft.trim()) return { status: 'empty' };
     let expectedChains: string[] | undefined;
+    let expectedChainKinds: Array<'protein' | 'rna' | 'dna'> | undefined;
     let preserveUracil = lfModelId === 'nucleo1';
     if (upstreamSequences?.candidates?.length === 1) {
       const c = upstreamSequences.candidates[0];
@@ -164,11 +166,31 @@
       );
       if (parsedCand.chainSeqs.length > 0) {
         expectedChains = parsedCand.chainSeqs;
-        if (parsedCand.chainKinds.includes('rna')) preserveUracil = true;
+        expectedChainKinds = parsedCand.chainKinds;
+        preserveUracil = parsedCand.chainKinds.includes('rna');
       }
     }
+    const extraDnaSeqs =
+      lfMeta.family === 'af3'
+        ? String(node.params.dnaSequences ?? '')
+            .split(/[:,;\s]+/)
+            .map((s) => s.toUpperCase().replace(/[^ACGTN]/g, ''))
+            .filter(Boolean)
+        : [];
+    const extraRnaSeqs =
+      lfMeta.family === 'af3'
+        ? String(node.params.rnaSequences ?? '')
+            .split(/[:,;\s]+/)
+            .map((s) => s.toUpperCase().replace(/[^ACGUN]/g, ''))
+            .filter(Boolean)
+        : [];
     try {
-      const parsed = validateAndParseA3mText(msaA3mDraft, expectedChains, { preserveUracil });
+      const parsed = validateAndParseA3mText(msaA3mDraft, expectedChains, {
+        preserveUracil,
+        ...(expectedChainKinds ? { chainKinds: expectedChainKinds } : {}),
+        ...(extraDnaSeqs.length > 0 ? { extraDnaSeqs } : {}),
+        ...(extraRnaSeqs.length > 0 ? { extraRnaSeqs } : {}),
+      });
       return {
         status: 'ok',
         seqCount: parsed.depth,
@@ -366,11 +388,22 @@
             .map((s) => s.replace(/[^ACGUN]/gi, ''))
             .filter(Boolean)
             .map((s) => s.length);
-          const queryLengths = [...parsedCand.chainLengths, ...extraDna, ...extraRna].filter(
-            (l) => l > 0,
+          const queryLengths = [...parsedCand.chainLengths, ...extraDna, ...extraRna];
+          const queryKinds: Array<'protein' | 'rna' | 'dna'> = [
+            ...parsedCand.chainKinds,
+            ...extraDna.map(() => 'dna' as const),
+            ...extraRna.map(() => 'rna' as const),
+          ];
+          const queryChainIds = resolveAf3PolymerChainIds(
+            rep.chainIds,
+            parsedCand.chainLengths.length,
+            extraDna.length + extraRna.length,
           );
-          if (queryLengths.length > 0) {
-            const cov = estimateRnaTemplateCoverage(parsedRna, queryLengths);
+          if (queryLengths.some((l) => l > 0)) {
+            const cov = estimateRnaTemplateCoverage(parsedRna, queryLengths, {
+              queryChainKinds: queryKinds,
+              queryChainIds,
+            });
             matchedResidues = cov.matchedResidues;
             totalQueryResidues = cov.totalQueryResidues;
             coveragePct =

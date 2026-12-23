@@ -60,6 +60,7 @@ import {
   getLocalFoldTemplateDialectPolicy,
   parseRnaTemplateStructure,
   parseTemplateStructure,
+  resolveAf3PolymerChainIds,
   type TemplateAlignmentResult,
 } from './localfold-template';
 import { esmfold2Chains } from './localfold-esmfold2';
@@ -2895,12 +2896,11 @@ export function compileNodeInputPreview(
 
         if (msaMode === 'a3m') {
           try {
-            const hasNucleicPrimary = primaryChainKinds.some((k) => k !== 'protein');
-            const validated = validateAndParseA3mText(
-              msaA3mText,
-              chainSeqs,
-              hasNucleicPrimary ? { preserveUracil: true } : undefined,
-            );
+            const validated = validateAndParseA3mText(msaA3mText, chainSeqs, {
+              chainKinds: primaryChainKinds,
+              ...(meta.family === 'af3' && dnaSeqs.length > 0 ? { extraDnaSeqs: dnaSeqs } : {}),
+              ...(meta.family === 'af3' && rnaSeqs.length > 0 ? { extraRnaSeqs: rnaSeqs } : {}),
+            });
             a3mDepth = validated.depth;
             a3mDistinctDepth = validated.distinctDepth;
           } catch (err) {
@@ -3065,8 +3065,21 @@ export function compileNodeInputPreview(
               ...parsedRep.chainLengths,
               ...dnaSeqs.map((s) => s.length),
               ...rnaSeqs.map((s) => s.length),
-            ].filter((l) => l > 0);
-            const cov = estimateRnaTemplateCoverage(parsedRnaTpl, queryLengths);
+            ];
+            const queryKinds: Array<'protein' | 'rna' | 'dna'> = [
+              ...parsedRep.chainKinds,
+              ...dnaSeqs.map(() => 'dna' as const),
+              ...rnaSeqs.map(() => 'rna' as const),
+            ];
+            const queryChainIds = resolveAf3PolymerChainIds(
+              rep.chainIds,
+              parsedRep.chainLengths.length,
+              dnaSeqs.length + rnaSeqs.length,
+            );
+            const cov = estimateRnaTemplateCoverage(parsedRnaTpl, queryLengths, {
+              queryChainKinds: queryKinds,
+              queryChainIds,
+            });
             const pct =
               cov.totalQueryResidues > 0 ? Math.round(cov.coverage * 100) : 0;
             templateSummaryFields = {

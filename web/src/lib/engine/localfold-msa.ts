@@ -151,6 +151,8 @@ export interface ValidatedA3mResult {
   length: number;
   /** True when the input was split into per-chain A3M blocks. */
   wasPerChainBlocks: boolean;
+  /** True when the custom `.a3m` already covered appended Holo DNA/RNA chains alongside primary chains. */
+  includesExtraChains?: boolean;
 }
 
 export interface ResolveMsaOptions {
@@ -158,8 +160,12 @@ export interface ResolveMsaOptions {
   modelKey: string;
   chainSeqs: readonly string[];
   chainIds: readonly string[];
-  /** Optional per-chain polymer kind (`'protein' | 'rna' | 'dna'`) to preserve `U` in RNA A3Ms and skip protein MMseqs2 on nucleic chains. */
+  /** Optional per-chain polymer kind (`'protein' | 'rna' | 'dna'`) to preserve `U` strictly on RNA chains and skip protein MMseqs2 on nucleic chains. */
   chainKinds?: readonly ('protein' | 'rna' | 'dna')[];
+  /** Optional Holo DNA chains appended after primary chains (AF3/Nucleo custom `.a3m` matching). */
+  extraDnaSeqs?: readonly string[];
+  /** Optional Holo RNA chains appended after primary chains (AF3/Nucleo custom `.a3m` matching). */
+  extraRnaSeqs?: readonly string[];
   lockedChains?: readonly string[];
   chainRoles?: Readonly<Record<string, 'target' | 'binder' | 'scaffold'>>;
   msaA3mText?: string;
@@ -186,6 +192,8 @@ export interface ResolvedMsaResult {
   offMask: boolean[];
   /** True when fulfilled from the in-run cache without querying MMseqs2. */
   cacheHit: boolean;
+  /** True when a custom `.a3m` already covered appended Holo `extraDnaSeqs`/`extraRnaSeqs`. */
+  includesExtraChains?: boolean;
 }
 
 const AMBIGUOUS_AA: Readonly<Record<string, string>> = {
@@ -198,6 +206,10 @@ const AMBIGUOUS_AA: Readonly<Record<string, string>> = {
 
 const VALID_ALIGNED_RE = /^[ACDEFGHIKLMNPQRSTVWYX-]+$/;
 const VALID_NUCLEIC_ALIGNED_RE = /^[ACGTUNX-]+$/;
+/** Standard IUPAC nucleotide ambiguity codes (common in Rfam/Infernal/nhmmer RNA MSAs) -> unknown `N`. */
+const IUPAC_NUCLEIC_AMBIGUOUS: ReadonlySet<string> = new Set([
+  'R', 'Y', 'S', 'W', 'K', 'M', 'B', 'D', 'H', 'V', 'I',
+]);
 
 interface ParsedBlock {
   query: string;
@@ -210,8 +222,13 @@ interface ParsedBlock {
   normalizedA3m: string;
 }
 
-function normalizeResidueCode(ch: string, preserveUracil = false): string {
-  if (preserveUracil && ch === 'U') return 'U';
+function normalizeResidueCode(ch: string, preserveUracil = false, strictNucleic = false): string {
+  if (preserveUracil) {
+    if (ch === 'U') return 'U';
+    if (strictNucleic) {
+      return IUPAC_NUCLEIC_AMBIGUOUS.has(ch) ? 'N' : ch;
+    }
+  }
   return AMBIGUOUS_AA[ch] ?? ch;
 }
 
@@ -222,14 +239,16 @@ function seqPreview(seq: string, maxLen = 16): string {
 function extractAlignedSequence(
   raw: string,
   description: string,
-  preserveUracil = false,
+  preserveUracil: boolean | readonly boolean[] = false,
+  strictPerColumn = false,
 ): { aligned: string; normalizedRaw: string } {
   if (raw.length === 0) {
     throw new Error(`A3M sequence "${description}" is empty`);
   }
   let aligned = '';
   let normalizedRaw = '';
-  const validRe = preserveUracil ? VALID_NUCLEIC_ALIGNED_RE : VALID_ALIGNED_RE;
+  const isMask = Array.isArray(preserveUracil);
+  let colIdx = 0;
   for (let i = 0; i < raw.length; i++) {
     const ch = raw[i];
     if (ch >= 'a' && ch <= 'z') {
@@ -241,8 +260,13 @@ function extractAlignedSequence(
       normalizedRaw += ch;
       continue;
     }
-    const mapped = normalizeResidueCode(ch, preserveUracil);
-    if (!validRe.test(mapped) && !(preserveUracil && VALID_ALIGNED_RE.test(mapped))) {
+    const colPreserve = isMask
+      ? Boolean(preserveUracil[colIdx])
+      : Boolean(preserveUracil);
+    colIdx += 1;
+    const validRe = colPreserve ? VALID_NUCLEIC_ALIGNED_RE : VALID_ALIGNED_RE;
+    const mapped = normalizeResidueCode(ch, colPreserve, strictPerColumn);
+    if (!validRe.test(mapped) && !(!strictPerColumn && colPreserve && VALID_ALIGNED_RE.test(mapped))) {
       throw new Error(`A3M sequence "${description}" contains invalid residue ${JSON.stringify(ch)}`);
     }
     aligned += mapped;
@@ -251,7 +275,11 @@ function extractAlignedSequence(
   return { aligned, normalizedRaw };
 }
 
-function parseSingleA3mBlock(blockText: string, preserveUracil = false): ParsedBlock {
+function parseSingleA3mBlock(
+  blockText: string,
+  preserveUracil: boolean | readonly boolean[] = false,
+  strictPerColumn = false,
+): ParsedBlock {
   const descriptions: string[] = [];
   const rawInputs: string[] = [];
   let current = -1;
@@ -285,7 +313,12 @@ function parseSingleA3mBlock(blockText: string, preserveUracil = false): ParsedB
   const sequences: string[] = [];
   const rawSequences: string[] = [];
   for (let i = 0; i < rawInputs.length; i++) {
-    const { aligned, normalizedRaw } = extractAlignedSequence(rawInputs[i], descriptions[i], preserveUracil);
+    const { aligned, normalizedRaw } = extractAlignedSequence(
+      rawInputs[i],
+      descriptions[i],
+      preserveUracil,
+      strictPerColumn,
+    );
     sequences.push(aligned);
     rawSequences.push(normalizedRaw);
   }
@@ -358,7 +391,8 @@ function splitByHashBlocks(text: string): string[] {
 function splitByFastaChainBoundaries(
   text: string,
   expectedChains: readonly string[],
-  preserveUracil = false,
+  chainPreserveUracil: readonly boolean[],
+  strictPerChain = false,
 ): string[] | null {
   if (expectedChains.length <= 1) return null;
 
@@ -386,29 +420,39 @@ function splitByFastaChainBoundaries(
   }
   if (records.length < expectedChains.length) return null;
 
+  const tryExtractForChain = (rec: { desc: string; raw: string }, idx: number): string | null => {
+    try {
+      return extractAlignedSequence(
+        rec.raw,
+        rec.desc,
+        Boolean(chainPreserveUracil[idx]),
+        strictPerChain,
+      ).aligned;
+    } catch {
+      return null;
+    }
+  };
+
   const grouped: Array<Array<{ desc: string; raw: string }>> = [];
   let chainIdx = -1;
 
   for (const rec of records) {
-    let aligned: string;
-    try {
-      aligned = extractAlignedSequence(rec.raw, rec.desc, preserveUracil).aligned;
-    } catch {
-      return null;
-    }
-
     if (chainIdx === -1) {
-      if (aligned !== expectedChains[0]) return null;
+      const aligned0 = tryExtractForChain(rec, 0);
+      if (aligned0 !== expectedChains[0]) return null;
       chainIdx = 0;
       grouped.push([rec]);
       continue;
     }
 
     const nextIdx = chainIdx + 1;
+    const alignedNext = nextIdx < expectedChains.length ? tryExtractForChain(rec, nextIdx) : null;
+    const alignedCur = tryExtractForChain(rec, chainIdx);
+
     const canStartNext =
       nextIdx < expectedChains.length &&
-      aligned === expectedChains[nextIdx] &&
-      (aligned.length !== expectedChains[chainIdx].length ||
+      alignedNext === expectedChains[nextIdx] &&
+      (alignedNext.length !== expectedChains[chainIdx].length ||
         expectedChains[nextIdx] !== expectedChains[chainIdx] ||
         grouped[chainIdx].length >= 1);
 
@@ -416,14 +460,15 @@ function splitByFastaChainBoundaries(
     // or when remaining records exactly require starting the next chain, OR when lengths/seqs differ.
     const mustTransition =
       nextIdx < expectedChains.length &&
-      aligned === expectedChains[nextIdx] &&
-      (aligned.length !== expectedChains[chainIdx].length ||
-        aligned !== expectedChains[chainIdx]);
+      alignedNext === expectedChains[nextIdx] &&
+      (alignedNext.length !== expectedChains[chainIdx].length ||
+        alignedNext !== expectedChains[chainIdx] ||
+        alignedCur === null);
 
     if (mustTransition || (canStartNext && grouped.length < expectedChains.length && /^query|101|^chain/i.test(rec.desc))) {
       chainIdx = nextIdx;
       grouped.push([rec]);
-    } else if (aligned.length === expectedChains[chainIdx].length) {
+    } else if (alignedCur !== null && alignedCur.length === expectedChains[chainIdx].length) {
       grouped[chainIdx].push(rec);
     } else {
       return null;
@@ -443,33 +488,40 @@ function normalizeExpectedSeq(seq: string, preserveUracil = false): string {
     .join('');
 }
 
-/**
- * Parse and validate user-supplied `.a3m` text.
- * Supports:
- * - Single-chain A3M (protein or RNA when `opts?.preserveUracil` is true)
- * - Concatenated multi-chain A3M (with or without leading `#length` metadata line)
- * - Per-chain A3M blocks separated by NUL (`\0`), `#` dividers, or `>` chain boundaries
- */
-export function validateAndParseA3mText(
+function validateAndParseA3mCore(
   rawText: string,
-  expectedChainSeqs?: readonly string[],
-  opts?: { preserveUracil?: boolean },
+  expectedChainSeqs: readonly string[] | undefined,
+  chainKinds: readonly ('protein' | 'rna' | 'dna')[] | undefined,
+  fallbackPreserveUracil: boolean,
 ): ValidatedA3mResult {
-  if (typeof rawText !== 'string' || rawText.trim().length === 0) {
-    throw new Error('Custom A3M alignment is empty. Paste or upload a valid .a3m file.');
+  const rawExpected = (expectedChainSeqs ?? []).map((s) => s.toUpperCase().replace(/\s+/g, ''));
+  const nonEmptyIndices: number[] = [];
+  for (let i = 0; i < rawExpected.length; i++) {
+    if (rawExpected[i].length > 0) nonEmptyIndices.push(i);
   }
-  const preserveUracil = Boolean(opts?.preserveUracil);
-
-  const normalizedChains = (expectedChainSeqs ?? [])
-    .map((s) => normalizeExpectedSeq(s, preserveUracil))
-    .filter((s) => s.length > 0);
+  const hasPerChainKinds =
+    Array.isArray(chainKinds) &&
+    nonEmptyIndices.length > 0 &&
+    nonEmptyIndices.every((origIdx) => origIdx < chainKinds.length);
+  const chainPreserve: boolean[] = nonEmptyIndices.map((origIdx) =>
+    hasPerChainKinds ? chainKinds![origIdx] === 'rna' : fallbackPreserveUracil,
+  );
+  const normalizedChains = nonEmptyIndices.map((origIdx, idx) =>
+    normalizeExpectedSeq(rawExpected[origIdx], chainPreserve[idx]),
+  );
   const expectedConcat = normalizedChains.join('');
+  const columnPreserveMask: boolean | boolean[] =
+    normalizedChains.length > 0 && hasPerChainKinds
+      ? normalizedChains.flatMap((seq, idx) => Array<boolean>(seq.length).fill(chainPreserve[idx]))
+      : fallbackPreserveUracil;
 
   const tryPerChainBlocks = (rawBlocks: string[]): ValidatedA3mResult | null => {
     if (normalizedChains.length <= 1 || rawBlocks.length !== normalizedChains.length) {
       return null;
     }
-    const parsedBlocks = rawBlocks.map((b) => parseSingleA3mBlock(b, preserveUracil));
+    const parsedBlocks = rawBlocks.map((b, idx) =>
+      parseSingleA3mBlock(b, chainPreserve[idx], hasPerChainKinds),
+    );
     for (let i = 0; i < normalizedChains.length; i++) {
       if (parsedBlocks[i].query !== normalizedChains[i]) {
         return null;
@@ -497,7 +549,7 @@ export function validateAndParseA3mText(
     const matched = tryPerChainBlocks(nulBlocks);
     if (matched) return matched;
     if (normalizedChains.length === 1 && nulBlocks.length >= 1) {
-      const single = parseSingleA3mBlock(nulBlocks[0], preserveUracil);
+      const single = parseSingleA3mBlock(nulBlocks[0], chainPreserve[0], hasPerChainKinds);
       if (single.query === expectedConcat) {
         return {
           a3m: single.normalizedA3m,
@@ -524,11 +576,11 @@ export function validateAndParseA3mText(
     }
   }
 
-  // 3. Single-block A3M (monomer or pre-concatenated complex)
+  // 3. Single-block A3M (monomer or pre-concatenated complex; per-column U preservation when chainKinds is known)
   let singleError: Error | null = null;
   let singleBlock: ParsedBlock | null = null;
   try {
-    singleBlock = parseSingleA3mBlock(rawText, preserveUracil);
+    singleBlock = parseSingleA3mBlock(rawText, columnPreserveMask, hasPerChainKinds);
   } catch (err) {
     singleError = err instanceof Error ? err : new Error(String(err));
   }
@@ -548,7 +600,12 @@ export function validateAndParseA3mText(
 
   // 4. Concatenated per-chain A3M blocks separated only by `>` FASTA headers
   if (normalizedChains.length > 1) {
-    const fastaBlocks = splitByFastaChainBoundaries(rawText, normalizedChains, preserveUracil);
+    const fastaBlocks = splitByFastaChainBoundaries(
+      rawText,
+      normalizedChains,
+      chainPreserve,
+      hasPerChainKinds,
+    );
     if (fastaBlocks) {
       const matched = tryPerChainBlocks(fastaBlocks);
       if (matched) return matched;
@@ -564,6 +621,89 @@ export function validateAndParseA3mText(
   }
 
   throw singleError ?? new Error('Invalid custom A3M alignment');
+}
+
+/**
+ * Parse and validate user-supplied `.a3m` text.
+ * Supports:
+ * - Single-chain A3M (protein or RNA; per-chain `U` preservation when `opts?.chainKinds` is supplied)
+ * - Concatenated multi-chain A3M (with or without leading `#length` metadata line)
+ * - Per-chain A3M blocks separated by NUL (`\0`), `#` dividers, or `>` chain boundaries
+ * - Combined primary + Holo DNA/RNA chains when `opts?.extraDnaSeqs` / `opts?.extraRnaSeqs` are supplied
+ *   (accepting either the full complex A3M or a primary-only A3M)
+ */
+export function validateAndParseA3mText(
+  rawText: string,
+  expectedChainSeqs?: readonly string[],
+  opts?: {
+    preserveUracil?: boolean;
+    chainKinds?: readonly ('protein' | 'rna' | 'dna')[];
+    extraDnaSeqs?: readonly string[];
+    extraRnaSeqs?: readonly string[];
+  },
+): ValidatedA3mResult {
+  if (typeof rawText !== 'string' || rawText.trim().length === 0) {
+    throw new Error('Custom A3M alignment is empty. Paste or upload a valid .a3m file.');
+  }
+  const fallbackPreserveUracil = Boolean(opts?.preserveUracil);
+  const extraDna = (opts?.extraDnaSeqs ?? []).map((s) => s.trim()).filter((s) => s.length > 0);
+  const extraRna = (opts?.extraRnaSeqs ?? []).map((s) => s.trim()).filter((s) => s.length > 0);
+
+  if (
+    expectedChainSeqs &&
+    expectedChainSeqs.length > 0 &&
+    (extraDna.length > 0 || extraRna.length > 0)
+  ) {
+    const primaryKinds: Array<'protein' | 'rna' | 'dna'> =
+      opts?.chainKinds && opts.chainKinds.length === expectedChainSeqs.length
+        ? [...opts.chainKinds]
+        : expectedChainSeqs.map(() => (fallbackPreserveUracil ? 'rna' : 'protein'));
+    const combinedChains = [...expectedChainSeqs, ...extraDna, ...extraRna];
+    const combinedKinds: Array<'protein' | 'rna' | 'dna'> = [
+      ...primaryKinds,
+      ...extraDna.map(() => 'dna' as const),
+      ...extraRna.map(() => 'rna' as const),
+    ];
+
+    let combinedErr: unknown;
+    try {
+      const combinedRes = validateAndParseA3mCore(
+        rawText,
+        combinedChains,
+        combinedKinds,
+        fallbackPreserveUracil,
+      );
+      return { ...combinedRes, includesExtraChains: true };
+    } catch (err) {
+      combinedErr = err;
+    }
+
+    try {
+      const primaryRes = validateAndParseA3mCore(
+        rawText,
+        expectedChainSeqs,
+        primaryKinds,
+        fallbackPreserveUracil,
+      );
+      return { ...primaryRes, includesExtraChains: false };
+    } catch (primaryErr) {
+      const combinedMsg = combinedErr instanceof Error ? combinedErr.message : String(combinedErr);
+      const primaryMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+      const combinedMismatch = /query sequence mismatch/i.test(combinedMsg);
+      const primaryMismatch = /query sequence mismatch/i.test(primaryMsg);
+      if (combinedMismatch && primaryMismatch) {
+        throw new Error(
+          `${combinedMsg} (Also accepted: primary-only ${expectedChainSeqs.length}-chain A3M without Holo DNA/RNA chains.)`,
+        );
+      }
+      if (!primaryMismatch && combinedMismatch) {
+        throw primaryErr;
+      }
+      throw combinedErr;
+    }
+  }
+
+  return validateAndParseA3mCore(rawText, expectedChainSeqs, opts?.chainKinds, fallbackPreserveUracil);
 }
 
 /**
@@ -882,17 +1022,26 @@ export async function resolveMsaForCandidate(opts: ResolveMsaOptions): Promise<R
 
   // 2. Custom user-supplied .a3m alignment (100% local)
   if (msaMode === 'a3m') {
+    const extraDnaSeqs = (opts.extraDnaSeqs ?? []).filter((s) => s.length > 0);
+    const extraRnaSeqs = (opts.extraRnaSeqs ?? []).filter((s) => s.length > 0);
     const validated = validateAndParseA3mText(msaA3mText ?? '', seqs, {
+      chainKinds: opts.chainKinds,
       preserveUracil: hasRnaChain,
+      extraDnaSeqs,
+      extraRnaSeqs,
     });
+    const includesExtraChains = Boolean(validated.includesExtraChains);
+    const matchedSeqs = includesExtraChains ? [...seqs, ...extraDnaSeqs, ...extraRnaSeqs] : seqs;
+    const hasMatchedNonProtein =
+      hasNonProtein || (includesExtraChains && (extraDnaSeqs.length > 0 || extraRnaSeqs.length > 0));
     if (validated.wasPerChainBlocks && validated.perChainA3ms) {
       const merged = mmseqsApi.mergeSearchedChains({
-        sequences: seqs,
+        sequences: matchedSeqs,
         chainA3ms: validated.perChainA3ms,
         model: modelKey,
-        ...(hasNonProtein ? { anyLetter: true } : {}),
+        ...(hasMatchedNonProtein ? { anyLetter: true } : {}),
       });
-      const counts = countRowsAndDistinct(merged.a3m, mmseqsApi.parseA3m, hasNonProtein);
+      const counts = countRowsAndDistinct(merged.a3m, mmseqsApi.parseA3m, hasMatchedNonProtein);
       onProgress?.({
         phase: 'msa',
         detail: `MSA depth: ${counts.depth} seqs (.a3m)`,
@@ -904,12 +1053,13 @@ export async function resolveMsaForCandidate(opts: ResolveMsaOptions): Promise<R
         msaDepth: counts.depth,
         distinctDepth: counts.distinctDepth,
         pairedDepth: 0,
-        offMask: seqs.map(() => false),
+        offMask: matchedSeqs.map(() => false),
         cacheHit: false,
+        ...(includesExtraChains ? { includesExtraChains: true } : {}),
       };
     }
 
-    const counts = hasNonProtein
+    const counts = hasMatchedNonProtein
       ? { depth: validated.depth, distinctDepth: validated.distinctDepth }
       : countRowsAndDistinct(validated.a3m, mmseqsApi.parseA3m);
     onProgress?.({
@@ -923,8 +1073,9 @@ export async function resolveMsaForCandidate(opts: ResolveMsaOptions): Promise<R
       msaDepth: counts.depth,
       distinctDepth: counts.distinctDepth,
       pairedDepth: 0,
-      offMask: seqs.map(() => false),
+      offMask: matchedSeqs.map(() => false),
       cacheHit: false,
+      ...(includesExtraChains ? { includesExtraChains: true } : {}),
     };
   }
 
@@ -1258,6 +1409,8 @@ export function prepareAf3AlignmentForBatch(opts: {
   candChainKinds: readonly ('protein' | 'dna' | 'rna')[];
   extraDnaSeqs?: readonly string[];
   extraRnaSeqs?: readonly string[];
+  /** True when `af3Alignment` already covers `extraDnaSeqs` + `extraRnaSeqs` (do not append unaligned gap columns). */
+  includesExtraChains?: boolean;
 }): {
   alignment: Af3AlignmentInput;
   msaColumnKinds?: Array<'protein' | 'dna' | 'rna'>;
@@ -1281,7 +1434,7 @@ export function prepareAf3AlignmentForBatch(opts: {
     Array<'protein' | 'dna' | 'rna'>(seq.length).fill(allKinds[idx]),
   );
 
-  if (extraSeqs.length === 0) {
+  if (extraSeqs.length === 0 || opts.includesExtraChains === true) {
     return { alignment: af3Alignment, msaColumnKinds };
   }
   if (typeof af3Alignment === 'string') {

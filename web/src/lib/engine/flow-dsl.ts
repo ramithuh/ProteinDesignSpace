@@ -1458,6 +1458,25 @@ export function stripTrailingProsePunctuation(raw: string): string {
   while (s.length > 0) {
     const last = s[s.length - 1];
     if (last === '.' || last === ',' || last === ';' || last === '!' || last === '?' || last === '>') {
+      // Preserve unquoted dot-bracket `secondaryStructure=` trailing unpaired `.` / `,` or balanced `<...>` pseudoknots,
+      // but ONLY when parens in the captured value are net-balanced (`parenDepth >= 0`) so prose punctuation after a
+      // closing call paren like `nucleo(secondaryStructure=(((...)))).` is still stripped.
+      if (last === '.' || last === ',' || last === '>') {
+        const ssTail = /(?:^|[:;,(\s])secondaryStructure=([^"'\s;~]+)$/.exec(s);
+        if (ssTail && /^[()[\]{}<>.,_\-:&A-Za-z]+$/.test(ssTail[1])) {
+          let parenDepth = 0;
+          let angleDepth = 0;
+          for (const c of ssTail[1]) {
+            if (c === '(') parenDepth++;
+            else if (c === ')') parenDepth--;
+            else if (c === '<') angleDepth++;
+            else if (c === '>') angleDepth--;
+          }
+          if (parenDepth >= 0 && (last === '.' || last === ',' || angleDepth >= 0)) {
+            break;
+          }
+        }
+      }
       s = s.slice(0, -1).trimEnd();
       continue;
     }
@@ -1853,6 +1872,13 @@ function extractTrailingParenParams(expr: string): { head: string; parenParams: 
       quote = ch;
       continue;
     }
+    // If an unquoted `=` appears before any `(`, this node already uses colon/comma
+    // `key=value` syntax (e.g. `nucleo:secondaryStructure=((((.....))))` or
+    // `nucleo:secondaryStructure=(((...))):(((...)))`); treat `(...)` as value content,
+    // not a trailing function-call parameter list.
+    if (depth === 0 && ch === '=') {
+      return { head: s, parenParams: '' };
+    }
     if (ch === '(') {
       if (depth === 0) openIdx = i;
       depth++;
@@ -2098,7 +2124,7 @@ const PER_ADAPTER_PARAM_HINTS: Record<string, Record<string, string>> = {
   gnina: { n: 'numModes', modes: 'numModes' },
   'stab-ddg': { mut: 'mutations', muts: 'mutations', samples: 'mcSamples' },
   'admet-ai': { smi: 'smiles', molecule: 'smiles', category: 'categoryFilter' },
-  'sequence-input': { seq: 'sequence', fasta: 'sequence' },
+  'sequence-input': { seq: 'sequence', fasta: 'sequence', polymer: 'polymerType', polymerKind: 'polymerType' },
   'molecule-input': { ccd: 'ccdCode', smi: 'smiles' },
   'designability-scorer': { rmsd: 'scRmsdThreshold', plddt: 'plddtThreshold' },
   'top-k-filter': { k: 'topK', top: 'topK', n: 'topK' },

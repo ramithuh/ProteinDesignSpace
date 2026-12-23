@@ -180,6 +180,7 @@ export interface CollectionCsvRowInput {
   scRmsd?: number | null;
   scTm?: number | null;
   ptm?: number | null;
+  ptmRna?: number | null;
   iptm?: number | null;
   ipsae?: number | null;
   mpnnScore?: number | null;
@@ -212,6 +213,7 @@ const CSV_COLUMNS = [
   'sc_rmsd',
   'sc_tm',
   'ptm',
+  'ptm_rna',
   'iptm',
   'ipsae',
   'mpnn_score',
@@ -272,6 +274,7 @@ function rowsFromCollection(
         scRmsd: row?.scRmsd ?? member.summary.scRmsd ?? null,
         scTm: row?.scTm ?? null,
         ptm: row?.ptm ?? null,
+        ptmRna: row?.ptmRna ?? null,
         iptm: row?.iptm ?? null,
         ipsae: row?.ipsae ?? member.summary.ipsae ?? null,
         mpnnScore: member.summary.score ?? null,
@@ -295,6 +298,7 @@ function rowsFromCollection(
         confidenceAvailable: confAvail,
         meanPlddt: confAvail ? (fold?.meanPlddt ?? member.summary.confidence ?? null) : null,
         ptm: fold?.ptm ?? null,
+        ptmRna: fold?.ptmRna ?? null,
         iptm: fold?.iptm ?? null,
         ipsae: fold?.ipsae ?? member.summary.ipsae ?? null,
         mpnnScore: member.summary.score ?? null,
@@ -373,6 +377,7 @@ export function exportCollectionCsv(
       formatNum(row.scRmsd, 3),
       formatNum(row.scTm, 4),
       formatNum(row.ptm, 4),
+      formatNum(row.ptmRna, 4),
       formatNum(row.iptm, 4),
       formatNum(row.ipsae, 4),
       formatNum(row.mpnnScore, 4),

@@ -2626,15 +2626,85 @@ export interface RnaTemplateCoverageEstimate {
   warnings: string[];
 }
 
+export interface EstimateRnaTemplateCoverageOptions {
+  /** Per-chain polymer kinds aligned 1:1 with `queryChainLengths`. Defaults to all `'rna'` when omitted. */
+  queryChainKinds?: readonly ('protein' | 'rna' | 'dna')[];
+  /** Optional explicit query chain IDs aligned 1:1 with `queryChainLengths` (matches `rnaTemplateSlotFromStructure` `options.chainIds`). */
+  queryChainIds?: readonly string[];
+}
+
+/**
+ * Residue names explicitly excluded from RNA template C1' extraction (matches vendored
+ * `shared/af3/featurise/rna-template.js:NON_RNA_RESIDUES`):
+ * the 20 standard amino acids + UNK/MSE/SEC/PYL, plus standard DNA residues.
+ * `HETATM` records (ATP/GTP/NAD/FAD/etc.) are excluded separately via `ATOM`-only filtering.
+ */
+const NON_RNA_TEMPLATE_RESIDUES: ReadonlySet<string> = new Set([
+  'ALA', 'ARG', 'ASN', 'ASP', 'CYS',
+  'GLN', 'GLU', 'GLY', 'HIS', 'ILE',
+  'LEU', 'LYS', 'MET', 'PHE', 'PRO',
+  'SER', 'THR', 'TRP', 'TYR', 'VAL',
+  'UNK', 'MSE', 'SEC', 'PYL',
+  'DA', 'DC', 'DG', 'DT', 'DN', 'DI', 'DU',
+]);
+
+function isRnaTemplateResidue(resName: string): boolean {
+  const upper = resName.trim().toUpperCase();
+  return upper.length > 0 && upper !== '.' && upper !== '?' && !NON_RNA_TEMPLATE_RESIDUES.has(upper);
+}
+
+function spreadsheetChainLabel(index: number): string {
+  let s = '';
+  for (let at = index; at >= 0; at = Math.floor(at / 26) - 1) {
+    s = String.fromCharCode(65 + (at % 26)) + s;
+  }
+  return s;
+}
+
+/**
+ * Resolve explicit polymer chain IDs for AF3/Nucleo batch & RNA template mapping.
+ * Returns `undefined` when the candidate has no explicit per-chain IDs (allowing default A/B/... lettering);
+ * when explicit primary chain IDs are present, preserves them verbatim and assigns non-colliding
+ * labels for any appended Holo DNA/RNA chains.
+ */
+export function resolveAf3PolymerChainIds(
+  candidateChainIds: readonly string[] | undefined,
+  primaryChainCount: number,
+  extraChainCount = 0,
+): string[] | undefined {
+  if (!Array.isArray(candidateChainIds) || primaryChainCount <= 0 || candidateChainIds.length !== primaryChainCount) {
+    return undefined;
+  }
+  const ids = candidateChainIds.map((c) => (typeof c === 'string' ? c.trim() : ''));
+  if (ids.some((c) => c.length === 0)) return undefined;
+  if (extraChainCount <= 0) return ids;
+  const used = new Set(ids);
+  let next = 0;
+  for (let i = 0; i < extraChainCount; i += 1) {
+    let label: string;
+    do {
+      label = spreadsheetChainLabel(next++);
+    } while (used.has(label));
+    used.add(label);
+    ids.push(label);
+  }
+  return ids;
+}
+
 function tokenizeCifAtomRow(line: string): string[] {
   const matches = line.match(/'[^']*'|"[^"]*"|\S+/g);
   if (!matches) return [];
-  return matches.map((s) => s.replace(/^['"]|['"]$/g, ''));
+  return matches.map((s) =>
+    s.length >= 2 && (s[0] === "'" || s[0] === '"') && s[s.length - 1] === s[0]
+      ? s.slice(1, -1)
+      : s,
+  );
 }
 
 /**
  * Parse an RNA C1' structural template (PDB or mmCIF) matching vendored
- * `shared/af3/featurise/rna-template.js` (`C1'` preferred, `C1*` fallback, first model only).
+ * `shared/af3/featurise/rna-template.js` (`ATOM`-only RNA residues, `C1'` preferred with `C1*`
+ * fallback, first model only, excluding `HETATM` cofactors, protein residues, and DNA residues).
  */
 export function parseRnaTemplateStructure(text: string): ParsedRnaTemplateStructure {
   const format = detectTemplateFormat(text);
@@ -2650,6 +2720,7 @@ export function parseRnaTemplateStructure(text: string): ParsedRnaTemplateStruct
     }
   };
   const recordC1 = (chain: string, resSeq: number, atomName: string) => {
+    if (atomName !== "C1'" && atomName !== 'C1*') return;
     const baseKey = `${chain}:${resSeq}`;
     if (atomName === "C1'") {
       if (!c1Exact.has(baseKey)) {
@@ -2660,8 +2731,9 @@ export function parseRnaTemplateStructure(text: string): ParsedRnaTemplateStruct
           c1ByChain.set(chain, set);
         }
         set.add(resSeq);
+        noteChain(chain);
       }
-    } else if (atomName === 'C1*') {
+    } else {
       let set = c1ByChain.get(chain);
       if (!set || !set.has(resSeq)) {
         if (!set) {
@@ -2669,6 +2741,7 @@ export function parseRnaTemplateStructure(text: string): ParsedRnaTemplateStruct
           c1ByChain.set(chain, set);
         }
         set.add(resSeq);
+        noteChain(chain);
       }
     }
   };
@@ -2684,6 +2757,7 @@ export function parseRnaTemplateStructure(text: string): ParsedRnaTemplateStruct
       occupancy: number;
     }
     const raw: RawCifC1[] = [];
+    let firstModel: string | null = null;
     let i = 0;
     while (i < lines.length) {
       if (lines[i].trim() !== 'loop_') {
@@ -2706,7 +2780,6 @@ export function parseRnaTemplateStructure(text: string): ParsedRnaTemplateStruct
         const idx = col.get(key);
         return idx === undefined ? fallback : (row[idx] ?? fallback);
       };
-      let firstModel: string | null = null;
       for (; j < lines.length; j += 1) {
         const line = lines[j].trim();
         if (line === '' || line.startsWith('#') || line.startsWith('loop_') || line.startsWith('_')) {
@@ -2714,14 +2787,20 @@ export function parseRnaTemplateStructure(text: string): ParsedRnaTemplateStruct
         }
         const row = tokenizeCifAtomRow(line);
         if (row.length < columns.length) continue;
-        const model = pick(row, 'pdbx_PDB_model_num', '1');
+        const rawModel = pick(row, 'pdbx_PDB_model_num', '1');
+        const model = rawModel === '.' || rawModel === '?' ? '1' : rawModel;
         if (firstModel === null) firstModel = model;
-        if (model !== firstModel) break;
+        if (model !== firstModel) continue;
 
-        const x = parseFloat(pick(row, 'Cartn_x', 'NaN'));
-        const y = parseFloat(pick(row, 'Cartn_y', 'NaN'));
-        const z = parseFloat(pick(row, 'Cartn_z', 'NaN'));
-        const resSeq = parseInt(pick(row, 'auth_seq_id', pick(row, 'label_seq_id', 'NaN')), 10);
+        // Strictly ATOM records (reject HETATM cofactors like ATP/GTP/NAD/FAD).
+        if (pick(row, 'group_PDB', 'ATOM').trim().toUpperCase() !== 'ATOM') continue;
+        const resName = pick(row, 'auth_comp_id', pick(row, 'label_comp_id', ''));
+        if (!isRnaTemplateResidue(resName)) continue;
+
+        const x = parseFloat(pick(row, 'Cartn_x', '0'));
+        const y = parseFloat(pick(row, 'Cartn_y', '0'));
+        const z = parseFloat(pick(row, 'Cartn_z', '0'));
+        const resSeq = parseInt(pick(row, 'auth_seq_id', pick(row, 'label_seq_id', '0')), 10);
         if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z) || !Number.isFinite(resSeq)) {
           continue;
         }
@@ -2730,7 +2809,7 @@ export function parseRnaTemplateStructure(text: string): ParsedRnaTemplateStruct
         const rawICode = pick(row, 'pdbx_PDB_ins_code', '');
         const iCode = rawICode === '.' || rawICode === '?' ? '' : rawICode;
         const name = pick(row, 'auth_atom_id', pick(row, 'label_atom_id', '')).trim();
-        const chain = pick(row, 'auth_asym_id', pick(row, 'label_asym_id', 'A')).trim() || 'A';
+        const chain = pick(row, 'auth_asym_id', pick(row, 'label_asym_id', 'A'));
         const occ = parseFloat(pick(row, 'occupancy', '1'));
         raw.push({
           chain,
@@ -2738,7 +2817,7 @@ export function parseRnaTemplateStructure(text: string): ParsedRnaTemplateStruct
           iCode,
           altLoc,
           name,
-          occupancy: Number.isFinite(occ) ? occ : 1,
+          occupancy: Number.isFinite(occ) ? occ : 0,
         });
       }
       i = j;
@@ -2754,7 +2833,6 @@ export function parseRnaTemplateStructure(text: string): ParsedRnaTemplateStruct
     for (const a of raw) {
       const resKey = `${a.chain}:${a.resSeq}${a.iCode}`;
       if (a.altLoc !== '' && keep.get(resKey) !== a.altLoc) continue;
-      noteChain(a.chain);
       recordC1(a.chain, a.resSeq, a.name);
     }
   } else {
@@ -2768,27 +2846,28 @@ export function parseRnaTemplateStructure(text: string): ParsedRnaTemplateStruct
     }
     const raw: RawPdbC1[] = [];
     let seenModel = false;
-    let seenAnyCoord = false;
     for (const line of text.split(/\r?\n/)) {
-      if (line.startsWith('MODEL ')) {
-        if (seenModel && seenAnyCoord) break;
+      const record = line.slice(0, 6);
+      if (record === 'ENDMDL' && (line.length === 6 || /\s/.test(line[6]))) {
+        break;
+      }
+      if (record.startsWith('MODEL') && (record.length === 5 || /\s/.test(record[5]))) {
+        if (seenModel) break;
         seenModel = true;
         continue;
       }
-      if (line.startsWith('ENDMDL')) {
-        if (seenAnyCoord || seenModel) break;
-        continue;
-      }
-      if (!line.startsWith('ATOM  ') && !line.startsWith('HETATM')) continue;
-      seenAnyCoord = true;
+      // Strictly ATOM records (reject HETATM cofactors like ATP/GTP/NAD/FAD).
+      if (record !== 'ATOM  ') continue;
+      const resName = line.slice(17, 20).trim();
+      if (!isRnaTemplateResidue(resName)) continue;
       const name = line.slice(12, 16).trim();
       const altLoc = (line[16] ?? ' ').trim();
-      const chain = (line[21] ?? ' ').trim() || 'A';
+      const chain = line[21] ?? ' ';
       const resKey = line.slice(22, 27).trim();
       const resSeq = parseInt(resKey, 10);
-      const x = parseFloat(line.slice(30, 38));
-      const y = parseFloat(line.slice(38, 46));
-      const z = parseFloat(line.slice(46, 54));
+      const x = Number(line.slice(30, 38));
+      const y = Number(line.slice(38, 46));
+      const z = Number(line.slice(46, 54));
       if (!name || !Number.isFinite(resSeq) || !Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) {
         continue;
       }
@@ -2799,7 +2878,7 @@ export function parseRnaTemplateStructure(text: string): ParsedRnaTemplateStruct
         resSeq,
         altLoc,
         name,
-        occupancy: Number.isFinite(occ) ? occ : 1,
+        occupancy: Number.isFinite(occ) ? occ : 0,
       });
     }
     const keep = chosenAltLocs(
@@ -2812,7 +2891,6 @@ export function parseRnaTemplateStructure(text: string): ParsedRnaTemplateStruct
     for (const a of raw) {
       const resKey = `${a.chain}:${a.resKey}`;
       if (a.altLoc !== '' && keep.get(resKey) !== a.altLoc) continue;
-      noteChain(a.chain);
       recordC1(a.chain, a.resSeq, a.name);
     }
   }
@@ -2830,7 +2908,7 @@ export function parseRnaTemplateStructure(text: string): ParsedRnaTemplateStruct
   if (totalC1Residues === 0) {
     throw new LocalFoldTemplateError(
       'NO_POLYMER_RESIDUES',
-      "RNA template structure contains no C1' atoms (Nucleo RnaTemplateEmbedder requires C1' coordinates in PDB or mmCIF).",
+      "RNA template structure contains no RNA ATOM C1' atoms (Nucleo RnaTemplateEmbedder requires RNA polymer C1' coordinates in PDB or mmCIF; HETATM cofactors, protein, and DNA chains are excluded).",
     );
   }
 
@@ -2843,39 +2921,87 @@ export function parseRnaTemplateStructure(text: string): ParsedRnaTemplateStruct
 }
 
 /**
- * Estimate token coverage for Nucleo's `rnaTemplateSlotFromStructure` default chain/residue mapping
- * (matches query chain `asym` to file chain letter A/B/... or positional chain order, 1-based resId).
+ * Estimate token coverage for Nucleo's `rnaTemplateSlotFromStructure` default chain/residue mapping:
+ * - Restricts query targets strictly to chains with `kind === 'rna'` (protein/DNA chains stay unconditioned).
+ * - First attempts chain-ID matching strictly between RNA query chains and extracted RNA template chains.
+ * - Only if 0 RNA query chains matched by chain ID, falls back to positional matching among RNA chains.
  */
 export function estimateRnaTemplateCoverage(
   parsed: ParsedRnaTemplateStructure,
   queryChainLengths: readonly number[],
+  options: EstimateRnaTemplateCoverageOptions = {},
 ): RnaTemplateCoverageEstimate {
   const fileChainOrder = parsed.chains.map((c) => c.chainId);
-  const totalQueryResidues = queryChainLengths.reduce((sum, len) => sum + Math.max(0, len), 0);
+  const fileChainSet = new Set(fileChainOrder);
+  const hasAnyPolymerResidues = queryChainLengths.some((len) => len > 0);
+  if (!hasAnyPolymerResidues) {
+    return { matchedResidues: 0, totalQueryResidues: 0, coverage: 0, warnings: [] };
+  }
+
+  const rnaQueryAsyms: number[] = [];
+  for (let asym = 0; asym < queryChainLengths.length; asym += 1) {
+    if (queryChainLengths[asym] <= 0) continue;
+    const kind = options.queryChainKinds ? (options.queryChainKinds[asym] ?? 'protein') : 'rna';
+    if (kind === 'rna') {
+      rnaQueryAsyms.push(asym);
+    }
+  }
+
+  if (rnaQueryAsyms.length === 0) {
+    throw new LocalFoldTemplateError(
+      'ZERO_SEQUENCE_OVERLAP',
+      'RNA template structure: query has no RNA chains to condition (RNA templates can only condition RNA chains).',
+    );
+  }
+
+  const totalQueryResidues = rnaQueryAsyms.reduce(
+    (sum, asym) => sum + Math.max(0, queryChainLengths[asym]),
+    0,
+  );
   if (totalQueryResidues === 0) {
     return { matchedResidues: 0, totalQueryResidues: 0, coverage: 0, warnings: [] };
   }
 
+  // Exact parity with vendored `rnaTemplateSlotFromStructure`:
+  // 1) Chain-ID match strictly between RNA query chains and extracted RNA template chains.
+  const chainMap = new Map<number, string>();
+  for (const asym of rnaQueryAsyms) {
+    const explicitId = options.queryChainIds?.[asym];
+    const qId =
+      typeof explicitId === 'string' && explicitId.length > 0
+        ? explicitId
+        : asym < 26
+          ? String.fromCharCode(65 + asym)
+          : undefined;
+    if (qId !== undefined && fileChainSet.has(qId)) {
+      chainMap.set(asym, qId);
+    }
+  }
+  // 2) Only if 0 RNA query chains matched by chain ID, fall back to positional matching among RNA chains.
+  if (chainMap.size === 0) {
+    const count = Math.min(rnaQueryAsyms.length, fileChainOrder.length);
+    for (let i = 0; i < count; i += 1) {
+      chainMap.set(rnaQueryAsyms[i], fileChainOrder[i]);
+    }
+  }
+
   let matchedResidues = 0;
-  for (let asym = 0; asym < queryChainLengths.length; asym += 1) {
-    const len = queryChainLengths[asym];
-    const letter = asym < 26 ? String.fromCharCode(65 + asym) : undefined;
-    const fileChain =
-      letter !== undefined && fileChainOrder.includes(letter)
-        ? letter
-        : fileChainOrder[asym];
-    if (!fileChain) continue;
+  for (const asym of rnaQueryAsyms) {
+    const fileChain = chainMap.get(asym);
+    if (fileChain === undefined) continue;
     const resSet = parsed.c1ByChain.get(fileChain);
     if (!resSet) continue;
+    const len = queryChainLengths[asym];
     for (let resId = 1; resId <= len; resId += 1) {
       if (resSet.has(resId)) matchedResidues += 1;
     }
   }
 
   if (matchedResidues === 0) {
+    const displayChains = fileChainOrder.map((c) => (c.trim() ? c : '(blank)')).join(', ');
     throw new LocalFoldTemplateError(
       'ZERO_SEQUENCE_OVERLAP',
-      `RNA template structure mapped 0/${totalQueryResidues} query nucleotides (available C1' chains: ${fileChainOrder.join(', ')}). Check chain IDs and 1-based residue numbering.`,
+      `RNA template structure mapped 0/${totalQueryResidues} query nucleotides (available RNA C1' chains: ${displayChains}). Check chain IDs and 1-based residue numbering.`,
     );
   }
 

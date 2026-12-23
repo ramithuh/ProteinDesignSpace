@@ -215,6 +215,7 @@ export interface CompareBranchSummary {
   scTm: number | null;
   meanPlddt: number | null;
   ptm: number | null;
+  ptmRna: number | null;
   iptm: number | null;
   ipae: number | null;
   ipsae: number | null;
@@ -1274,6 +1275,7 @@ function extractBranch(
     scTm: null,
     meanPlddt: null,
     ptm: null,
+    ptmRna: null,
     iptm: null,
     ipae: null,
     ipsae: null,
@@ -1367,6 +1369,7 @@ function extractBranch(
       scTm: row.scTm,
       meanPlddt: confAvail ? row.meanPlddt : null,
       ptm: row.ptm,
+      ptmRna: typeof row.ptmRna === 'number' && Number.isFinite(row.ptmRna) ? row.ptmRna : null,
       iptm: row.iptm ?? null,
       ipae: row.ipae ?? null,
       ipsae: typeof row.ipsae === 'number' && Number.isFinite(row.ipsae) ? row.ipsae : null,
@@ -1477,6 +1480,7 @@ function extractBranch(
       selectedIndex: idx,
       meanPlddt: conf,
       ptm: f.ptm,
+      ptmRna: typeof f.ptmRna === 'number' && Number.isFinite(f.ptmRna) ? f.ptmRna : null,
       iptm: f.iptm ?? null,
       ipae,
       ipsae: computedIpsae?.ipsae ?? null,

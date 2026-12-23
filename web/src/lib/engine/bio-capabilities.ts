@@ -40,6 +40,7 @@ import {
   localFoldTemplateFamily,
   parseRnaTemplateStructure,
   parseTemplateStructure,
+  resolveAf3PolymerChainIds,
   resolveLocalFoldTemplateSource,
   suggestTemplateCapableModel,
   validateDotBracketSecondaryStructure,
@@ -4981,6 +4982,7 @@ function validateBioCapabilitiesCore(
       if (rawMsaMode === 'a3m') {
         const rawA3m = typeof node.params.msaA3mText === 'string' ? node.params.msaA3mText : '';
         let expectedChains: string[] | undefined;
+        let expectedChainKinds: Array<'protein' | 'rna' | 'dna'> | undefined;
         let preserveUracil = modelId === 'nucleo1';
         if (src) {
           const liveSeqs = outputsByNode?.[src.id]?.sequences as SequenceSet | undefined;
@@ -4994,7 +4996,8 @@ function validateBioCapabilitiesCore(
             );
             if (parsedCand.chainSeqs.length > 0) {
               expectedChains = parsedCand.chainSeqs;
-              if (parsedCand.chainKinds.includes('rna')) preserveUracil = true;
+              expectedChainKinds = parsedCand.chainKinds;
+              preserveUracil = parsedCand.chainKinds.includes('rna');
             }
           } else if (src.adapterId === 'sequence-input') {
             const rawSeq = String(src.params.sequence ?? '').trim();
@@ -5019,14 +5022,25 @@ function validateBioCapabilitiesCore(
                 );
                 if (parsedCand.chainSeqs.length > 0) {
                   expectedChains = parsedCand.chainSeqs;
-                  if (parsedCand.chainKinds.includes('rna')) preserveUracil = true;
+                  expectedChainKinds = parsedCand.chainKinds;
+                  preserveUracil = parsedCand.chainKinds.includes('rna');
                 }
               }
             }
           }
         }
+        const a3mHoloCfg = resolveLocalFoldEffectiveConfig({ modelKey: modelId, params: node.params });
         try {
-          validateAndParseA3mText(rawA3m, expectedChains, { preserveUracil });
+          validateAndParseA3mText(rawA3m, expectedChains, {
+            preserveUracil,
+            ...(expectedChainKinds ? { chainKinds: expectedChainKinds } : {}),
+            ...(a3mHoloCfg.isAf3 && a3mHoloCfg.dnaSeqs.length > 0
+              ? { extraDnaSeqs: a3mHoloCfg.dnaSeqs }
+              : {}),
+            ...(a3mHoloCfg.isAf3 && a3mHoloCfg.rnaSeqs.length > 0
+              ? { extraRnaSeqs: a3mHoloCfg.rnaSeqs }
+              : {}),
+          });
         } catch (err) {
           issues.push({
             severity: 'error',
@@ -5231,6 +5245,10 @@ function validateBioCapabilitiesCore(
               ...cfgForExtra.dnaSeqs.map((s) => s.length),
               ...cfgForExtra.rnaSeqs.map((s) => s.length),
             ];
+            const extraChainKinds: Array<'protein' | 'rna' | 'dna'> = [
+              ...cfgForExtra.dnaSeqs.map(() => 'dna' as const),
+              ...cfgForExtra.rnaSeqs.map(() => 'rna' as const),
+            ];
             for (const cand of staticCandidates) {
               const parsedCand = parseCandidatePolymerChains(
                 cand.sequence,
@@ -5238,12 +5256,22 @@ function validateBioCapabilitiesCore(
                 cand.chainKinds,
                 cand.polymerType,
               );
-              const queryChainLengths = [...parsedCand.chainLengths, ...extraChainLengths].filter(
-                (l) => l > 0,
+              const queryChainLengths = [...parsedCand.chainLengths, ...extraChainLengths];
+              const queryChainKinds: Array<'protein' | 'rna' | 'dna'> = [
+                ...parsedCand.chainKinds,
+                ...extraChainKinds,
+              ];
+              const queryChainIds = resolveAf3PolymerChainIds(
+                cand.chainIds,
+                parsedCand.chainLengths.length,
+                extraChainLengths.length,
               );
-              if (queryChainLengths.length === 0) continue;
+              if (!queryChainLengths.some((l) => l > 0)) continue;
               try {
-                estimateRnaTemplateCoverage(parsedRnaTpl, queryChainLengths);
+                estimateRnaTemplateCoverage(parsedRnaTpl, queryChainLengths, {
+                  queryChainKinds,
+                  queryChainIds,
+                });
               } catch (err) {
                 issues.push({
                   severity: 'error',
@@ -5999,6 +6027,10 @@ function verifyRuntimeNodeInputsCore(
             ...runtimeCfg.dnaSeqs.map((s) => s.length),
             ...runtimeCfg.rnaSeqs.map((s) => s.length),
           ];
+          const extraChainKinds: Array<'protein' | 'rna' | 'dna'> = [
+            ...runtimeCfg.dnaSeqs.map(() => 'dna' as const),
+            ...runtimeCfg.rnaSeqs.map(() => 'rna' as const),
+          ];
           for (const cand of work.selected) {
             const parsedCand = parseCandidatePolymerChains(
               cand.sequence,
@@ -6006,12 +6038,22 @@ function verifyRuntimeNodeInputsCore(
               cand.chainKinds,
               cand.polymerType ?? seqSet.polymerType,
             );
-            const queryChainLengths = [...parsedCand.chainLengths, ...extraChainLengths].filter(
-              (l) => l > 0,
+            const queryChainLengths = [...parsedCand.chainLengths, ...extraChainLengths];
+            const queryChainKinds: Array<'protein' | 'rna' | 'dna'> = [
+              ...parsedCand.chainKinds,
+              ...extraChainKinds,
+            ];
+            const queryChainIds = resolveAf3PolymerChainIds(
+              cand.chainIds,
+              parsedCand.chainLengths.length,
+              extraChainLengths.length,
             );
-            if (queryChainLengths.length === 0) continue;
+            if (!queryChainLengths.some((l) => l > 0)) continue;
             try {
-              const cov = estimateRnaTemplateCoverage(parsedRnaTpl, queryChainLengths);
+              const cov = estimateRnaTemplateCoverage(parsedRnaTpl, queryChainLengths, {
+                queryChainKinds,
+                queryChainIds,
+              });
               for (const w of cov.warnings) {
                 pushWarning('localfold-template-alignment', 'conditioning', `[${cand.id}] ${w}`, [
                   'template',

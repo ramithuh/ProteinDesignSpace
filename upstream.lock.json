@@ -5,8 +5,8 @@
     {
       "id": "localfold",
       "repo": "https://github.com/ramithuh/colabfold-js.git",
-      "commit": "126fb3465d310686e6fe019d0c37081284c010f9",
-      "note": "Tracks feat/nucleo1-conditioning (Nucleo PR #2: ContactMapModule dot-bracket SS + RnaTemplateEmbedder RNA C1' templates) pending upstream merge into sokrypton/colabfold-js",
+      "commit": "dabe903b48199b23989679c0e08fac7ccdd2bc54",
+      "note": "Tracks feat/nucleo1-conditioning (Nucleo PR #1 2-row single-seq MSA + PR #2 SS/RNA templates + PR #3 outputRowTile + PR #4 custom chain IDs & modified bases + NB-17/18/19 RNA template fixes) pending upstream merge into sokrypton/colabfold-js",
       "license": "Beerware (code only; model weights subject to upstream parameter licenses; includes LocalFold, Nucleo, & RFD4-Proteina engines)",
       "targetDir": "web/static/vendor/localfold",
       "sparsePaths": [

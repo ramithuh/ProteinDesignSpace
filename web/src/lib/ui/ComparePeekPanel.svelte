@@ -286,6 +286,10 @@
     const vals = branches.map((b) => b.ptm).filter(isFiniteNum);
     return vals.length >= 2 ? Math.max(...vals) : null;
   });
+  let bestPtmRna = $derived.by((): number | null => {
+    const vals = branches.map((b) => b.ptmRna).filter(isFiniteNum);
+    return vals.length >= 2 ? Math.max(...vals) : null;
+  });
   let bestIptm = $derived.by((): number | null => {
     const vals = branches.map((b) => b.iptm).filter(isFiniteNum);
     return vals.length >= 2 ? Math.max(...vals) : null;
@@ -324,6 +328,7 @@
     branches.some((b) => isFiniteNum(b.meanPlddt) || b.confidenceAvailable === false),
   );
   let hasAnyPtm = $derived(branches.some((b) => isFiniteNum(b.ptm)));
+  let hasAnyPtmRna = $derived(branches.some((b) => isFiniteNum(b.ptmRna)));
   let hasAnyIptm = $derived(branches.some((b) => isFiniteNum(b.iptm)));
   let hasAnyIpae = $derived(branches.some((b) => isFiniteNum(b.ipae)));
   let hasAnyIpsae = $derived(branches.some((b) => isFiniteNum(getBranchIpsae(b))));
@@ -796,6 +801,17 @@
             {#each branches as b (b.nodeId)}
               <td class:win={bestPtm !== null && isFiniteNum(b.ptm) && b.ptm === bestPtm}>
                 {fmtNum(b.ptm, 3)}
+              </td>
+            {/each}
+          </tr>
+        {/if}
+
+        {#if hasAnyPtmRna}
+          <tr>
+            <td class="m-k">pTM (RNA)</td>
+            {#each branches as b (b.nodeId)}
+              <td class:win={bestPtmRna !== null && isFiniteNum(b.ptmRna) && b.ptmRna === bestPtmRna}>
+                {fmtNum(b.ptmRna, 3)}
               </td>
             {/each}
           </tr>

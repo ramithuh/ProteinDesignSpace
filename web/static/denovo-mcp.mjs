@@ -950,7 +950,7 @@ export function createDenovoMcpBridge(options = {}) {
         properties: {
           flow: {
             type: 'string',
-            description: 'Flow DSL string (e.g. "seq(sequence=GGGAAACCC) -> nucleo()").',
+            description: 'Flow DSL string (e.g. "seq(sequence=GGGAAACCC,polymerType=rna) -> nucleo()").',
           },
         },
         required: ['flow'],

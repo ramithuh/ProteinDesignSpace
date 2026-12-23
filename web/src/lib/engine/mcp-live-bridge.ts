@@ -17,6 +17,7 @@ import type {
   DesignabilityMetrics,
   FoldedCandidate,
   FoldedStructure,
+  FoldIpsae2Summary,
   MutationMatrixArtifact,
   NodeProgressEvent,
   PropertyTableArtifact,
@@ -936,6 +937,37 @@ function extractResidueTrackPeaksAndSpans(
   };
 }
 
+function summarizeIpsae2ForMcp(
+  ipsae2: FoldIpsae2Summary | undefined,
+  includePairs = false,
+): Record<string, unknown> | undefined {
+  if (!ipsae2) return undefined;
+  const base: Record<string, unknown> = {
+    ipsae: roundNum(ipsae2.ipsae, 4),
+    ipsaeMin: roundNum(ipsae2.ipsaeMin, 4),
+    pairCount: ipsae2.pairs.length,
+    contactsComputed: ipsae2.contactsComputed,
+    ...(ipsae2.noContactsWithinCutoff ? { noContactsWithinCutoff: true } : {}),
+    ...(ipsae2.unavailableReason ? { unavailableReason: ipsae2.unavailableReason } : {}),
+  };
+  if (includePairs && ipsae2.pairs.length > 0) {
+    base.pairs = ipsae2.pairs.slice(0, 12).map((p) => ({
+      chn1: p.chn1,
+      chn2: p.chn2,
+      type1: p.type1,
+      type2: p.type2,
+      ipsae: roundNum(p.ipsae, 4),
+      ipsae12: roundNum(p.ipsae12, 4),
+      ipsae21: roundNum(p.ipsae21, 4),
+      ipsaeSource: p.ipsaeSource,
+      iPAE12: roundNum(p.iPAE12, 2),
+      iPAE21: roundNum(p.iPAE21, 2),
+      inContact: p.inContact,
+    }));
+  }
+  return base;
+}
+
 /**
  * Progressive-disclosure artifact summarizer for MCP agents (`denovo_get_workflow`):
  * returns compact quantitative metrics and top summaries, NEVER raw PDB/mmCIF coordinate
@@ -1013,6 +1045,7 @@ export function summarizeArtifactForMcp(artifact: CanonicalArtifact): Record<str
           : {}),
         iptm: roundNum(cand.iptm, 4),
         ipsae: roundNum(cand.ipsae, 4),
+        ...(cand.ipsae2 ? { ipsae2: summarizeIpsae2ForMcp(cand.ipsae2, false) } : {}),
         executionTier: cand.provenance?.executionTier,
       })),
       ...(f.folds.length > shown
@@ -1048,6 +1081,7 @@ export function summarizeArtifactForMcp(artifact: CanonicalArtifact): Record<str
               : {}),
             iptm: roundNum(m.best.iptm, 4),
             ipsae: roundNum(m.best.ipsae, 4),
+            ...(m.best.ipsae2 ? { ipsae2: summarizeIpsae2ForMcp(m.best.ipsae2, false) } : {}),
             designable: m.best.designable,
           }
         : null,
@@ -1057,8 +1091,10 @@ export function summarizeArtifactForMcp(artifact: CanonicalArtifact): Record<str
         scTm: roundNum(r.scTm, 4),
         meanPlddt: roundNum(r.meanPlddt, 2),
         ptm: roundNum(r.ptm, 4),
+        ...(r.ptmRna !== undefined && r.ptmRna !== null ? { ptmRna: roundNum(r.ptmRna, 4) } : {}),
         iptm: roundNum(r.iptm, 4),
         ipsae: roundNum(r.ipsae, 4),
+        ...(r.ipsae2 ? { ipsae2: summarizeIpsae2ForMcp(r.ipsae2, false) } : {}),
         designable: r.designable,
       })),
       ...(m.rows.length > shown
@@ -1323,6 +1359,7 @@ export function inspectArtifactForMcp(
         iptm: roundNum(cand.iptm, 4),
         ipsae: roundNum(cand.ipsae, 4),
         ...(cand.ipsaeMin !== undefined ? { ipsaeMin: roundNum(cand.ipsaeMin, 4) } : {}),
+        ...(cand.ipsae2 ? { ipsae2: summarizeIpsae2ForMcp(cand.ipsae2, true) } : {}),
         ...(cand.multimerScore !== undefined
           ? { multimerScore: roundNum(cand.multimerScore, 4) }
           : {}),
@@ -1716,6 +1753,7 @@ export function inspectArtifactForMcp(
       ...(r.ptmRna !== undefined && r.ptmRna !== null ? { ptmRna: roundNum(r.ptmRna, 4) } : {}),
       iptm: roundNum(r.iptm, 4),
       ipsae: roundNum(r.ipsae, 4),
+      ...(r.ipsae2 ? { ipsae2: summarizeIpsae2ForMcp(r.ipsae2, false) } : {}),
       ...(r.ipae !== undefined ? { ipae: roundNum(r.ipae, 3) } : {}),
       ...(r.binderPlddt !== undefined ? { binderPlddt: roundNum(r.binderPlddt, 2) } : {}),
       ...(r.targetPlddt !== undefined ? { targetPlddt: roundNum(r.targetPlddt, 2) } : {}),
